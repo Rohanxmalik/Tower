@@ -17,7 +17,7 @@ const FAKE = `
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
-  console.log((process.env.FAKE_VERSION || "2.1.355") + " (Claude Code)");
+  process.stdout.write((process.env.FAKE_VERSION || "2.1.355") + " (Claude Code)\\n");
 } else {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("TOWER_")));
   fs.writeFileSync(__dirname + "/started.json", JSON.stringify({ args, env, cwd: process.cwd() }));

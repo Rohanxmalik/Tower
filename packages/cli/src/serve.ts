@@ -3,6 +3,7 @@ import { parseMembers, startHttp } from "@tower/server";
 import { serveEditor } from "./editor.js";
 import { buildService } from "./lib.js";
 import { repoIdentity } from "./repo-identity.js";
+import { savedToken } from "./user-config.js";
 import type { Ask } from "./send.js";
 import type { Writer } from "./commands.js";
 
@@ -75,6 +76,16 @@ export function localServeConflict(
   return url ? url : undefined;
 }
 
+/** The token for a hosted Tower. `tower start` hands it over in the environment; a window
+ * opened without it finds the one saved for that server, and no other server's. */
+export function tokenFor(
+  url: string,
+  args: Pick<ServeArgs, "token">,
+  env: NodeJS.ProcessEnv,
+): string | undefined {
+  return args.token ?? (env.TOWER_TOKEN || savedToken(url, { env }));
+}
+
 export interface ServeDeps {
   /** Interactive confirm, used only when stdin is a TTY. */
   ask?: Ask;
@@ -101,7 +112,7 @@ export async function cmdServe(
   const proxyUrl = args.remote ?? (args.http ? undefined : env.TOWER_PROXY_URL);
   if (proxyUrl) {
     const identity = repoIdentity(cwd);
-    const token = args.token ?? env.TOWER_TOKEN;
+    const token = tokenFor(proxyUrl, args, env);
     log(`Tower proxy → ${proxyUrl}`);
     log(
       identity.projectId

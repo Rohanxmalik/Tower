@@ -3,6 +3,8 @@ import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { TowerService, TowerStore, parseMembers, startHttp } from "@tower/server";
 import { lazyRemote } from "./remote.js";
+import { tokenFor } from "./serve.js";
+import { makeWorld } from "./start.test-helpers.js";
 
 let server: Server | undefined;
 afterEach(() => new Promise((resolve) => (server ? server.close(resolve) : resolve(undefined))));
@@ -27,5 +29,19 @@ describe("a call the server turns down", () => {
     expect(posts).toBe(1);
     expect(said).toEqual([]);
     await remote.close();
+  });
+});
+
+describe("the token a window uses", () => {
+  it("is the one it is given, else the one saved for that very server", () => {
+    const w = makeWorld();
+    const url = "https://tower.example/mcp";
+    w.put("~/.tower/config.json", { tokens: { "https://tower.example": "saved" } });
+    const env = { TOWER_HOME: w.home };
+    expect(tokenFor(url, { token: "flag" }, { ...env, TOWER_TOKEN: "shell" })).toBe("flag");
+    expect(tokenFor(url, {}, { ...env, TOWER_TOKEN: "shell" })).toBe("shell");
+    expect(tokenFor(url, {}, env)).toBe("saved");
+    expect(tokenFor("https://tower.example.evil/mcp", {}, env)).toBeUndefined();
+    w.remove();
   });
 });

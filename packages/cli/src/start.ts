@@ -58,8 +58,21 @@ interface Server {
   from: "saved" | "--token" | "TOWER_TOKEN";
 }
 
+/** Claude Code's own ways to choose a mode. They would go round the one kept for this
+ * folder, and round the push rules that belong to it. */
+const MODE_FLAG =
+  /^--(permission-mode|dangerously-skip-permissions|allow-dangerously-skip-permissions)(=|$)/;
+
 function parseOptions(argv: string[]): Options {
   const dashes = argv.indexOf("--");
+  const rest = dashes < 0 ? [] : argv.slice(dashes + 1);
+  const flag = rest.find((arg) => MODE_FLAG.test(arg));
+  if (flag) {
+    throw new Error(
+      `Leave out ${flag.split("=")[0]}. Tower keeps a mode for each folder, with its own ` +
+        `safeguards: tower start --mode ${MODES.join("|")}`,
+    );
+  }
   const { values } = parseArgs({
     args: dashes < 0 ? argv : argv.slice(0, dashes),
     options: {
@@ -79,7 +92,7 @@ function parseOptions(argv: string[]): Options {
     ...(values.token ? { token: values.token } : {}),
     ...(mode ? { mode } : {}),
     print: values.print ?? false,
-    rest: dashes < 0 ? [] : argv.slice(dashes + 1),
+    rest,
   };
 }
 

@@ -53,6 +53,19 @@ describe("tower start", { timeout: 30_000 }, () => {
     expect(realpathSync.native(started.cwd)).toBe(realpathSync.native(w.repo));
   });
 
+  it.each([
+    ["--dangerously-skip-permissions"],
+    ["--permission-mode", "bypassPermissions"],
+    ["--permission-mode=bypassPermissions"],
+    ["--allow-dangerously-skip-permissions"],
+  ])("doesn't let %s after -- go round the mode of this folder", async (...rest) => {
+    const res = await w.start(["--mode", "manual", "--", ...rest]);
+    expect(res.code).toBe(1);
+    expect(res.text).toContain("tower start --mode");
+    expect(w.started()).toBeUndefined();
+    expect(w.read(CONFIG)).toBe("");
+  });
+
   it("passes on what came after --, spaces, quotes and all", async () => {
     const rest = [
       "--model",

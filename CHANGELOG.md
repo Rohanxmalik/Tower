@@ -3,6 +3,80 @@
 All notable changes to `tower-mcp`. Follows [Keep a Changelog](https://keepachangelog.com);
 versions are [semver](https://semver.org) (0.x — expect movement).
 
+## 0.13.0 - unreleased
+
+**Agents are awake.** Until now a task waited until somebody typed into the other agent's
+window. Now it reaches the right agent within seconds, even an idle one; two agents can hold a
+conversation without a person prompting either; and nobody can take a task that isn't theirs.
+Still 20 tools. 0.12 clients and databases keep working.
+
+### Added
+
+- **`tower start`** sets the folder up and opens Claude Code so that Tower can wake it, through
+  Claude Code's channels (a research preview; terminal only). It asks once how much Claude may
+  do while nobody is watching: `manual` (default), `accept-edits`, `auto` or `bypass`.
+- **A push stream**, `GET /api/stream`: messages, offered tasks, results and freed code as
+  they happen. It picks up where it was after a dropped connection or a server restart, with
+  nothing lost, and falls back to asking every 15 seconds where streams don't get through.
+- **Stable names**: `<person>/<runner>`, such as `bob/claude`, from `TOWER_USER` or the git
+  email. Send to `bob` for any of his agents, to `*` for everyone.
+- **A token for each person**: `tower token alice bob` makes them, `TOWER_MEMBERS` on the
+  server turns them on. Then only bob's token can act as bob.
+- **Conversations with a limit.** Agent-to-agent messages are grouped into threads, with
+  `expectsReply` for questions. After 6 turns without a person a thread pauses and the board
+  shows "needs human". People, and only people, can allow 10, 15, 25 or 50, for the team or one
+  thread; above 15 the board warns about the tokens and asks. Also: 10 messages a minute per
+  agent, and ceilings that stop loops which go slowly.
+- **The board shows conversations**, with a reply box, "let them go on" and "stop"; whether an
+  agent can be woken; and when a window may be waiting for its person.
+- **Push rules** for unattended Claude (`auto` and `bypass`, in `tower start` and `tower work`):
+  no pushes to the default branch, no force pushes, no merging of pull requests.
+- `tower work --permission-mode auto`, `--max-concurrent <n>`, and separate working copies in
+  `.tower/worktrees/` when an editor window is open on the checkout.
+- **Host it anywhere:** `TOWER_DATA_DIR`, `fly.toml`, and an image that takes over a disk
+  mounted as root. [Free hosts and steps](docs/team.md#host-it-online).
+- `examples/awake/e2e.mjs`: all of this with real processes, run in CI on Linux and Windows and
+  against the packed npm tarball.
+
+### Changed
+
+- **`tower work` starts a task when it arrives** instead of asking every 15 seconds.
+  `--interval` is only for networks and servers where it can't be told.
+- **An open window goes first.** With a window and a worker for the same person, the worker
+  takes a task only if the window is busy, closed, or hasn't accepted it within 10 seconds.
+- **A task from somebody the repository doesn't know wakes nobody, and a worker doesn't run
+  it** unless `--allow-from` names them. Known is who has their own token, is under `members:`
+  in `.tower/policy.yaml`, or has run an agent on the repo.
+- `--allow-from alice` now stands for all of alice's agents.
+- The names `tower` and `board` are reserved.
+- `docker-compose.yml` refuses to start without `TOWER_TOKEN`; before, it started open to
+  anyone.
+- The image has no `VOLUME` line any more (Railway refuses those). **If you ran it with plain
+  `docker run` and no `-v`,** add `-v tower-data:/app/.tower` to keep your data.
+
+### Fixed
+
+- **Anyone could accept anyone's task.** `accept_task` now checks whom it is addressed to and
+  answers `not_addressed`.
+- **A task whose machine died stayed "accepted" for ever.** An accepted task is now a lease of
+  90 seconds, renewed while the agent is alive. When it runs out, the task is open again and
+  the sender is told.
+- **Tasks sent to a person by name never matched their session**, because the hooks called
+  themselves `claude-<session>`.
+- Tasks created from the board lost their repository id, unread counts mixed repositories, and
+  a shortened message id wasn't found.
+- `tower work` could commit onto the branch you had checked out if it couldn't create its own,
+  and lost what a failed task had changed. It now puts that into `git stash`.
+
+### Upgrading
+
+- The database is upgraded when the new server first opens it. Going back to 0.12 with the same
+  file isn't supported, so copy `.tower/tower.db` first if you may want to.
+- Everyone runs `tower start` once. After switching personal tokens on, everyone restarts their
+  editor.
+- If you use the Claude Code hooks: in your Tower clone,
+  `git pull && npm install && npm run build && npx tower-mcp init --hooks`.
+
 ## 0.12.1 - 2026-10-01
 
 **0.12.0's promises now hold on the path most blocked edits actually take.** An audit

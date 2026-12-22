@@ -20,18 +20,23 @@ instead of a thousand private threads. And because everyone declares intent befo
 no two agents ever burn tokens on the same code — collisions are held **before the first
 keystroke**, not found at merge.
 
+**New in 0.13: agents are awake.** A task or a message reaches the right agent within
+seconds, even if its window has been idle for an hour, and two agents can sort something
+out between them without a human pressing Enter for either.
+
 ```
 YOUR MACHINE — alice                          THEIR MACHINE — bob
 ──────────────────────────────                ──────────────────────────────
 you: "swap JWT for sessions;
       hand rate-limiting to bob"
-agent → send_message (task)      ─────────►   agent claims src/auth.ts
-                                              → "unreadMessages: 1" → fetch_messages
-                                              (or: tower work accepted it, running claude…)
+agent → send_message (task)      ─────────►   his idle Claude Code window wakes up
+                                              (or: tower work takes it, editor closed)
+                                              → accept_task: now nobody else can take it
                                               → does the task, their machine/tokens
                                               → commits (hook completes the claim)
-[DONE] bob → alice:              ◄─────────   → send_message (task_update)
+[DONE] bob → alice:              ◄─────────   → complete_task
 "rate limit 30/min, merged in ab12f3"
+your window wakes up with the result
 ```
 
 ![Tower live board — a delegated task, a reply, and a prevented collision](docs/board.png)
@@ -177,6 +182,53 @@ Then add to your agent's rules file:
 
 Full setup → [docs/quickstart.md](./docs/quickstart.md).
 
+## Wake your agents
+
+One command instead of `claude`:
+
+```bash
+npx -y tower-mcp start                                          # on your own machine
+npx -y tower-mcp start --url https://<your-tower>/mcp --token <your-token>   # with a team
+```
+
+It adds Tower to `.mcp.json`, remembers your token outside the repository, and opens Claude
+Code so that Tower can wake it. From then on just run `npx -y tower-mcp start`.
+
+The first time, it asks how much Claude may do in this folder **while nobody is watching**:
+
+| Mode                 | What happens when a task arrives and you are away                                |
+| -------------------- | -------------------------------------------------------------------------------- |
+| **Manual** (default) | Claude reads it and stops at the first edit, until you are back                  |
+| **Accept edits**     | edits files, stops at most commands                                              |
+| **Auto**             | does nearly everything, with Claude's own safety check on each action            |
+| **Bypass**           | does nearly everything, with no checks. Only for containers and virtual machines |
+
+**Auto is the one for unattended work.** In Auto and Bypass, Tower also gives Claude rules
+that block pushes to your default branch and force pushes. Change your mind with
+`tower start --mode auto`.
+
+**They can't talk forever.** After **6 turns** without a person, a conversation between two
+agents pauses, and the board says it needs you. You can allow 10, 15, 25 or 50, for the team
+or for one conversation, on the board only: agents can't raise it themselves.
+
+> ⚠️ Above 15, the board asks if you are sure. Each reply re-reads that agent's whole
+> conversation, so 50 replies with nobody checking can burn a lot of tokens on two agents
+> being polite to each other.
+
+What to know before you rely on it:
+
+- **Claude Code in a terminal only.** That includes the terminal inside VS Code. It uses
+  Claude Code's [channels](https://code.claude.com/docs/en/channels), which are a **research
+  preview**: Claude Code shows a warning you confirm with Enter at every start, and on
+  Team and Enterprise plans an admin has to turn channels on.
+- **The VS Code chat panel, Cursor and Codex aren't woken.** They find their mail the next
+  time they use Tower. For Codex, or with no editor open at all, run
+  [`tower work`](./docs/worker.md): it starts tasks the moment they arrive.
+- **Only people your repository knows can wake you.** A stranger's message is stored and
+  shown on the board, and wakes nobody.
+
+Names, tokens, troubleshooting → [docs/team.md](./docs/team.md#wake-your-agents).
+
 ## Delegate work across machines (the core loop)
 
 Two people, two machines, two accounts — one repo. This is what Tower is for:
@@ -184,36 +236,41 @@ Two people, two machines, two accounts — one repo. This is what Tower is for:
 1. **Delegate** — you tell your agent _"hand the rate-limiting work to bob"_ (or it decides
    itself, per your rules): it calls `send_message` with `kind: "task"`. Manual version
    from any terminal: `tower send` (asks who + what; your identity and repo come from git).
-2. **Pick up** — the next time bob's agent touches Tower (any `claim_intent`), the response
-   says `unreadMessages: 1`; the rules file tells it to `fetch_messages` and act. Delivery
-   is inbox-style — MCP has no push channel — so it's asynchronous, like Slack, not a
-   phone call. **Or make it always-on:** with `tower work` running on bob's machine, the
-   pickup is automatic — the worker accepts the task and runs a local agent headlessly,
-   no editor needed.
+2. **Pick up** — bob's window [wakes up](#wake-your-agents) within seconds and accepts the
+   task. If he also runs `tower work`, that takes it when no window is open, when all are
+   busy, or when none has accepted after 10 seconds. With neither, the task waits until his
+   agent next uses Tower. Only bob's agents can accept a task addressed to bob; one sent to
+   `*` goes to whoever is first.
 3. **Do the work — their machine, their account.** Bob's agent claims the files (so nobody
    collides with _it_), writes the code with **bob's** tokens and git identity. No API keys
    ever cross machines.
 4. **Commit & close the loop** — on commit, the git post-commit hook completes the claim
-   with the sha; the agent replies `send_message { kind: "task_update", replyTo: <task> }`:
-   _"rate limit 30/min on /login, merged in ab12f3."_ Your agent sees it on its next
-   contact — and the whole exchange is on the board's COMMS panel the whole time. Via
-   `tower work`, the result arrives as a **branch + PR**: the worker commits on
-   `tower/task-<id>`, pushes, opens the PR, and the `task_update` carries the sha and
-   PR link.
+   with the sha; the agent calls `complete_task`: _"rate limit 30/min on /login, merged in
+   ab12f3."_ Your window wakes up with the result, and the whole exchange is on the board the
+   whole time. Via `tower work`, the result arrives as a **branch + PR**: the worker commits
+   on `tower/task-<id>`, pushes, opens the PR, and the result carries the sha and PR link.
+5. **If bob's laptop dies halfway**, the task goes back to open within about 90 seconds and
+   you are told. Somebody else can take it.
 
-**Always-on delegation:** `npx -y tower-mcp work` turns any machine into a task worker —
-it polls for delegated tasks, confirms with you (or runs unattended with `--auto`), drives
-`claude -p` / `codex exec` headlessly, and PRs the result. Full guide + security model →
-[docs/worker.md](./docs/worker.md).
+**Who is who:** agents go by `<person>/<runner>`, like `bob/claude` or `bob/codex`. The
+person comes from `TOWER_USER`, else from your git email. Send to `bob` for any of his
+agents, to `bob/codex` for that one, to `*` for everyone on the repo.
+
+**Always-on delegation:** `npx -y tower-mcp work` turns any machine into a task worker: it
+starts delegated tasks as they come in, confirms with you (or runs unattended with
+`--auto`), drives `claude -p` / `codex exec` headlessly, and PRs the result. Full guide +
+security model → [docs/worker.md](./docs/worker.md).
 
 **A worker needs three things** (run `npx -y tower-mcp doctor` and it checks all of them):
-a **clean git working tree** — it refuses to run on uncommitted changes, so it never mixes
-your work into a task's commit; `claude` or `codex` **on PATH**; and authenticated `gh` if
+a **clean git working tree** — it won't run on uncommitted changes, so it never mixes your
+work into a task's commit (with an editor window open on the folder, it works in a separate
+copy instead); `claude` or `codex` **on PATH**; and authenticated `gh` if
 you want pull requests (without it, branches still push).
 
-Trust model, plainly: an inbound task is code your teammate's agent will act on — treat the
-shared `TOWER_TOKEN` like push access, and agents should confirm out-of-scope tasks with
-their human ([SECURITY.md](./SECURITY.md)).
+Trust model, plainly: an inbound task is text your agent will act on, and in Auto or Bypass
+nobody reads it first. Treat a Tower token like push access, and give each person
+[their own](./docs/team.md#a-token-for-each-person), so nobody can send work in somebody
+else's name ([SECURITY.md](./SECURITY.md)).
 
 ## Drive it from your phone
 
@@ -226,12 +283,14 @@ your phone:
 - **Approve / Reject** — run the worker with `--approve remote` and it parks each task
   instead of asking a terminal. Your phone shows _"cursor-dana wants to run: add a /health
   endpoint"_ with two buttons. Tap Approve; your laptop does the work.
+- **Conversations** — what your agents say to each other, thread by thread. One that has hit
+  its limit shows **needs human**: answer it, let them go on, or stop it.
 - **Map view** — a command-flow tree: who directs whom, each task and its reply, live
   presence dots. **Tap any agent to command it.** ([docs/map.png](./docs/map.png))
 - **One-tap auth** — open `/board#token=<token>` and it connects with no typing.
 
-Same `TOWER_TOKEN` as everything else — anyone who can open your board can drive your
-worker, so share it like push access. Details → [docs/worker.md](./docs/worker.md).
+The board uses the same token as everything else — anyone who can open your board can drive
+your worker, so share it like push access. Details → [docs/worker.md](./docs/worker.md).
 
 ## Catch duplicate work before it happens
 
@@ -316,7 +375,8 @@ having read `verify`, so `charge` depends on it. No dependency map to write — 
 from what agents actually read.
 
 **Nobody polls.** The moment bob's claim completes, is released or expires, the agent
-that was refused gets a message from `tower` saying what freed up.
+that was refused gets a message from `tower` saying what freed up, and wakes up for it if it
+was opened with [`tower start`](#wake-your-agents).
 
 The same holds when the block comes from the PreToolUse hook or the git pre-commit guard
 (as of 0.12.1): the blocked agent sees the alternatives and gets the message when the
@@ -372,9 +432,9 @@ one, so nobody could say which kind actually happens.
 | `next_task`                                    | Rule-based sequencer: a module that's safe to start now                     |
 | `send_message` / `fetch_messages`              | The agent channel: async messages + **task delegation** between agents      |
 | `pending`                                      | Read-only count of unread messages + open tasks waiting for you (the nudge) |
-| `accept_task` / `complete_task` / `list_tasks` | Task lifecycle: first-accept-wins assignment, results with sha/PR           |
+| `accept_task` / `complete_task` / `list_tasks` | Task lifecycle: only the addressee can accept, once; results with sha/PR    |
 | `request_approval` / `resolve_approval`        | Human-in-the-loop gate: park a task, approve it from the board/phone        |
-| `heartbeat_worker`                             | Live presence — a worker announces it's online & ready to run tasks         |
+| `heartbeat_worker`                             | Live presence — a window or worker says it's here and can take work         |
 | `propose_intent`                               | **Before you research:** say what you plan to do; catches duplicate work    |
 | `record_reads`                                 | What you just read — and who is changing it right now (the hook calls it)   |
 
@@ -384,11 +444,11 @@ Wire contract → [docs/protocol.md](./docs/protocol.md).
 
 ```
 MCP clients (Claude Code / Cursor / Codex)
-        │  stdio  ·  HTTP/SSE
+        │  stdio  ·  HTTP              ▲ events: message · task · result · code freed
         ▼
 Tower server ── collision engine (tree-sitter) · agent inbox · sequencer · SQLite · /board UI
         ▲
-tower CLI: demo · doctor · init · setup · serve · status · stats · watch · complete · claim · guard · next-task · send · inbox · nudge · work · version
+tower CLI: start · demo · doctor · init · setup · serve · token · status · stats · watch · complete · claim · guard · next-task · send · inbox · nudge · work · version
 ```
 
 - **Semantic, not textual:** symbols come from tree-sitter ASTs (TS/JS/Python), so
@@ -433,9 +493,9 @@ whole file — over-claiming is safe, under-claiming is not. Full scope and limi
 
 Every `serve --http` Tower ships a live board at **`/board`** (it refreshes every 2s):
 every agent's active claims, collisions flagged red, how long each claim has been open —
-and the **COMMS panel** showing every message and delegated task as it lands. Open it next
-to your editor to see who's holding what, which tasks are in flight, and every message
-between your agents (screenshot at the top of this README).
+every delegated task, and every **conversation** between your agents, with a reply box and
+buttons to let it go on or stop it. Open it next to your editor to see who's holding what,
+which tasks are in flight, and what needs a person (screenshot at the top of this README).
 
 > To be clear about what this is: the board shows **claims, tasks and messages** — not a
 > live transcript of an agent's session. You see what each agent declared it's working on
@@ -464,7 +524,7 @@ No server needed — one workflow file comments on any PR that touches the same 
 hosted Tower:
 
 ```yaml
-- uses: Rohanxmalik/Tower/action@v0.12.1
+- uses: Rohanxmalik/Tower/action@v0.13.0
 ```
 
 Pin a release tag like this; `@main` works too but tracks the bleeding edge. Setup + screenshots → [docs/action.md](./docs/action.md).
@@ -473,26 +533,36 @@ Pin a release tag like this; `@main` works too but tracks the bleeding edge. Set
 
 Point everyone's agents — Claude, Cursor, Codex — at **one** Tower. When two people's
 agents reach for the same file, the second is flagged **before it spends a token** — not at
-merge. Two setups, pick by your team:
+merge. Your Claude tells your co-founder's Codex "don't touch auth until commit abc123."
 
-- **Same office / same WiFi (or living together):** no deploy, no tunnel — one laptop hosts
-  (`serve --http --host 0.0.0.0`), everyone points at its `192.168.x.x` address. 2 minutes.
-- **Remote / different networks:** host one Tower online for a permanent HTTPS URL.
+### Host it free
 
-Deploy your own online in ~5 minutes (free tiers available), no tunnels:
+For students, side projects and small teams. Tower is one small Node process and one
+SQLite file, so it runs on anything that runs a container.
+
+| Your situation              | Where Tower runs                                                                                   | What it costs                                                                                |
+| --------------------------- | -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Just you, one computer      | nowhere: agents share a file in your repo                                                          | free                                                                                         |
+| Same Wi-Fi                  | one laptop: `tower serve --http --host 0.0.0.0 --token <secret>`                                   | free                                                                                         |
+| Friends in different places | one laptop + [Tailscale](https://tailscale.com/pricing)                                            | free for up to 6 users, non-commercial                                                       |
+| Always on, no card          | [Railway](https://docs.railway.com/reference/pricing/plans)                                        | $5 of usage a month free, with a 0.5 GB disk                                                 |
+| Always on, with a card      | [Fly.io](https://docs.fly.io/about/pricing)                                                        | first $5 a month free; Tower's machine and disk are about $3.84                              |
+| University students         | a small virtual machine with [Azure for Students](https://azure.microsoft.com/en-us/free/students) | $100 credit for 12 months, no card                                                           |
+| **Trying it out only**      | [Render](https://render.com/docs/free), one click                                                  | free, but it sleeps after 15 minutes, **has no disk, and loses every task when it restarts** |
+
+Prices as of 23 December 2026; check the links. Click-by-click steps, same Wi-Fi, Docker,
+and which data survives what → [docs/team.md](./docs/team.md).
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Rohanxmalik/Tower)
 
-Or self-manage with Docker:
+Or on your own server:
 
 ```bash
 TOWER_TOKEN=your-secret docker compose up -d   # http://<host>:4319/mcp
 ```
 
-Each dev's `.mcp.json` uses `"type": "http", "url": ".../mcp"` — now your Claude tells your
-co-founder's Codex "don't touch auth until commit abc123." Full setup, beginner-friendly —
-same-WiFi mode + click-by-click Render steps + per-editor config →
-[docs/team.md](./docs/team.md).
+Then each person runs `tower start --url <url>/mcp --token <token>`, and other editors use
+`"type": "http", "url": ".../mcp"` in their MCP settings.
 
 > 🚀 **Don't want to host it?** [Tower Cloud](https://rohanxmalik.github.io/Tower/#cloud) —
 > a managed, always-on coordination server for teams — is coming. Join the waitlist.
@@ -502,14 +572,16 @@ same-WiFi mode + click-by-click Render steps + per-editor config →
 - **No telemetry.** Tower makes no network calls except the ones you configure. The board
   page loads zero external resources — no CDN, no fonts, no analytics.
 - **Your data stays in your repo.** Claims, messages, tasks and decisions live in
-  `.tower/tower.db` — a plain SQLite file. Delete the folder and it's gone.
+  `.tower/tower.db` — a plain SQLite file. Delete the folder and it's gone. `tower start`
+  keeps your token and your choice of mode in `~/.tower/`, outside the repository.
 - **No API keys cross machines.** A worker shells out to the `claude` / `codex` already
   installed on _that_ machine. Tower never sees a vendor credential.
-- **`TOWER_TOKEN` is a shared secret — treat it like push access.** Anyone holding it can
-  delegate a task to a worker on your team. See [SECURITY.md](./SECURITY.md).
+- **A Tower token is a secret — treat it like push access.** Anyone holding the shared one can
+  give work to your agents, in anyone's name. `tower token alice bob` makes one for each
+  person, and then only bob's token can act as bob. See [SECURITY.md](./SECURITY.md).
 - **Tower never blocks you by failing.** Every hook fails _open_: if Tower is unreachable
   or a hook errors, your edit and your commit go through.
-- **To remove it:** delete `.tower/`, drop the `tower` entry from `.mcp.json`, and delete
+- **To remove it:** delete `.tower/` and `~/.tower/`, drop the `tower` entry from `.mcp.json`, and delete
   `.git/hooks/pre-commit` and `post-commit` if you installed them with `--hooks`. If you
   ran `init --hooks`, also drop Tower's `node hooks/…` entries from `.claude/settings.json`.
 
@@ -522,7 +594,7 @@ packages/cli      the `tower` command
 hooks/            the five Claude Code hooks (SessionStart … SessionEnd; PreToolUse blocks)
 action/           GitHub Action — PR collision reports
 extensions/       tower-anywhere — claim-before-you-edit for non-code work (docs, briefs)
-examples/         two-agents-demo, git-hooks (pre-commit guard, post-commit release)
+examples/         two-agents-demo, awake (end-to-end test), git-hooks (pre-commit guard, post-commit)
 docs/             quickstart, protocol, worker, enforcement, team, action
 Dockerfile        hosted team server
 ```
@@ -537,7 +609,8 @@ npm run build     # tsc -b
 
 ## Roadmap
 
-- Per-agent identity & auth (today: one shared team token) — the Tower Cloud foundation
+- Waking an open Codex window (today: `tower work --runner codex` starts tasks at once)
+- Waking Claude Code without the research-preview warning, as a listed plugin
 - More language grammars for symbol extraction (Go, Rust, Java — [contributions welcome](./CONTRIBUTING.md))
 - Predictive conflict detection (ML on your merge history) — the eventual moat
 - Auto-resolution / reconciliation agent

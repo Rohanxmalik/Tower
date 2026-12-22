@@ -4,13 +4,18 @@ For a single machine running multiple agents, the local server is enough. For a 
 to see each other's claims, run **one** Tower that everyone's agents point at. Two ways,
 pick by how your team is set up:
 
-| Your situation                               | Use                                                           | Setup time |
-| -------------------------------------------- | ------------------------------------------------------------- | ---------- |
-| Same office / same WiFi (or living together) | **Same-network mode** — one laptop hosts, no deploy           | 2 min      |
-| Remote / different networks                  | **Host it online** (Render/Railway/Fly) — permanent HTTPS URL | ~5 min     |
+| Your situation                               | Use                                                                                          | Setup time |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------- | ---------- |
+| Same office / same WiFi (or living together) | [Same-network mode](#same-office--same-wifi-simplest--no-deploy-no-tunnel): one laptop hosts | 2 min      |
+| Friends in different places, no server       | [One laptop + Tailscale](#different-places-no-server-tailscale)                              | 5 min      |
+| Always on, reachable from anywhere           | [Host it online](#host-it-online): Railway, Fly.io, Render, Azure, your own server           | 5–15 min   |
 
-> Tunnels (ngrok/localtunnel) are fine for a quick 5-minute test, but they drop and change
-> URLs — don't use them for real work. Use one of the two options below instead.
+Then every person runs one command, [`tower start`](#wake-your-agents), and their agent can
+be woken by the others.
+
+> **Tunnels** (ngrok, localtunnel, `cloudflared` quick tunnels) are fine for a five-minute
+> test, but they drop and change URLs. Cloudflare's quick tunnels also don't pass on the
+> stream that wakes agents; Tower notices and asks the server every 15 seconds instead.
 
 ---
 
@@ -38,161 +43,296 @@ WiFi (not just `localhost`). Pick any `--token` — it's the shared password.
 You'll get something like `192.168.1.42`. That plus the port is your team URL:
 `http://192.168.1.42:4319/mcp`.
 
-**Step 3 — Everyone (including the host): point your agent at it.**
+**Step 3 — Everyone (including the host): join.**
 
-```jsonc
-// .mcp.json (Claude Code)
-{
-  "mcpServers": {
-    "tower": {
-      "type": "http",
-      "url": "http://192.168.1.42:4319/mcp",
-      "headers": { "Authorization": "Bearer team-secret" },
-    },
-  },
-}
+```bash
+npx -y tower-mcp start --url http://192.168.1.42:4319/mcp --token team-secret
 ```
 
-That's it — you're all on one board. Notes:
+That sets the folder up and opens Claude Code. For Cursor and Codex, see
+[Point each developer's agent at it](#point-each-developers-agent-at-it).
+
+That's it — you're all on one board, at `http://192.168.1.42:4319/board`. Notes:
 
 - The host laptop must stay awake and on the WiFi (it's the server).
 - If a teammate can't connect, the host's **firewall** is usually blocking port 4319 —
   allow it (macOS: System Settings → Network → Firewall; Windows: allow Node through
   Windows Defender Firewall when prompted).
-- This works only while everyone is on the **same** network. Going remote? Host it online
-  (next section).
+- This works only while everyone is on the **same** network. Going remote? Read on.
+
+## Different places, no server: Tailscale
+
+[Tailscale](https://tailscale.com/pricing) puts your computers on one private network over
+the internet. Its free plan covers up to 6 users, for non-commercial use.
+
+1. Everyone installs it and joins the same network.
+2. The host starts Tower as in [Step 1 above](#same-office--same-wifi-simplest--no-deploy-no-tunnel)
+   and looks up its Tailscale address: `tailscale ip -4` (it starts with `100.`).
+3. Everyone runs `npx -y tower-mcp start --url http://100.x.y.z:4319/mcp --token team-secret`.
+
+The host laptop has to stay on. When it sleeps, nothing is lost: the others' agents keep
+trying, and carry on where they were when it is back.
 
 ---
 
-## Host it online — one click (for remote teams)
+## Host it online
 
-Deploy your own Tower to a cheap always-on host and get a permanent HTTPS URL. **Render has
-a free tier and is the easiest — here's every click:**
+Tower is one small Node process and one SQLite file. Any host works that can run a
+container **with a disk**. The disk is what matters: without one, every restart loses all
+tasks, messages and team rules.
 
-### Render, step by step (~5 min, beginner-friendly)
+| Host                                                                                                      | Free                                                              | Card | Keeps your data              |
+| --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ---- | ---------------------------- |
+| [Railway](https://docs.railway.com/reference/pricing/plans)                                               | $5 of usage a month, 0.5 GB disk                                  | no   | yes, once you add the volume |
+| [Fly.io](https://docs.fly.io/about/pricing)                                                               | the first $5 of a month; Tower's machine and disk are about $3.84 | yes  | yes                          |
+| [Azure for Students](https://azure.microsoft.com/en-us/free/students) + [Docker](#your-own-server-docker) | $100 for 12 months, for full-time university students             | no   | yes                          |
+| [Render](https://render.com/docs/free)                                                                    | 750 hours a month                                                 | no   | **no**, not on the free plan |
 
-1. **Fork Tower** to your own GitHub (top-right **Fork** on
-   [github.com/Rohanxmalik/Tower](https://github.com/Rohanxmalik/Tower)). Render deploys
-   from a repo you own. _(Already have Tower in your account — a fork or your own copy?
-   Skip this step.)_
-2. Go to **[render.com](https://render.com)** and sign up / log in **with GitHub** (so
-   Render can see your fork).
-3. Click **New +** (top right) → **Blueprint**.
-4. Pick your **Tower** fork from the list and click **Connect**. Render reads
-   [`render.yaml`](../render.yaml) from the repo — you don't configure anything by hand.
-5. It shows one service (`tower`) and auto-generates a **`TOWER_TOKEN`** for you. Click
-   **Apply** / **Create**.
-6. Wait for the build to finish (green **Live** badge — first build is a few minutes).
-7. **Copy your token:** open the `tower` service → **Environment** tab → reveal
-   **`TOWER_TOKEN`**. This is your shared team secret.
-8. **Copy your URL:** it's at the top of the service page, like
-   `https://tower-xxxx.onrender.com`. Your MCP endpoint is that **+ `/mcp`**:
-   `https://tower-xxxx.onrender.com/mcp`.
-9. Give the **URL** and **token** to your teammates and jump to
-   [Point each developer's agent at it](#point-each-developers-agent-at-it).
+Prices as of 23 December 2026; check the links before you rely on them.
 
-> **Free-tier note:** Render's free service sleeps after ~15 min idle and the first request
-> wakes it (a few seconds). Fine for trying it out; upgrade to a paid instance ($7/mo) to
-> keep it always-on for daily use.
+All of them build the [`Dockerfile`](../Dockerfile) from your **fork** of
+[github.com/Rohanxmalik/Tower](https://github.com/Rohanxmalik/Tower) (top right: **Fork**),
+and read the port from `$PORT`. Pick a long random `TOWER_TOKEN`, for example with
+`node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"`.
+
+### Railway
+
+1. **New Project → Deploy from GitHub repo**, and pick your Tower fork. Railway finds the
+   `Dockerfile` by itself.
+2. In the service's **Variables**, add `TOWER_TOKEN`.
+3. Right-click the empty canvas → **Volume**, connect it to the service, and set the mount
+   path to **`/app/.tower`**. Don't skip this one: without it every deploy starts from nothing.
+4. In the service's **Settings → Networking → Public Networking**, click **Generate Domain**. Your team URL is that address
+   **+ `/mcp`**.
+
+### Fly.io
+
+From a clone of your fork:
+
+```bash
+fly launch --copy-config --ha=false --no-deploy     # reads fly.toml; pick a name and a region
+fly secrets set TOWER_TOKEN=<your-secret>
+fly deploy --ha=false
+```
+
+[`fly.toml`](../fly.toml) already asks for a disk. Keep **`--ha=false`**: otherwise Fly
+starts two machines with a disk each, and half of your team talks to one and half to the
+other.
+
+### Render (to try it out)
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Rohanxmalik/Tower)
 
-### Other hosts
+1. Go to **[render.com](https://render.com)** and log in **with GitHub**, so Render can see
+   your fork.
+2. **New + → Blueprint**, pick your fork, **Connect**, **Apply**. Render reads
+   [`render.yaml`](../render.yaml) and makes a `TOWER_TOKEN` for you.
+3. When it says **Live**: your URL is at the top of the page (add `/mcp`), and the token
+   under **Environment**.
 
-- **Railway:** New Project → **Deploy from GitHub repo** → pick your Tower fork. Railway
-  auto-detects the `Dockerfile`. Add a `TOWER_TOKEN` variable. It gives you a public URL;
-  append `/mcp`.
-- **Fly.io:** from a clone, `fly launch` (it detects the `Dockerfile`), then
-  `fly secrets set TOWER_TOKEN=your-secret`.
+> **Don't give the free plan work that somebody waits for.** It sleeps after 15 minutes
+> without a request and takes about a minute to wake. It has no disk, and Render may restart
+> it at any time, and then every task, message and rule is gone. A cron job that opens
+> `/health` every 10 minutes keeps it awake, but doesn't save your data, and uses nearly all
+> of the 750 free hours. On a paid instance (from about $7 a month), uncomment `disk:` in
+> `render.yaml`.
 
-All three read `$PORT` automatically. Set `TOWER_TOKEN` and you're done — that's your
-shared team secret.
+### Your own server: Docker
 
-## Data persistence on Render
-
-Everything Tower knows lives in **one SQLite file**: claims, messages, delegated tasks,
-and decisions (including team rules). Tower always writes it to `.tower/tower.db`
-**inside the server's working directory** — there is no flag or env var to point it
-elsewhere. In the Docker image the server runs in `/app`, so the file is
-**`/app/.tower/tower.db`**.
-
-**On the free tier there is no persistent disk.** Every deploy and every restart starts
-from an empty database — claims, messages, tasks, and rules are wiped. That's fine for
-demos and trying Tower out (claims expire in 15 minutes anyway), but messages and
-decisions are meant to be durable team memory, and on the free tier they aren't.
-
-For real use, pick one:
-
-1. **Add Render's persistent disk** (needs a paid instance, ~$7/mo). In the dashboard:
-   your `tower` service → **Disks** → **Add disk**, mount path **`/app/.tower`**, 1 GB is
-   plenty. Or do it in the blueprint: uncomment the `disk:` block in
-   [`render.yaml`](../render.yaml) (it already mounts `tower-data` at `/app/.tower`) and
-   switch `plan: free` to a paid plan. The mount path must be exactly `/app/.tower` —
-   that's where the DB lives, and it can't be moved. One caveat: the container runs as
-   the unprivileged `node` user, so if the platform mounts the disk owned by root,
-   writes fail at startup — chown the mount or override the user (see the note in the
-   [`Dockerfile`](../Dockerfile)).
-2. **Run on a box you control.** The Docker recipes below already persist the DB via a
-   volume mounted at `/app/.tower` — survives restarts, upgrades, and reboots, no
-   monthly fee.
-
-## Host it — Docker (self-managed)
-
-With Docker Compose:
+Any machine with Docker: a small virtual machine, a home server, a Raspberry Pi.
 
 ```bash
+git clone https://github.com/Rohanxmalik/Tower && cd Tower
 TOWER_TOKEN=your-shared-secret docker compose up -d
-# Tower is now on http://<host>:4319/mcp (claims persist in the tower-data volume)
+# Tower is now on http://<host>:4319/mcp, and its data in the tower-data volume
 ```
 
-Or plain Docker:
+Or without compose:
 
 ```bash
 docker build -t tower .
 docker run -d -p 4319:4319 -e TOWER_TOKEN=your-shared-secret -v tower-data:/app/.tower tower
 ```
 
-Put it behind TLS (a reverse proxy / your platform's HTTPS) before exposing it publicly —
-the bearer token is sent in a header. And treat `/board#token=…` one-tap links as the
-token itself: pasting one into a chat leaves the token in that channel's history.
+Put it behind HTTPS (a reverse proxy such as Caddy, or your platform's own) before it is
+reachable from the internet: the token is sent in a header. The streams that wake agents stay
+open and send a sign of life every 25 seconds, so a proxy's idle limit has to be longer than
+that (nginx's normal 60 seconds is fine).
+
+No Docker? `npx -y tower-mcp serve --http --host 0.0.0.0 --token <secret>` under any
+supervisor does the same; the recipes for
+[pm2, systemd and Windows](./worker.md#keeping-the-worker-alive) work for the server too.
+
+## Where your data is
+
+Everything Tower knows is in **one SQLite file**: claims, messages, tasks, conversations and
+decisions, including team rules. By default that is `.tower/tower.db` in the folder the
+server was started in, which in the Docker image is **`/app/.tower/tower.db`**. To keep it
+somewhere else, set **`TOWER_DATA_DIR`** to a folder:
+
+```bash
+TOWER_DATA_DIR=/data npx -y tower-mcp serve --http --token <secret>
+```
+
+- **Hosts mount disks as root**, and Tower doesn't run as root. The image takes the folder
+  over at the start and then drops to the user `node`, so there is nothing to configure.
+- **"Tower can't keep its data in …"** in the log means the folder isn't writable: the
+  message names it.
+- **Backup:** stop the server and copy the folder.
+- Completed and expired claims, and old messages, are removed after 7 days.
 
 ## Upgrading your team server
 
-The server image builds from the repo's source (see the [`Dockerfile`](../Dockerfile)),
-so upgrading means getting the new source to wherever it builds:
+1. **Update the code.** From a fork: on GitHub, **Sync fork → Update branch**. From a clone:
+   `git pull`.
+2. **Let it redeploy.** Railway and Render rebuild on a push. Fly.io: `fly deploy --ha=false`.
+   Docker Compose: `docker compose up -d --build`. With a disk, everything is still there
+   afterwards.
+3. **Check it took:** `https://<your-tower>/health` shows the new `"version"`.
+4. **Everyone upgrades.** `npx -y tower-mcp` picks the latest by itself after a reload. The
+   Claude Code hooks run from a clone, so there: `git pull && npm install && npm run build
+&& npx tower-mcp init --hooks`.
 
-1. **Update the code.** Render / Railway from a fork: on GitHub, open your fork and click
-   **Sync fork** → **Update branch**. Fly.io or Docker from a clone: `git pull`.
-2. **Let it redeploy.** Render and Railway rebuild on a push to the connected branch
-   (or use the dashboard's manual deploy). Fly.io: `fly deploy`. Docker Compose:
-   `docker compose up -d --build`. The Docker volume keeps the database; on Render's free
-   tier a redeploy starts from an empty one (see
-   [Data persistence on Render](#data-persistence-on-render)).
-3. **Check it took:** `curl https://tower-xxxx.onrender.com/health` should print the new
-   `"version"`.
-4. **Each teammate upgrades their hooks.** The Claude Code hooks run from a local Tower
-   clone, not from the server or npm, so every developer runs, in that clone:
+**From 0.12 to 0.13:** the database is upgraded by itself, and teammates who still have 0.12
+keep working. They can't be woken until they upgrade too. Two things to check: compose now
+refuses to start without `TOWER_TOKEN`, and a disk that you had changed the owner of by hand
+no longer needs that.
 
-   ```bash
-   git pull && npm install && npm run build && npx tower-mcp init --hooks
-   ```
+## A token for each person
 
-   Re-running `init --hooks` rewrites Tower's own hook entries to the current version
-   and leaves your own hooks alone. Workers pointed at the server warn on startup when
-   their major.minor differs from the server's ([worker.md](./worker.md#version-handshake)).
+With one shared token, anybody who has it can act as anybody: send a task as alice, or
+accept one as bob. That is fine among friends. Before anybody's agent works unattended,
+give each person their own:
+
+```bash
+npx -y tower-mcp token alice bob --url https://<your-tower>/mcp
+```
+
+It prints a line for the server's **`TOWER_MEMBERS`** variable, and one command to send to
+each person, privately. Restart the server, and from then on:
+
+- only bob's token can act as `bob/…`, touch his claims, or approve work on his machine;
+- the shared `TOWER_TOKEN` still opens the board, and people can still write from there. It
+  still works for agents without a token of their own too, but Tower can't tell who they are,
+  so **what they send wakes nobody**;
+- somebody has left? Take their entry out and restart. The others keep theirs.
+
+Use the names your agents go by, the part before the slash in `alice/claude`. Everybody
+restarts their editor once after you switch this on. Lost tokens can't be looked up, only
+replaced.
+
+## Wake your agents
+
+```bash
+npx -y tower-mcp start --url https://<your-tower>/mcp --token <your-token>    # the first time
+npx -y tower-mcp start                                                        # from then on
+```
+
+It opens Claude Code in this folder so that Tower can wake it: a teammate's task, a message,
+a result, or code you were waiting for appears in the session, and Claude acts on it, even
+if the window has been idle for an hour. `--print` only shows what it would run. Anything
+after `--` goes to Claude Code: `tower start -- --model opus`.
+
+**What it writes:** the `tower` entry in `.mcp.json` (without your token, because the team
+shares that file), and `~/.tower/config.json`, with your token and your choice of mode for
+this folder. If the repository's own `.mcp.json` would start something else than Tower, it
+shows you what, and asks.
+
+### How much may Claude do while you are away?
+
+| Mode                 | `--mode`       | With nobody there                                                                |
+| -------------------- | -------------- | -------------------------------------------------------------------------------- |
+| **Manual** (default) | `manual`       | stops at the first edit, until you are back                                      |
+| **Accept edits**     | `accept-edits` | edits files, stops at most commands                                              |
+| **Auto**             | `auto`         | does nearly everything, with Claude's own safety check on each action            |
+| **Bypass**           | `bypass`       | does nearly everything, with no checks. Only for containers and virtual machines |
+
+You are asked once per folder. In **Auto** and **Bypass**, Claude is also given rules that
+refuse pushes to `main`, `master` and your default branch, force pushes, and merging pull
+requests. They catch the ordinary ways to write those commands, not every trick, so protect
+your default branch on GitHub as well.
+
+Your own `ask` rules in Claude's settings still apply, in every mode. A rule such as
+`Bash(git *)` stops an unattended session at its first commit. `tower start` lists such
+rules, and doesn't change them.
+
+### Names
+
+Agents go by **`<person>/<runner>`**: `bob/claude`, `bob/codex`. The person is `TOWER_USER`
+if you set it, else the part of your git email before the @. So `12345+bob@users.noreply.github.com`
+is `bob`.
+
+| Send to      | Reaches                                                     |
+| ------------ | ----------------------------------------------------------- |
+| `bob`        | any of bob's agents                                         |
+| `bob/claude` | his Claude Code windows, and a worker that runs Claude      |
+| `*`          | everyone on the repository; a task goes to whoever is first |
+
+Two windows on one machine are both `bob/claude`; Tower tells them apart, and gives a task to
+one. Names from before 0.13, and `TOWER_AGENT`, keep working as they are. `tower` and
+`board` are taken.
+
+### Who can wake you
+
+Only people your repository knows. With [a token for each person](#a-token-for-each-person)
+that is everyone who has one. Otherwise it is everyone in `.tower/policy.yaml`, if it has a
+list:
+
+```yaml
+members: [alice, bob, carol]
+```
+
+and without a list, everybody who has run an agent or a worker on this repository. A
+stranger's message is kept and shown on the board, and wakes nobody; the sender is told.
+
+### When agents talk to each other
+
+An agent that needs an answer asks for one, and the other is told to reply. To keep two of
+them from talking all night, Tower counts **turns**: one is used up each time the speaker
+changes. After **6** without a person, the conversation pauses, the board shows **needs
+human**, and what comes after that is held. On the board you can:
+
+- **answer**, and they go on with a fresh count;
+- **let them go on** for another round;
+- **stop** it;
+- change the limit to **10, 15, 25 or 50**, for the team or for this conversation.
+
+> ⚠️ Above 15 the board asks if you are sure. Each reply re-reads that agent's whole
+> conversation, so a long chat can burn a lot of tokens, and long chats often go in circles.
+
+Three messages in a row that say the same thing pause it earlier. There are also limits that
+only a runaway reaches: 10 messages a minute for each agent, 30 tasks an hour between two
+people, 20 announcements to everybody an hour, and, since a person last stepped in, 200 tasks
+between two people and 50 times the turn limit in messages from one.
+
+### It didn't wake
+
+| What you see                              | Why, and what to do                                                                                                                                                                                                  |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Nothing happens in the VS Code chat panel | Only Claude Code in a **terminal** can be woken. VS Code's own terminal is fine. In the panel, Claude finds its mail when it next uses Tower, or on your next prompt if you installed [the hooks](./enforcement.md). |
+| No line about "Channels" at the start     | You opened Claude Code with `claude`. Use `tower start`.                                                                                                                                                             |
+| Team or Enterprise plan                   | An Owner has to allow it: **Organization settings → Claude Code → Channels**.                                                                                                                                        |
+| Bedrock, Google Cloud, Foundry            | Claude Code has no channels there. Use [`tower work`](./worker.md).                                                                                                                                                  |
+| The sender was told "it wakes nobody"     | See [who can wake you](#who-can-wake-you).                                                                                                                                                                           |
+| It worked, and now it doesn't             | The board shows who is **listening**. If your window isn't, its connection is down: Tower keeps trying, at least every half minute, and carries on where it was.                                                     |
+| A task came back after a quiet half hour  | After `/clear` Claude no longer knows about its task. Tower reminds it once after 10 minutes, and 20 minutes later gives the task back.                                                                              |
+
+Channels are a **research preview** of Claude Code. That is why it shows a warning at every
+start that you confirm with Enter. Tower was tested with Claude Code 2.1.355.
 
 ## Point each developer's agent at it
 
-**One command per developer** (writes `.mcp.json`, the agent rules, and the git hooks):
+**Claude Code:** [`tower start`](#wake-your-agents). To also get the agent rules and the git
+hooks, run this once:
 
 ```bash
 npx -y tower-mcp setup --url https://tower.yourteam.dev/mcp --token your-shared-secret --hooks
 ```
 
-Or configure by hand — Tower speaks MCP over HTTP, so every agent connects directly:
+**Cursor** and other editors speak MCP over HTTP, so they connect directly. For Cursor, in
+`.cursor/mcp.json`:
 
 ```jsonc
-// .mcp.json (Claude Code)
 {
   "mcpServers": {
     "tower": {
@@ -204,6 +344,8 @@ Or configure by hand — Tower speaks MCP over HTTP, so every agent connects dir
 }
 ```
 
+They can use everything but being woken: their agent sees its mail when it next uses Tower.
+
 **Codex CLI** speaks stdio-only MCP, so bridge it with
 [`mcp-remote`](https://www.npmjs.com/package/mcp-remote) in `~/.codex/config.toml`:
 
@@ -213,7 +355,8 @@ command = "npx"
 args = ["-y", "mcp-remote", "https://tower.yourteam.dev/mcp", "--header", "Authorization: Bearer your-shared-secret"]
 ```
 
-**Cursor** uses the same JSON shape as Claude Code in `.cursor/mcp.json`.
+An open Codex window isn't woken either. To have Codex start tasks as they come in, run
+`tower work --runner codex` ([worker.md](./worker.md)).
 
 Now when Developer A's agent calls `claim_intent`, Developer B's agent sees the claim on
 its next `check_collision` / `claim_intent`. This is the founding scenario: your Claude
@@ -299,16 +442,16 @@ The real workflow, once both editors are configured (previous section):
 
 1. **Alice** tells her agent: _"hand the rate-limiting work to bob's agent via tower"_ —
    it calls `send_message` with `kind: "task"`. (Or she runs `tower send` herself.)
-2. **Bob's agent** learns it has mail on its next Tower contact — every `claim_intent`
-   response carries `unreadMessages` — fetches the task, and (per the rules file) confirms
-   with Bob, then does the work **on Bob's machine with Bob's account**.
+2. **Bob's window wakes up**, accepts the task, and does the work
+   **on Bob's machine with Bob's account**. If he opened Claude Code with plain `claude`, or
+   uses another editor, his agent sees the task on its next Tower contact instead.
 3. Bob's agent **claims the files while working** (so nobody collides with it), commits,
    and the post-commit hook completes the claim with the sha.
-4. Bob's agent replies `task_update`: _"done, merged in ab12f3"_ — Alice's agent picks it
-   up on its next contact, and the whole exchange is visible on `/board` throughout.
+4. Bob's agent calls `complete_task`: _"done, merged in ab12f3"_. Alice's window wakes up
+   with the result, and the whole exchange is visible on `/board` throughout.
 
-Delivery is asynchronous by design (MCP has no push channel): a task waits in the inbox
-until the recipient's agent next touches Tower.
+If bob closes his laptop halfway, the task is open again within about 90 seconds and alice
+is told. Nobody but bob's agents can accept a task addressed to him.
 
 ### Always-on pickup: `tower work`
 
@@ -320,9 +463,11 @@ npx -y tower-mcp work           # confirm each task before it runs (default)
 npx -y tower-mcp work --auto    # unattended: accept and run without prompting
 ```
 
-The worker polls for open tasks, runs a local agent headlessly, commits on an isolated
-`tower/task-<id>` branch, opens a PR, and reports back with the sha — details and the
-security model in [worker.md](./worker.md).
+The worker starts a task the moment it arrives, runs a local agent headlessly, commits on an
+isolated `tower/task-<id>` branch, opens a PR, and reports back with the sha — details and the
+security model in [worker.md](./worker.md). You can run it next to an open window: the window
+gets the task first, and the worker takes it if the window is busy or doesn't accept within
+10 seconds. Each task runs once.
 
 For the real thing, both enable the PreToolUse hook and open Claude Code in the repo — B's
 agent is physically blocked from editing `auth.ts` while A is on it.
@@ -337,13 +482,12 @@ agent is physically blocked from editing `auth.ts` while A is on it.
 ## Ops notes (early)
 
 - Claims auto-expire via TTL (default 15 min) if an agent stops heartbeating.
-- **Durability:** claims are transient by design, but **decisions and messages are meant
-  to be durable team memory** — and they live in SQLite on disk. On Render's **free tier
-  there is no persistent disk**, so every deploy/restart wipes them. Fine for trying Tower
-  out; for real use, upgrade to a paid instance and re-add the disk (see the commented
-  `disk:` block in [`render.yaml`](../render.yaml)) or self-host with the Docker volume.
-  Full steps: [Data persistence on Render](#data-persistence-on-render).
-- Old completed/expired claims and old messages are pruned automatically after 7 days.
-- **Trust model:** one shared token = one team. Any token holder can act as any agent id
-  (there's no per-agent auth yet), so share the token only with people you'd give push
-  access to. Per-user identity is on the roadmap (Tower Cloud).
+- **Durability:** decisions and messages are meant to last, so give the server
+  [a disk](#where-your-data-is).
+- **Settings of the server**, as environment variables: `TOWER_TOKEN`, `TOWER_MEMBERS`,
+  `TOWER_DATA_DIR`, `PORT`, `TOWER_MESSAGES_PER_MIN` (10; how much one agent may send) and
+  `TOWER_SESSION_FIRST_MS` (10000; how long a window has a task to itself before a worker may
+  take it).
+- **Trust model:** one shared token means that any holder can act as any agent, so share it
+  only with people you'd give push access to, or give
+  [a token to each person](#a-token-for-each-person). More: [SECURITY.md](../SECURITY.md).

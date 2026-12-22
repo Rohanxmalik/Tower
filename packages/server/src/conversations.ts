@@ -96,7 +96,7 @@ export class Conversations {
   }
 
   /** Has this repo any reason to believe in this sender? */
-  knows(agentId: string, scope: RepoScope, { proven }: Sender): boolean {
+  knows(agentId: string, scope: FiledScope, { proven }: Sender): boolean {
     if (proven !== undefined) return proven;
     const { members } = this.opts.policy();
     if (members?.length) return members.some((m) => personOf(m) === personOf(agentId));
@@ -315,9 +315,12 @@ export class Conversations {
   }
 }
 
+/** Something stored, such as a task or a claim, says where it was filed instead. */
+type FiledScope = RepoScope & { repoKey?: string | undefined };
+
 /** A repo's partition, then its name: members are known under either. */
-function keysOf(scope: RepoScope): string[] {
-  const key = resolveRepoKey(scope.repoId, scope.repo, scope.projectId);
+function keysOf(scope: FiledScope): string[] {
+  const key = scope.repoKey ?? resolveRepoKey(scope.repoId, scope.repo, scope.projectId);
   return [...new Set([key, normalizeRepoUrl(scope.repo)])];
 }
 

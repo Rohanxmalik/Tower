@@ -359,6 +359,52 @@ describe("unknown senders", () => {
     expect(mail.map((m) => m.origin)).toEqual(["unknown", "unknown"]);
   });
 
+  it("a teammate is known by the repo's id, whatever the repo is called", () => {
+    // How it really is: hooks and windows send the id, and join the repo under that.
+    const here = { repo: "app", repoId };
+    for (const who of ["erin", "frank"]) {
+      service.heartbeatWorker({
+        agentId: `${who}/claude`,
+        sessionId: who,
+        repo: `github.com/acme/app-${who}`,
+        repoId,
+        runner: "claude",
+        status: "ok",
+      });
+    }
+    const pushed = () =>
+      service.store
+        .eventsAfter(0, { agentId: "erin/claude", ...here })
+        .events.map((e) => (JSON.parse(e.payload) as { type: string }).type);
+    const task = send("erin/claude", "frank", remark(0), { ...here, kind: "task" });
+    accept(task.id, "frank/claude");
+    finish(task.id, "frank/claude");
+    expect(pushed()).toEqual(["task_update"]);
+
+    const claim = service.claimIntent({
+      ...claimArgs,
+      ...here,
+      agentId: "frank/claude",
+      files: ["a.ts"],
+      symbols: [{ ...symbol, sig: "c1:one", sigText: "f()" }],
+    });
+    service.claimIntent({
+      ...claimArgs,
+      ...here,
+      agentId: "erin/claude",
+      files: ["b.ts"],
+      symbols: [],
+      reads: [{ ...symbol, sig: "c1:one" }],
+    });
+    service.completeClaim({
+      claimId: claim.claimId!,
+      symbols: [{ ...symbol, sig: "c1:two", sigText: "f(a)" }],
+    });
+    expect(pushed()).toEqual(["task_update", "message"]);
+    const mail = service.fetchMessages({ agentId: "erin/claude", unreadOnly: true }).messages;
+    expect(mail.map((m) => m.origin)).not.toContain("unknown");
+  });
+
   it("their tasks say so wherever they are listed or taken; held ones say that", () => {
     const stranger = send("dana/claude", "bob", remark(0), { kind: "task" });
     const listed = service.listTasks({ repo, forAgentId: "bob/claude" }).tasks[0]!;

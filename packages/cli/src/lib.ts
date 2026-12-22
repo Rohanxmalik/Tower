@@ -1,15 +1,22 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { TowerService, TowerStore, parsePolicy, type Policy } from "@tower/server";
 
 export function towerDir(cwd: string): string {
   return join(cwd, ".tower");
 }
+/** `tower work` keeps working copies in `.tower/worktrees/`. They belong to that `.tower`:
+ * with a store of its own, a copy's claims would never meet those of the window it is
+ * keeping out of the way of. */
+function sharedDir(cwd: string): string {
+  const copy = /^(.*[\\/]\.tower)[\\/]worktrees[\\/][^\\/]+/.exec(resolve(cwd));
+  return copy ? copy[1]! : towerDir(cwd);
+}
 export function dbPath(cwd: string): string {
-  return join(towerDir(cwd), "tower.db");
+  return join(sharedDir(cwd), "tower.db");
 }
 export function policyPath(cwd: string): string {
-  return join(towerDir(cwd), "policy.yaml");
+  return join(sharedDir(cwd), "policy.yaml");
 }
 export function claimIdPath(cwd: string): string {
   return join(towerDir(cwd), "claim-id");
@@ -59,7 +66,7 @@ export function buildService(cwd: string, opts: BuildOptions = {}): TowerService
   if (opts.memory) {
     return new TowerService({ store: new TowerStore(), policy });
   }
-  mkdirSync(towerDir(cwd), { recursive: true });
+  mkdirSync(dirname(dbPath(cwd)), { recursive: true });
   const sessionFirstMs = envMs(process.env.TOWER_SESSION_FIRST_MS);
   const store = new TowerStore({
     path: dbPath(cwd),

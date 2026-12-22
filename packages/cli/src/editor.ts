@@ -15,6 +15,7 @@ import { Channel } from "./channel.js";
 import { whoAt, type Identity } from "./identity.js";
 import { buildService, loadPolicy } from "./lib.js";
 import { idOnServer } from "./presence.js";
+import { markOpen } from "./open-windows.js";
 import { isOlderServer, lazyRemote, type RemoteConfig } from "./remote.js";
 import { gitDefaults, repoIdentity } from "./repo-identity.js";
 import { asSelf, forOldServer, type Self } from "./self.js";
@@ -152,8 +153,10 @@ export async function serveEditor(cwd: string, args: EditorArgs, deps: EditorDep
     for (const event of ["end", "close"]) stdin.once(event, () => resolve());
     server.server.onclose = () => resolve();
   });
+  const unmark = markOpen(cwd);
   await server.connect(new StdioServerTransport(stdin, deps.stdout ?? process.stdout));
   await gone;
+  unmark();
   // Not the end of the session: /mcp can restart this process inside a running one. The
   // SessionEnd hook says when it is over, or else its leases run out.
   await subscription?.close();

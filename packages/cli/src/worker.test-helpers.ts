@@ -50,9 +50,11 @@ export function initRepo(dir: string): void {
   git(dir, ["commit", "-q", "-m", "init"]);
 }
 
-/** Seed a delegated task the way the MCP tool does: send_message with kind "task". */
+/** Seed a delegated task the way the MCP tool does: send_message with kind "task". Its
+ * sender has run an agent here before, or nobody would act on it. */
 export function seedTask(dir: string, from: string, to: string, body: string): string {
   const svc = buildService(dir);
+  svc.store.sessions.join({ repo: REPO }, from);
   const { id } = svc.sendMessage({
     fromAgentId: from,
     toAgentId: to,
@@ -77,6 +79,7 @@ export const baseOpts: WorkerOptions = {
   runner: "cmd",
   cmdTemplate: "node script.cjs",
   intervalMs: 1,
+  idleMs: 1,
   ticks: 1,
   auto: true,
   push: false,

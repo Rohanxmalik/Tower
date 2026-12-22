@@ -251,6 +251,7 @@ describe("a task the server refuses", { timeout: 30_000 }, () => {
 describe("the worker against a newer hosted Tower", { timeout: 30_000 }, () => {
   it("is still given what was sent to its old git name", async () => {
     const service = new TowerService({ store: new TowerStore() });
+    service.store.sessions.join({ repo: REPO }, "alice");
     const server = await startHttp(service, { port: 0 });
     process.env.TOWER_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
     try {

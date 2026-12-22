@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -12,6 +11,7 @@ import {
 import { dirname, join } from "node:path";
 import { resolveIdentity } from "@tower/shared";
 import { towerDir } from "./lib.js";
+import { isLiveMark, makeIgnoredFolder } from "./open-windows.js";
 import { git } from "./programs.js";
 import { checkoutRoot, gitDefaults, repoIdentity } from "./repo-identity.js";
 
@@ -113,18 +113,10 @@ function quietly(tidy: () => void): void {
 
 function removeStale(windows: string): void {
   for (const name of readdirSync(windows)) {
-    if (name === ".gitignore") continue;
+    if (name === ".gitignore" || isLiveMark(name)) continue;
     const file = join(windows, name);
     if (Date.now() - statSync(file).mtimeMs > STALE_WINDOW_MS) rmSync(file, { force: true });
   }
-}
-
-/** The folder ignores itself: the repository's .gitignore may say nothing about .tower,
- * and an untracked file makes `tower work` refuse every task. */
-function prepare(windows: string): void {
-  mkdirSync(windows, { recursive: true });
-  const ignore = join(windows, ".gitignore");
-  if (!existsSync(ignore)) writeFileSync(ignore, "*\n");
 }
 
 /** The id already remembered for this window, marked as still in use. */
@@ -153,7 +145,7 @@ export function windowId(
     if (source !== "startup" && source !== "resume" && source !== "fork") {
       return remembered(path) || hook.sessionId;
     }
-    prepare(dirname(path));
+    makeIgnoredFolder(dirname(path));
     // Without the mark, "resume" is a new process that may have been given an old pid.
     const sameWindow = source === "resume" && existsSync(resumeMark(path)) && existsSync(path);
     rmSync(resumeMark(path), { force: true });
@@ -177,7 +169,7 @@ export function closeWindow(
     const path = windowPath(cwd, env);
     if (!path || reason === "clear") return;
     if (reason === "resume") {
-      prepare(dirname(path));
+      makeIgnoredFolder(dirname(path));
       writeFileSync(resumeMark(path), "");
     } else {
       rmSync(path, { force: true });

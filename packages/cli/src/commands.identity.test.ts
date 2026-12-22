@@ -135,6 +135,9 @@ describe("CLI repo identity", () => {
   });
 
   it("the worker finds tasks by repoId and heartbeats under it", async () => {
+    const known = buildService(dir); // or the worker would leave the task alone
+    known.store.sessions.join({ repo: REPO, repoId: sha }, "alice");
+    known.store.close();
     const id = sendFromOtherSpelling("task");
     await cmdWork(
       dir,

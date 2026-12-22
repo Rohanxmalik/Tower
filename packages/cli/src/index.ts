@@ -23,7 +23,7 @@ import {
   type ClaimArgs,
   type SendArgs,
 } from "./commands.js";
-import { cmdWork, type WorkerOptions } from "./worker.js";
+import { cmdWork, PERMISSION_MODES, type WorkerOptions } from "./worker.js";
 import { cmdDemo } from "./demo.js";
 import { cmdDoctor } from "./doctor.js";
 import { cmdToken } from "./token.js";
@@ -78,17 +78,22 @@ Commands:
                              Count tasks+messages waiting for <person>/claude
                              (marks nothing read; for a Claude Code hook)
   work [--auto | --approve remote] [--runner claude|codex|cmd] [--allow-from a,b] [--budget n]
-                             Worker daemon: picks up delegated tasks, runs your local
-                             agent headlessly, commits on a branch, opens a PR, reports
-                             back. Confirms each task in the terminal by default; --auto
-                             runs unattended; --approve remote waits for a board/phone tap.
+                             Worker daemon: starts delegated tasks as they come in, runs
+                             your local agent headlessly, commits on a branch, opens a PR,
+                             reports back. Confirms each task in the terminal by default;
+                             --auto runs unattended; --approve remote waits for a tap on the
+                             board or phone. While an editor window is open on this checkout,
+                             tasks run in a separate copy under .tower/worktrees/.
                              --budget caps tasks per rolling 24h; after a rate-limit
                              failure the worker cools down 10 min and reports low capacity.
-                             --permission-mode bypass lets a task run git/tests/builds
-                             (claude runner) — use only with --approve remote / a trusted clone.
+                             --permission-mode auto lets a task run git/tests/builds, with
+                             Claude's own check on each command; bypass, with none — only with
+                             --approve remote / a trusted clone. Neither may push to main.
+                             --max-concurrent <n> tasks at once (default 1), each in its copy
                              Also: --agent <id> (default <person>/<runner>) --repo <r> (from git)
                              --cmd "<shell>" (runner cmd; the task prompt arrives on stdin)
-                             --interval <s> (poll, default 15) --max-minutes <m> (per task,
+                             --interval <s> (default 15; how often to ask when Tower can't
+                             tell the worker by itself) --max-minutes <m> (per task,
                              default 15) --no-push --no-pr (keep the result local)
   version                    Print the version (also --version, -v)
 
@@ -379,6 +384,7 @@ export async function run(argv: string[]): Promise<number> {
           approve: { type: "string" },
           "allow-from": { type: "string" },
           "max-minutes": { type: "string" },
+          "max-concurrent": { type: "string" },
           budget: { type: "string" },
           "no-push": { type: "boolean" },
           "no-pr": { type: "boolean" },
@@ -399,10 +405,18 @@ export async function run(argv: string[]): Promise<number> {
         process.stderr.write(`unknown --approve "${values.approve}" (only: remote)\n`);
         return 1;
       }
-      const permMode = values["permission-mode"];
-      if (permMode != null && permMode !== "acceptEdits" && permMode !== "bypass") {
+      const concurrent = toNum(values["max-concurrent"]);
+      if (
+        values["max-concurrent"] != null &&
+        !(Number.isInteger(concurrent) && concurrent! >= 1 && concurrent! <= 10)
+      ) {
+        process.stderr.write(`--max-concurrent must be a whole number from 1 to 10\n`);
+        return 1;
+      }
+      const permMode = PERMISSION_MODES.find((mode) => mode === values["permission-mode"]);
+      if (values["permission-mode"] != null && !permMode) {
         process.stderr.write(
-          `unknown --permission-mode "${permMode}" (acceptEdits | bypass). ` +
+          `unknown --permission-mode "${values["permission-mode"]}" (${PERMISSION_MODES.join(" | ")}). ` +
             `bypass lets a task run git/tests/builds — only with --approve remote or a trusted clone.\n`,
         );
         return 1;
@@ -412,7 +426,8 @@ export async function run(argv: string[]): Promise<number> {
         agentId: values.agent ?? localIdentity(cwd, { runner }).agentId,
         repo: values.repo ?? defaults.defaultRepo,
         runner,
-        ...(permMode ? { permissionMode: permMode as "acceptEdits" | "bypass" } : {}),
+        ...(permMode ? { permissionMode: permMode } : {}),
+        ...(concurrent != null ? { maxConcurrent: concurrent } : {}),
         ...(values.cmd ? { cmdTemplate: values.cmd } : {}),
         ...(toNum(values.interval) != null ? { intervalMs: toNum(values.interval)! * 1000 } : {}),
         ...(values.auto ? { auto: true } : {}),
@@ -427,19 +442,10 @@ export async function run(argv: string[]): Promise<number> {
         ...(values["no-push"] ? { push: false } : {}),
         ...(values["no-pr"] ? { pr: false } : {}),
       };
-      if (!opts.auto && !opts.remoteApprove && process.stdin.isTTY) {
-        const { createInterface } = await import("node:readline/promises");
-        const rl = createInterface({ input: process.stdin, output: process.stdout });
-        try {
-          await cmdWork(cwd, { ...opts, ask: (q) => rl.question(q) }, (l) =>
-            process.stdout.write(l + "\n"),
-          );
-        } finally {
-          rl.close();
-        }
-      } else {
-        await cmdWork(cwd, opts, (l) => process.stdout.write(l + "\n"));
-      }
+      const asks = !opts.auto && !opts.remoteApprove && process.stdin.isTTY;
+      await cmdWork(cwd, { ...opts, ...(asks ? { ask: terminalAsk() } : {}) }, (l) =>
+        process.stdout.write(l + "\n"),
+      );
       return 0;
     }
 

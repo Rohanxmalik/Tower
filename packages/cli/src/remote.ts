@@ -37,6 +37,8 @@ async function callTool(client: Client, tool: string, args: Record<string, unkno
   return res.structuredContent;
 }
 
+const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
 export type RemoteCall = (tool: string, args: Record<string, unknown>) => Promise<unknown>;
 
 /** Another route of the same server: `/api/stream` next to `/mcp`, whatever comes before. */
@@ -78,6 +80,44 @@ export async function openRemote(cfg: RemoteConfig): Promise<OpenRemote> {
   };
 }
 
+/** Asking these twice changes nothing: they only read, or say again what is so already. */
+const REPEATABLE: ReadonlySet<string> = new Set([
+  "accept_task", // whoever holds it is told so again
+  "check_collision",
+  "get_decisions",
+  "heartbeat",
+  "heartbeat_worker",
+  "list_claims",
+  "list_tasks",
+  "pending",
+  "propose_intent",
+  "record_reads",
+  "release_claim",
+]);
+
+function isRepeatable(tool: string, args: Record<string, unknown>): boolean {
+  // It marks what it hands out as read, so a second answer would be empty.
+  if (tool === "fetch_messages") return args.unreadOnly === false || args.ids !== undefined;
+  return REPEATABLE.has(tool);
+}
+
+const UNREACHED = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+/** Is it certain that the server never acted on it? It couldn't be reached, or something in
+ * front of it, or a new process that doesn't know this connection, turned the call away. */
+function neverArrived(err: unknown): boolean {
+  const { code, cause } = (err ?? {}) as { code?: unknown; cause?: { code?: unknown } };
+  if ([404, 429, 503].includes(Number(code))) return true;
+  return UNREACHED.has(String(cause?.code ?? code));
+}
+
 /**
  * A remote connection that dials on first use and re-dials after a drop.
  *
@@ -86,6 +126,8 @@ export async function openRemote(cfg: RemoteConfig): Promise<OpenRemote> {
  * otherwise leave every tool throwing for the rest of the day. One retry on a fresh
  * connection covers the common cases (cold start, dropped socket); a genuine outage
  * surfaces as a clear tool error rather than a silent no-op.
+ *
+ * A call that may have been carried out is not repeated: the task would be there twice.
  */
 export function lazyRemote(
   cfg: { url: string; token?: string },
@@ -96,6 +138,7 @@ export function lazyRemote(
   ) => args,
 ): { call: RemoteCall; version: () => Promise<string | undefined>; close: () => Promise<void> } {
   let conn: Promise<OpenRemote> | null = null;
+  let closed = false;
 
   const connect = (): Promise<OpenRemote> => {
     conn ??= openRemote(cfg).catch((err: unknown) => {
@@ -108,19 +151,28 @@ export function lazyRemote(
   const call: RemoteCall = async (tool, args) => {
     let lastError: unknown;
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (closed) throw new Error("The connection to Tower is closed.");
+      let sent = false;
       try {
         const open = await connect();
+        sent = true;
         return await open.call(tool, adapt(args, open.version));
       } catch (err) {
         if (err instanceof ToolRefused) throw err;
         lastError = err;
         conn = null; // drop the socket and dial fresh on the retry
-        if (attempt === 0) log(`Tower: reconnecting to ${cfg.url}…`);
+        if (sent && !neverArrived(err) && !isRepeatable(tool, args)) {
+          throw new Error(
+            `The connection to Tower broke before it answered (${messageOf(err)}), so this may ` +
+              `have happened or not. Look before you do it again: list_tasks, list_claims, or ` +
+              `fetch_messages with unreadOnly false.`,
+          );
+        }
+        if (attempt === 0 && !closed) log(`Tower: reconnecting to ${cfg.url}…`);
       }
     }
-    const reason = lastError instanceof Error ? lastError.message : String(lastError);
     throw new Error(
-      `Tower is unreachable at ${cfg.url} (${reason}). Coordination is NOT enforced for ` +
+      `Tower is unreachable at ${cfg.url} (${messageOf(lastError)}). Coordination is NOT enforced for ` +
         `this call — treat it as unchecked and retry once the server is back.`,
     );
   };
@@ -129,6 +181,7 @@ export function lazyRemote(
     call,
     version: async () => (await connect()).version,
     close: async () => {
+      closed = true;
       const open = conn;
       conn = null;
       if (!open) return;

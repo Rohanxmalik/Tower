@@ -83,6 +83,29 @@ const taskFor = (toAgentId: string): string =>
   }).id;
 const claimArgs = { repo, branch: "main", files: ["a.ts"], purpose: "" };
 
+describe("Tower's own name", () => {
+  it("can't be used by anybody, on a server with one token for all as well", async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await listen(undefined);
+    const call = await as(SHARED);
+    for (const name of ["tower", "Tower/claude", "board"]) {
+      const sent = { fromAgentId: name, toAgentId: "bob", repo, kind: "message", body: "hi" };
+      expect((await call("send_message", sent)).error).toMatch(/name of your own/);
+    }
+    const mine = {
+      fromAgentId: "towerfan/claude",
+      toAgentId: "bob",
+      repo,
+      kind: "message",
+      body: "x",
+    };
+    expect((await call("send_message", mine)).error).toBeUndefined();
+    expect(
+      (await post("/api/message", SHARED, { repo, toAgentId: "bob", body: "hi" })).status,
+    ).toBe(200);
+  });
+});
+
 describe("alice's token can't send, accept, complete, stream or approve as bob", () => {
   it("refuses every tool that says who is calling, and names the right address", async () => {
     const alice = await as(ALICE);
@@ -395,7 +418,7 @@ describe("the shared token", () => {
     expect((await shared("accept_task", { taskId, agentId: "bob" })).ok).toBe(true);
     const { claimId } = await shared("claim_intent", { agentId: "bob", ...claimArgs });
     expect((await shared("release_claim", { claimId })).ok).toBe(true);
-    const old = { fromAgentId: "tower", toAgentId: "bob", repo, body: "x" };
+    const old = { fromAgentId: "Alice Smith", toAgentId: "bob", repo, body: "x" };
     expect((await shared("send_message", old)).id).toBeTypeOf("string");
     expect((await fetch(`${base}/api/board`)).status).toBe(401);
   });

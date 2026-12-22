@@ -75,8 +75,13 @@ export class Delegation {
     if (origin !== "human") this.conversations.checkRate(input.fromAgentId);
     const placed = this.conversations.place(message, origin, named);
     const { id, threadId, held, fromPerson } = placed;
+    const asker =
+      replyTo && input.kind !== "task"
+        ? this.store.messages.windowThatSent(replyTo, input.toAgentId)
+        : undefined;
     this.store.sendMessage({
       ...message,
+      ...(asker ? { toSessionId: asker } : {}),
       id,
       threadId,
       fromPerson,
@@ -255,6 +260,7 @@ export class Delegation {
     if (this.store.tasks.allowForOutage()) this.store.reminders.startAgain();
     this.remindQuiet();
     this.reclaim();
+    this.store.messages.handOn();
     if (this.store.tasks.hasHoldsToRelease()) {
       // They were not even offered it while someone better placed had first call.
       this.store.transaction(() => {
@@ -280,6 +286,7 @@ export class Delegation {
   sessionClosed(sessionId: string): void {
     this.store.tasks.endLeases(sessionId);
     this.reclaim();
+    this.store.messages.handOn();
   }
 
   /** Wake windows that hold a task and seem to have forgotten it. */
@@ -365,8 +372,10 @@ export class Delegation {
     sessionId?: string,
     what: "result" | "unheard" | "news" = "news",
   ): void {
+    const asker = this.store.messages.windowThatSent(task.id, task.fromAgentId);
     this.store.sendMessage({
       ...(what === "result" ? {} : { origin: what === "news" ? "system" : "unknown" }),
+      ...(asker ? { toSessionId: asker } : {}),
       ...this.about(task),
       fromAgentId: from,
       sessionId,

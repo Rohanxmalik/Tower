@@ -307,9 +307,9 @@ export class TowerStore {
     const claims = this.db
       .prepare(`DELETE FROM claims WHERE status != 'active' AND createdAt < ?`)
       .run(cutoff);
-    // What is held waits for a person, however long they take.
+    // What is held waits for a person, however long they take, and then for its reader.
     const messages = this.db
-      .prepare(`DELETE FROM messages WHERE createdAt < ? AND heldAt IS NULL`)
+      .prepare(`DELETE FROM messages WHERE COALESCE(releasedAt, createdAt) < ? AND heldAt IS NULL`)
       .run(cutoff);
     this.db
       .prepare(`DELETE FROM message_reads WHERE messageId NOT IN (SELECT id FROM messages)`)

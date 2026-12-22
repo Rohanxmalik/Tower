@@ -3,7 +3,7 @@ import { normalizeRepoUrl, parseAddress } from "@tower/shared";
 import { transaction } from "./tx.js";
 
 /** Raise this with every change to the DDL or the steps below, or existing files skip it. */
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS claims (
@@ -124,6 +124,7 @@ const LATE_INDEXES = `
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages (threadId, createdAt);
 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages (createdAt);
 CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages (fromPerson, createdAt);
+CREATE INDEX IF NOT EXISTS idx_messages_window ON messages (toSessionId) WHERE toSessionId IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_threads_pair ON threads (pairKey);
 CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks (assigneeAgentId, status);
 CREATE INDEX IF NOT EXISTS idx_events_repo ON events (repoKey, seq);
@@ -205,6 +206,7 @@ function addMissingColumns(db: DatabaseSync): void {
   add("messages", "origin");
   add("messages", "expectsReply", "INTEGER");
   add("messages", "heldAt", "INTEGER");
+  add("messages", "releasedAt", "INTEGER");
   add("messages", "toSessionId");
   add("messages", "fromSessionId");
   add("messages", "fromPerson");

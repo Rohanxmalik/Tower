@@ -1,9 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import type { EventType, Message, MessageKind, MessageOrigin, TowerEvent } from "@tower/shared";
-import { normalizeRepoUrl, resolveRepoKey } from "@tower/shared";
+import { isAddressedTo, normalizeRepoUrl, resolveRepoKey } from "@tower/shared";
 import type { Audience, EventStore } from "./events.js";
 import { addressedTo, repoFilter, type RepoScope, type SqlValue } from "./scope.js";
+import { SESSION_LIVE_MS } from "./tasks.js";
 
 // NOTE: the legacy `messages.readAt` column still exists in the schema for
 // compatibility with old DB files, but read state now lives in `message_reads`
@@ -23,6 +24,11 @@ interface MessageRow {
   origin: string | null;
   heldAt: number | null;
 }
+
+/** Not one's own words: from this window, or to everyone, which is meant for the others. What
+ * another window of the same agent says to it by name is news. */
+const NOT_MINE = `NOT (fromAgentId = ? AND (toAgentId = '*' OR fromSessionId IS NULL
+  OR ? IS NULL OR fromSessionId = ?))`;
 
 /** Kept for a person to release, or from a sender nobody knows: it wakes no one. */
 const WAKES = `heldAt IS NULL AND COALESCE(origin, '') <> 'unknown'`;
@@ -154,6 +160,56 @@ export class MessageStore {
     });
   }
 
+  /** The window a message or task came from, if whoever is writing to `to` can reach it
+   * there: an answer is for the one that asked, and not for its siblings. */
+  windowThatSent(id: string, to: string): string | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT m.fromAgentId, m.fromSessionId FROM messages m
+         JOIN sessions s ON s.sessionId = m.fromSessionId AND s.agentId = m.fromAgentId
+         WHERE m.id = ? AND s.mode = 'listening' AND s.lastSeen >= ? LIMIT 1`,
+      )
+      .get(id, this.now() - SESSION_LIVE_MS);
+    return row && to !== "*" && isAddressedTo(to, String(row.fromAgentId))
+      ? String(row.fromSessionId)
+      : undefined;
+  }
+
+  /**
+   * Answers kept for a window that is gone and hasn't read them: let the agent's other
+   * windows have them. Notices about that window's own work, such as a changed contract,
+   * mean nothing to the others and go with it.
+   */
+  handOn(): void {
+    const left = this.db
+      .prepare(
+        `SELECT * FROM messages m
+         WHERE toSessionId IS NOT NULL AND (kind = 'task_update' OR origin IN ('agent', 'human'))
+           AND NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.messageId = m.id)
+           AND NOT EXISTS (
+             SELECT 1 FROM sessions s WHERE s.sessionId = m.toSessionId AND s.lastSeen >= ?)
+         ORDER BY createdAt, rowid`,
+      )
+      .all(this.now() - SESSION_LIVE_MS) as unknown as (MessageRow & {
+      repoKey: string;
+      fromSessionId: string | null;
+    })[];
+    if (left.length === 0) return;
+    this.transaction(() => {
+      const open = this.db.prepare(`UPDATE messages SET toSessionId = NULL WHERE id = ?`);
+      for (const row of left) {
+        open.run(row.id);
+        if (row.heldAt !== null || row.origin === "unknown") continue;
+        this.events.append({
+          event: messageEvent(rowToMessage(row)),
+          repoKey: row.repoKey,
+          refId: row.id,
+          fromSessionId: row.fromSessionId ?? undefined,
+        });
+      }
+    });
+  }
+
   /** The thread a message is in. */
   find(id: string): { threadId: string } | undefined {
     const row = this.db
@@ -198,15 +254,16 @@ export class MessageStore {
       .all(threadId) as unknown as ReturnType<MessageStore["saidIn"]>;
   }
 
-  /** Tasks, or messages, agents have sent in a thread since `since` that still count. */
-  countIn(threadId: string, what: "task" | "message", since: number): number {
+  /** Tasks, or messages, two have sent each other since `since` that still count, in
+   * however many conversations. */
+  countBetween(pairKey: string, what: "task" | "message", since: number): number {
     const row = this.db
       .prepare(
-        `SELECT COUNT(*) AS n FROM messages
-         WHERE threadId = ? AND (kind = 'task') = ? AND origin = 'agent' AND cleared IS NULL
-           AND createdAt > ?`,
+        `SELECT COUNT(*) AS n FROM messages m JOIN threads t ON t.id = m.threadId
+         WHERE t.pairKey = ? AND (m.kind = 'task') = ? AND m.origin = 'agent'
+           AND m.cleared IS NULL AND m.createdAt > ?`,
       )
-      .get(threadId, what === "task" ? 1 : 0, since);
+      .get(pairKey, what === "task" ? 1 : 0, since);
     return Number(row!.n);
   }
 
@@ -222,12 +279,15 @@ export class MessageStore {
     return Number(row!.n);
   }
 
-  /** A person stepped into this thread: what is in it no longer counts against it, nor
-   * what these people have sent against their totals. */
-  settle(threadId: string, persons: string[]): void {
+  /** A person stepped in between these two: what they have said no longer counts against
+   * them, nor what either has sent against their totals. */
+  settle(pairKey: string, persons: string[]): void {
     this.db
-      .prepare(`UPDATE messages SET cleared = 1 WHERE threadId = ? AND cleared IS NULL`)
-      .run(threadId);
+      .prepare(
+        `UPDATE messages SET cleared = 1
+         WHERE threadId IN (SELECT id FROM threads WHERE pairKey = ?) AND cleared IS NULL`,
+      )
+      .run(pairKey);
     const total = this.db.prepare(
       `UPDATE messages SET clearedTotal = 1 WHERE fromPerson = ? AND clearedTotal IS NULL`,
     );
@@ -263,9 +323,9 @@ export class MessageStore {
       toSessionId: string | null;
       fromSessionId: string | null;
     })[];
-    const free = this.db.prepare(`UPDATE messages SET heldAt = NULL WHERE id = ?`);
+    const free = this.db.prepare(`UPDATE messages SET heldAt = NULL, releasedAt = ? WHERE id = ?`);
     for (const row of rows) {
-      free.run(row.id);
+      free.run(this.now(), row.id);
       const msg = rowToMessage({ ...row, heldAt: null });
       if (msg.kind !== "task") {
         this.events.append({
@@ -291,7 +351,7 @@ export class MessageStore {
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS n FROM messages m
-         WHERE m.fromAgentId != ? AND ${mine.sql} AND m.heldAt IS NULL
+         WHERE ${NOT_MINE} AND ${mine.sql} AND m.heldAt IS NULL
            AND (m.toSessionId IS NULL OR ? IS NULL OR m.toSessionId = ?)
            AND NOT EXISTS (
              SELECT 1 FROM message_reads r WHERE r.messageId = m.id AND r.agentId = ?
@@ -300,6 +360,8 @@ export class MessageStore {
       )
       .get(
         agentId,
+        sessionId ?? null,
+        sessionId ?? null,
         ...mine.params,
         sessionId ?? null,
         sessionId ?? null,
@@ -326,8 +388,9 @@ export class MessageStore {
   }): Message[] {
     const unreadOnly = filter.unreadOnly ?? true;
     const mine = addressedTo(filter.agentId);
-    const clauses = ["fromAgentId != ?", mine.sql, "heldAt IS NULL"];
-    const params: SqlValue[] = [filter.agentId, ...mine.params];
+    const window = filter.sessionId ?? null;
+    const clauses = [NOT_MINE, mine.sql, "heldAt IS NULL"];
+    const params: SqlValue[] = [filter.agentId, window, window, ...mine.params];
     if (filter.ids) {
       clauses.push("id IN (SELECT value FROM json_each(?))");
       params.push(JSON.stringify(filter.ids));
@@ -384,7 +447,7 @@ export class MessageStore {
         `SELECT messages.*, (SELECT type FROM events WHERE refId = messages.id LIMIT 1) AS eventType
          FROM messages
          WHERE kind != 'task' AND ${mine.sql} AND ${repo.sql} AND ${WAKES}
-           AND NOT (fromAgentId = ? AND (fromSessionId IS NULL OR ? IS NULL OR fromSessionId = ?))
+           AND ${NOT_MINE}
            AND (toSessionId IS NULL OR ? IS NULL OR toSessionId = ?)
            AND NOT EXISTS (
              SELECT 1 FROM message_reads r WHERE r.messageId = messages.id AND r.agentId = ?)

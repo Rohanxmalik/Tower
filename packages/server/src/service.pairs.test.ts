@@ -127,6 +127,28 @@ describe("counts", () => {
     expect(sent.slice(-30).every((s) => s.held)).toBe(true);
   });
 
+  it("a loop too slow for any hourly limit ends as well, however long the breaks", () => {
+    const ring = ["alice/claude", "bob/claude", "carol/claude"];
+    const sent = Array.from({ length: 1_200 }, (_, i) => {
+      clock.t += 26_000; // about half a minute for each answer
+      return send(ring[i % 3]!, ring[(i + 1) % 3]!, remark(i));
+    });
+    expect(sent.length - held(sent)).toBeLessThanOrEqual(900);
+    expect(sent.slice(-60).every((s) => s.held)).toBe(true);
+
+    fresh();
+    const tasks = Array.from({ length: 260 }, (_, i) => {
+      clock.t += i % 50 ? 2 * MINUTE : 2 * HOUR; // long enough to be a new conversation
+      const [from, to] = i % 2 ? ["bob/claude", "alice/claude"] : ["alice/claude", "bob/claude"];
+      return send(from!, to!, remark(i), { kind: "task" });
+    });
+    expect(tasks.length - held(tasks)).toBe(200);
+    human("bob", "carry on", { replyTo: tasks.at(-1)!.id });
+    const [last] = tasks.slice(-1);
+    expect(service.listTasks({}).tasks.find((t) => t.id === last!.id)!.held).toBeUndefined();
+    expect(send("alice/claude", "bob", remark(999), { kind: "task" }).held).toBeUndefined();
+  });
+
   it("task, result, next task is stopped after 30 in an hour", () => {
     const sent = Array.from({ length: 31 }, (_, i) => {
       const [from, to] = i % 2 ? ["bob/claude", "alice/claude"] : ["alice/claude", "bob/claude"];
@@ -326,6 +348,50 @@ describe("the limit on the board", () => {
     expect(measured(scopes.name)).toEqual([10, 10]);
     conversations.setRepoTurns(scopes.name, 25);
     expect(measured(scopes.project)).toEqual([25, 25]);
+  });
+});
+
+describe("what a person does to a conversation", () => {
+  const next = (i: number) =>
+    send(i % 2 ? "bob/claude" : "alice/claude", i % 2 ? "alice" : "bob", remark(i));
+
+  it("Stop on an older one stops the two who are in it now, and Continue lets them go on", () => {
+    const old = chat(7)[0]!.threadId!;
+    expect(threads()[0]!.needsHuman).toBe("limit");
+    clock.t += 2 * HOUR;
+    const now = next(8);
+    expect(now.threadId).not.toBe(old);
+    service.conversations.stop(old);
+    expect(next(9)).toMatchObject({ held: true, heldReason: "stopped" });
+    service.conversations.resume(old);
+    expect(next(10).held).toBeUndefined();
+    expect(threads().every((t) => t.held === 0)).toBe(true);
+  });
+
+  it("a limit set or Continue pressed after a long break still counts", () => {
+    const thread = chat(2)[0]!.threadId!;
+    clock.t += 3 * HOUR;
+    service.conversations.setThreadLimit(thread, 25);
+    expect(held(Array.from({ length: 23 }, (_, i) => next(i + 2)))).toBe(0);
+    expect(threads()).toHaveLength(1);
+
+    fresh();
+    const paused = chat(7)[0]!.threadId!;
+    clock.t += 3 * HOUR;
+    service.conversations.resume(paused);
+    expect(next(8).threadId).toBe(paused);
+  });
+
+  it("raising the limit lets a paused one go on, also when the repo's was raised before", () => {
+    const thread = chat(7)[0]!.threadId!;
+    service.conversations.setRepoTurns({ repo }, 25);
+    service.conversations.setThreadLimit(thread, 25);
+    expect(threads()[0]).toMatchObject({ held: 0, limit: 25 });
+
+    fresh();
+    const low = chat(7)[0]!.threadId!;
+    service.conversations.setThreadLimit(low, 3); // lower is no reason to go on
+    expect(threads()[0]).toMatchObject({ held: 1, limit: 3 });
   });
 });
 

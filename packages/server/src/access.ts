@@ -25,16 +25,18 @@ export class Access {
 
   /** Call yourself this, as an agent or as the author of something. */
   speakAs(name: string): string | undefined {
-    if (this.listed.size === 0) return undefined;
     const claimed = personOf(name);
     const { person } = this.caller;
+    if (claimed === "tower" && person !== claimed) {
+      return `"tower" is what Tower itself goes by. Use a name of your own.`;
+    }
+    if (this.listed.size === 0) return undefined;
     if (person) {
       return claimed === person
         ? undefined
         : `This token belongs to ${person}, so call yourself "${person}/<runner>", ` +
             `for example "${person}/claude". You sent "${name}".`;
     }
-    if (claimed === "tower") return `"tower" is what Tower itself goes by. Use a name of your own.`;
     const owner = this.listed.has(claimed) ? claimed : this.ownerOfOldHook(name);
     return owner === undefined
       ? undefined
@@ -54,7 +56,12 @@ export class Access {
     const a = (args ?? {}) as Record<string, unknown>;
     // `author` signs a decision, and one tagged "rule" goes into everybody's prompts.
     for (const id of [a.agentId, a.fromAgentId, a.author]) {
-      const refused = typeof id === "string" ? this.speakAs(id) : undefined;
+      if (typeof id !== "string") continue;
+      // On the people's routes it is what somebody goes by who gives no name.
+      if (personOf(id) === "board" && this.caller.person !== "board") {
+        return `"board" stands for a person writing on the board. Use a name of your own.`;
+      }
+      const refused = this.speakAs(id);
       if (refused) return refused;
     }
     // Tower ignores old names here (see `ignoreOldNames`), but this one deserves an answer.

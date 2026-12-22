@@ -8,6 +8,9 @@ import { personOf, type TowerEvent } from "@tower/shared";
  * is dropped without a word. So being heard has to be shown. Claude shows it by accepting a
  * task, or answering a message, that it can only know about from here. Until then nothing
  * is marked as read, and a failure means that something is said twice, not never.
+ *
+ * The hooks also tell Claude that there is mail, and then it looks. What it has seen that
+ * way proves nothing about this one.
  */
 
 /** The parameters of `notifications/claude/channel`. Keys of `meta` may only hold letters,
@@ -32,6 +35,13 @@ const MAX_TEXT = 4_000;
 const MAX_META = 200;
 /** How long an offer to this agent by name may go unanswered. */
 const ANSWER_MS = 5 * 60_000;
+/** Tools whose answers name tasks and messages. */
+const REVEALING: ReadonlySet<string> = new Set([
+  "fetch_messages",
+  "list_tasks",
+  "propose_intent",
+  "next_task",
+]);
 /** Not teammates, but who a teammate speaks through. */
 const ALWAYS = ["board", "tower"];
 
@@ -81,8 +91,11 @@ export class Channel {
   private hearing = true;
   /** Delivered, and still unread as far as the server knows. */
   private unread: string[] = [];
-  /** Everything Claude could prove itself with. */
-  private readonly brought = { tasks: new Set<string>(), messages: new Set<string>() };
+  /** Everything Claude could prove itself with, and when it was brought. */
+  private readonly brought = {
+    tasks: new Map<string, number>(),
+    messages: new Map<string, number>(),
+  };
   /** Offers to this agent by name, and when they were made. */
   private readonly unanswered = new Map<string, number>();
 
@@ -97,7 +110,8 @@ export class Channel {
     return this.members.has(person) || person === personOf(this.opts.self);
   }
 
-  /** Throws when the notification can't be sent, so that the event isn't counted as seen. */
+  /** Throws when the notification can't be sent. It isn't tried again in this window, but it
+   * stays unread, so a hook or the next window brings it up. */
   async deliver(event: TowerEvent): Promise<void> {
     if (!this.mayWake(event.from)) {
       this.opts.log(
@@ -107,9 +121,9 @@ export class Channel {
       return;
     }
     await this.opts.notify(toNote(event));
-    if (event.messageId) this.brought.messages.add(event.messageId);
+    if (event.messageId) this.brought.messages.set(event.messageId, this.now());
     if (event.taskId && event.type === "task_offered") {
-      this.brought.tasks.add(event.taskId);
+      this.brought.tasks.set(event.taskId, this.now());
       if (event.to !== "*") this.unanswered.set(event.taskId, this.now());
     }
     const id = event.messageId ?? event.taskId; // a task has the id of its message
@@ -119,6 +133,11 @@ export class Channel {
 
   /** Claude is calling a tool. */
   async called(tool: string, args: Record<string, unknown>): Promise<void> {
+    if (REVEALING.has(tool)) {
+      this.brought.tasks.clear();
+      this.brought.messages.clear();
+      return;
+    }
     if (!this.proves(tool, args)) return;
     this.proven = true;
     this.hearing = true;
@@ -126,12 +145,16 @@ export class Channel {
     await this.markRead();
   }
 
+  /** Only soon after it was brought: later its user may have read it out from the board. */
   private proves(tool: string, { taskId, replyTo }: Record<string, unknown>): boolean {
+    const isRecent = (at: number | undefined): boolean =>
+      at !== undefined && this.now() - at <= ANSWER_MS;
     if (tool === "send_message") {
-      return typeof replyTo === "string" && this.brought.messages.has(replyTo);
+      return typeof replyTo === "string" && isRecent(this.brought.messages.get(replyTo));
     }
     if (tool !== "accept_task" || typeof taskId !== "string" || taskId === "") return false;
-    return [...this.brought.tasks].some((id) => id.startsWith(taskId)); // or its first 8
+    // Or its first 8.
+    return [...this.brought.tasks].some(([id, at]) => id.startsWith(taskId) && isRecent(at));
   }
 
   /** What to tell the server about this window. "Listening" gives it first call on tasks,
@@ -140,6 +163,7 @@ export class Channel {
     const overdue = [...this.unanswered.values()].some((at) => this.now() - at > ANSWER_MS);
     if (overdue && this.hearing) {
       this.hearing = false;
+      this.proven = false; // whatever was heard before, what comes now may not be
       this.opts.log(
         `Tower: Claude hasn't reacted to a task sent to it, so this window may not be hearing ` +
           `Tower. Was it opened with "tower start"?`,

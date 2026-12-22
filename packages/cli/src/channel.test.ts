@@ -160,6 +160,39 @@ describe("is it really being heard?", () => {
     expect(channel.mode()).toBe("listening"); // t1 isn't held against it again
   });
 
+  it("answering what it was told by the hook, or found by looking, proves nothing", async () => {
+    // With channels switched off by an administrator, this is all that ever happens.
+    for (const tool of ["fetch_messages", "list_tasks", "propose_intent", "next_task"]) {
+      const channel = make();
+      await channel.deliver(message("m1"));
+      await channel.deliver(offer("t1"));
+      await channel.called(tool, {});
+      await channel.called("send_message", { replyTo: "m1" });
+      await channel.called("accept_task", { taskId: "t1" });
+      await channel.deliver(message("m2"));
+      expect(read).toEqual([]);
+      await channel.called("send_message", { replyTo: "m2" }); // only from here
+      expect(read).toEqual([["m1", "t1", "m2"]]);
+      read = [];
+    }
+  });
+
+  it("an answer long after isn't proof either, and trust ends with the first silence", async () => {
+    const channel = make();
+    await channel.deliver(message("m1"));
+    clock += 6 * MINUTE;
+    await channel.called("send_message", { replyTo: "m1" }); // its user may have read it out
+    expect(read).toEqual([]);
+    await channel.deliver(message("m2"));
+    await channel.called("send_message", { replyTo: "m2" });
+    expect(read).toEqual([["m1", "m2"]]);
+    await channel.deliver(offer("t1"));
+    clock += 6 * MINUTE;
+    expect(channel.mode()).toBe("interactive");
+    await channel.deliver(message("m3"));
+    expect(read).toEqual([["m1", "m2"], ["t1"]]);
+  });
+
   it("nobody has to answer an offer to everyone", async () => {
     const channel = make();
     await channel.deliver(offer("t1", { to: "*" }));

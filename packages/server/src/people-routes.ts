@@ -82,7 +82,8 @@ function messageRoute(app: Express, service: TowerService, gate: RouteGate): voi
     const fromAgentId = signedBy(caller, message.fromAgentId);
     const refused = gate.accessFor(caller).speakAs(fromAgentId);
     if (refused) return void res.status(403).json({ error: refused });
-    const sent = { ...message, fromAgentId, kind: "message" as const };
+    // Nobody walks up to somebody else's agent to be ignored.
+    const sent = { ...message, fromAgentId, kind: "message" as const, expectsReply: true };
     res.json(service.sendMessage(sent, { human: true }, thread));
   });
 }

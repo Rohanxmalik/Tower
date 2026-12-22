@@ -128,7 +128,8 @@ export class EventStore {
     const session = to.sessionId ?? null;
     const events = this.db
       .prepare(
-        // The last condition: what this window did itself is no news to it. When it isn't
+        // The last condition: what this window did itself is no news to it, and what an
+        // agent says to everyone is meant for the others, not for its own windows. When it isn't
         // known which window did it, it counts as this one, except for an offer by name:
         // that is work somebody handed to their own agent. And of several offers of one
         // task only the newest: a client can't tell that they are the same.
@@ -139,6 +140,7 @@ export class EventStore {
            AND (type = 'task_offered' OR NOT EXISTS (
              SELECT 1 FROM message_reads r WHERE r.messageId = events.refId AND r.agentId = ?))
            AND NOT (fromAgentId = ? AND CASE
+             WHEN type <> 'task_offered' AND toAgentId = '*' THEN 1
              WHEN fromSessionId IS NOT NULL THEN ? IS NULL OR fromSessionId = ?
              ELSE type <> 'task_offered' OR toAgentId = '*' END)
            AND NOT (type = 'task_offered' AND EXISTS (

@@ -17,6 +17,11 @@ export const BROADCASTS_PER_HOUR = 20;
 export const BROADCAST_TASKS_PER_HOUR = 30;
 /** One person's messages in an hour, to anybody, as a multiple of the repo's turn limit. */
 export const TOTAL_PER_TURN_LIMIT = 10;
+/** The most since a person last stepped in, however slowly it goes: tasks two have given
+ * each other, and one person's messages as a multiple of the turn limit. The hourly limits
+ * only slow a loop down. */
+export const TASKS_UNWATCHED = 200;
+export const UNWATCHED_PER_TURN_LIMIT = 50;
 /** This many messages from one speaker, all saying the same, pause a conversation. */
 export const REPEATS = 3;
 const REPEAT_SCORE = 0.8;

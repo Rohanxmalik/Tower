@@ -17,7 +17,9 @@ import {
   NO_TURNS,
   REPEATS,
   TASKS_PER_HOUR,
+  TASKS_UNWATCHED,
   TOTAL_PER_TURN_LIMIT,
+  UNWATCHED_PER_TURN_LIMIT,
   isBroadcast,
   isRepeating,
   isUsedUp,
@@ -187,23 +189,28 @@ export class Conversations {
     speaker: Speaker,
     input: SendMessageInput,
   ): HeldReason | undefined {
-    const broadcast = isBroadcast(thread.pairKey);
-    const since = this.store.now() - HOUR_MS;
+    const { messages } = this.store;
+    const { pairKey } = thread;
+    const broadcast = isBroadcast(pairKey);
+    const hour = this.store.now() - HOUR_MS;
+    const EVER = 0;
     if (input.kind === "task") {
       const max = broadcast ? BROADCAST_TASKS_PER_HOUR : TASKS_PER_HOUR;
-      const used = this.store.messages.countIn(thread.id, "task", since);
-      return used >= max ? "limit" : undefined;
+      const tasks: Count[] = [
+        { used: messages.countBetween(pairKey, "task", hour), max },
+        { used: messages.countBetween(pairKey, "task", EVER), max: TASKS_UNWATCHED },
+      ];
+      return isUsedUp(tasks) ? "limit" : undefined;
     }
     if (this.repeats(thread, speaker, input.body)) return "repeating";
     const repoTurns = this.repoTurns(keysOf(input)[0]!, input.repo);
+    const { person } = speaker;
     const counts: Count[] = [
-      {
-        used: this.store.messages.countFrom(speaker.person, since),
-        max: repoTurns * TOTAL_PER_TURN_LIMIT,
-      },
+      { used: messages.countFrom(person, hour), max: repoTurns * TOTAL_PER_TURN_LIMIT },
+      { used: messages.countFrom(person, EVER), max: repoTurns * UNWATCHED_PER_TURN_LIMIT },
     ];
     if (broadcast) {
-      const used = this.store.messages.countIn(thread.id, "message", since);
+      const used = messages.countBetween(pairKey, "message", hour);
       counts.push({ used, max: BROADCASTS_PER_HOUR });
     }
     return isUsedUp(counts) || turns > this.limitOf(thread) ? "limit" : undefined;
@@ -231,8 +238,11 @@ export class Conversations {
 
   /** A person has stepped in: the counts start over and what was held goes out. */
   private restart(thread: Thread): void {
-    this.store.threads.save({ ...thread, turns: 0, lastSpeaker: null, needsHuman: null });
-    this.store.messages.settle(thread.id, personsIn(thread.pairKey));
+    // Now, or after an hour of silence the next message would start another conversation,
+    // without the limit a person has just set here.
+    const activeAt = this.store.now();
+    this.store.threads.save({ ...thread, turns: 0, lastSpeaker: null, needsHuman: null, activeAt });
+    this.store.messages.settle(thread.pairKey, personsIn(thread.pairKey));
     this.store.messages.release(thread.id, ({ id, kind, sessionId }) => {
       if (kind !== "task") return;
       this.store.tasks.release(id);
@@ -259,18 +269,23 @@ export class Conversations {
   /** A higher limit is a person's answer to a conversation that ran into the old one. */
   setThreadLimit(threadId: string, turnLimit: number): boolean {
     return this.change(threadId, (thread) => {
-      const before = this.limitOf(thread);
-      const raised = turnLimit > before && turnLimit > thread.turns;
-      this.store.threads.save({ ...thread, turnLimit });
-      if (thread.needsHuman === "limit" && raised) this.restart({ ...thread, turnLimit });
+      const enough = turnLimit >= this.limitOf(thread) && turnLimit > thread.turns;
+      const changed = { ...thread, turnLimit, activeAt: this.store.now() };
+      this.store.threads.save(changed);
+      if (thread.needsHuman === "limit" && enough) this.restart(changed);
     });
   }
 
+  /** What a person does to a conversation on the board goes for the two who are in it. After
+   * an hour of silence they have another one, and that is the one they are talking in. */
   private change(threadId: string, apply: (thread: Thread) => void): boolean {
     return this.store.transaction(() => {
       const thread = this.store.threads.get(threadId);
-      if (thread) apply(thread);
-      return thread !== undefined;
+      if (!thread) return false;
+      const current = this.store.threads.current(thread.pairKey);
+      apply(thread);
+      if (current && current.id !== thread.id) apply(current);
+      return true;
     });
   }
 

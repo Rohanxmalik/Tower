@@ -1,6 +1,6 @@
 {
   "name": "tower-mcp",
-  "version": "0.12.1",
+  "version": "0.13.0",
   "mcpName": "io.github.Rohanxmalik/tower",
   "description": "Multiplayer for AI coding agents — delegate tasks across machines, see every claim, task and reply on one shared board, and catch collisions before the first keystroke. Over MCP, model-agnostic (Claude Code, Cursor, Codex).",
   "type": "module",

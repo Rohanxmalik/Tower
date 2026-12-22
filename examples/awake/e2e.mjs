@@ -99,6 +99,7 @@ class Tower {
         TOWER_TOKEN: TOKEN,
         TOWER_DATA_DIR: this.data,
         TOWER_SESSION_FIRST_MS: String(SESSION_FIRST_MS),
+        TOWER_MESSAGES_PER_MIN: "100", // only here: alice says a lot in a few seconds
       },
     });
     const healthy = () =>
@@ -312,7 +313,7 @@ async function windowBeforeWorker(tower) {
   const file = execFileSync("git", ["show", `${branch}:done.txt`], { cwd, env: clean }).toString();
   same("the worker's branch", file, "by the worker");
   writeFileSync(join(cwd, ".tower", "STOP"), "");
-  await worker.gone;
+  await until("the worker stops", () => !running.has(worker));
   await Promise.all([alice.close(), bob.close()]);
   return `the worker took over after ${took} ms`;
 }
@@ -355,13 +356,19 @@ async function closedWindowGivesTheTaskBack(tower, how) {
 async function nothingLostWhenTheServerDies() {
   const tower = await Tower.start("restarts");
   const team = makeTeam();
-  const bob = await openWindow(tower, team, "bob");
+  const [alice, bob] = [
+    await openWindow(tower, team, "alice"),
+    await openWindow(tower, team, "bob"),
+  ];
   const { repo } = team;
+  const to = `${team.bob}/claude`;
   const sent = [];
   for (let i = 0; i < 24; i++) {
-    const body = `message ${i}`;
+    // From a person, from an agent, and work.
+    const body = `${["a word", "a question", "a task"][i % 3]}, ${i}`;
     sent.push(body);
-    await tower.person("message", { repo, toAgentId: `${team.bob}/claude`, body });
+    if (i % 3 === 0) await tower.person("message", { repo, toAgentId: to, body });
+    else await alice.call("send_message", i % 3 === 1 ? message(to, body) : task(to, body));
     if (i % 8 === 5) {
       await tower.kill(); // no goodbye: every connection just breaks
       if (i === 13) await wait(1_500);
@@ -375,9 +382,9 @@ async function nothingLostWhenTheServerDies() {
     bob.woken.map((e) => e.text),
     sent,
   );
-  await bob.close();
+  await Promise.all([alice.close(), bob.close()]);
   await tower.kill();
-  return `${sent.length} messages, 3 crashes`;
+  return `${sent.length} messages and tasks, 3 crashes`;
 }
 
 async function pingPongEnds(tower) {

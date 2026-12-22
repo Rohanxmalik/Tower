@@ -1,7 +1,7 @@
 import { TowerEvent } from "@tower/shared";
-import { errorText, type OnEvent } from "./stream-context.js";
+import { errorText, type Context, type OnEvent, type StreamTiming } from "./stream-context.js";
 
-/** How many keys are remembered, to drop what arrives a second time. */
+/** How many keys are remembered at least, to drop what arrives a second time. */
 const REMEMBERED = 1_000;
 
 export interface Delivery {
@@ -16,10 +16,10 @@ export interface Delivery {
 /** One queue for every way an event can come in, so each arrives once and in order. */
 export function createDelivery(
   onEvent: OnEvent,
-  log: (line: string) => void,
-  closed: AbortSignal,
+  { log, closed, slowMs }: Pick<Context, "log" | "closed"> & Pick<StreamTiming, "slowMs">,
 ): Delivery {
   const seen = new Set<string>();
+  let room = REMEMBERED;
   let position: string | undefined;
   let tail: Promise<void> = Promise.resolve();
 
@@ -27,7 +27,7 @@ export function createDelivery(
   const isNew = (key: string): boolean => {
     const known = seen.delete(key);
     seen.add(key);
-    if (seen.size > REMEMBERED) seen.delete(seen.values().next().value!);
+    if (seen.size > room) seen.delete(seen.values().next().value!);
     return !known;
   };
 
@@ -38,11 +38,22 @@ export function createDelivery(
       const where = parsed.error.issues.map((i) => i.path.join(".") || i.message).join(", ");
       return log(`could not read an event, skipped it (${where})`);
     }
-    if (!isNew(parsed.data.key)) return;
+    const { key, type, from } = parsed.data;
+    if (!isNew(key)) return;
+    const slow = setTimeout(() => {
+      const seconds = Math.round(slowMs / 1000);
+      log(
+        `still busy with a ${type} (${key}) from ${from} after ${seconds} s, ` +
+          `and nothing else is handed on until that is done`,
+      );
+    }, slowMs);
+    slow.unref();
     try {
       await onEvent(parsed.data);
     } catch (err) {
       log(`handling an event failed, carrying on — ${errorText(err)}`);
+    } finally {
+      clearTimeout(slow);
     }
   };
 
@@ -50,6 +61,8 @@ export function createDelivery(
     accept(events, id) {
       tail = tail
         .then(async () => {
+          // All unread mail can come again at once, with what arrived since.
+          room = Math.max(room, 2 * events.length);
           for (const event of events) await deliver(event);
           // Only now: if this process dies in between, the event comes again.
           if (id && !closed.aborted) position = id;

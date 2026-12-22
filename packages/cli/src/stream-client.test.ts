@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { TowerService, TowerStore } from "@tower/server";
 import { DEFAULT_TIMING } from "./stream-client.js";
+import { OldTower } from "./old-tower.test-helpers.js";
 import {
   backend,
   connected,
@@ -17,7 +18,6 @@ import {
   settle,
   useTower,
   who,
-  type Seen,
   repo,
   repoId,
 } from "./stream-client.test-helpers.js";
@@ -275,6 +275,37 @@ describe("the stream", () => {
     expect(second!.at - first!.at).toBeGreaterThanOrEqual(900);
   });
 
+  it("a retry-after of hours, or past every timer, is cut short and said once", async () => {
+    for (const after of ["7200", "Fri, 31 Dec 9999 23:59:59 GMT"]) {
+      proxy.requests.length = 0;
+      let busy = 2;
+      proxy.faults.answer = (r) =>
+        r.path === "/api/stream" && busy-- > 0
+          ? { status: 503, headers: { "retry-after": after } }
+          : undefined;
+      const bob = listen({
+        identity: who("bob/claude", after.slice(0, 3)),
+        timing: { maxAskedMs: 300 },
+      });
+      await vi.waitFor(() => expect(streamRequests()).toHaveLength(3), 5_000);
+      const [first, second] = streamRequests();
+      expect(second!.at - first!.at).toBeGreaterThanOrEqual(250);
+      expect(bob.said(/asked .* to wait/)).toBe(1);
+      await bob.close();
+    }
+    expect(DEFAULT_TIMING.maxAskedMs).toBe(300_000);
+  });
+
+  it("a stream that is cut again and again right after it opens is said once", async () => {
+    const bob = listen();
+    for (let i = 0; i < 6; i++) {
+      await connected();
+      proxy.cut();
+      await settle(20);
+    }
+    await vi.waitFor(() => expect(bob.said(/keeps being cut/)).toBe(1), 5_000);
+  });
+
   it("drops a connection that goes silent and opens another", async () => {
     await restart("tower.db", { keepaliveMs: 60_000 });
     listen({ timing: { idleMs: 150 } });
@@ -342,78 +373,24 @@ describe("when polling fails too", () => {
   });
 
   it("asks the older way when polling finds no stream address either", async () => {
-    proxy.faults.answer = (r) => {
-      if (r.path !== "/api/stream") return undefined;
-      return { status: r.poll ? 404 : 502 };
-    };
-    send("fix it", { toAgentId: "bob", kind: "task" });
+    new OldTower();
+    const { answer } = proxy.faults;
+    proxy.faults.answer = (r) =>
+      r.path === "/api/stream" ? { status: r.poll ? 404 : 502 } : answer!(r);
     const bob = listen();
     await vi.waitFor(() => expect(bob.said(/older than 0.13/)).toBe(1), 5_000);
   });
-});
 
-describe("a 0.12 server", () => {
-  /** 0.12.1 files a task under the repo's name alone, and finds nothing when asked with a
-   * repo id or project id as well. */
-  const as012 = (r: Seen) => {
-    if (r.path === "/api/stream") return { status: 404 };
-    if (!(r.args?.repoId ?? r.args?.projectId)) return undefined;
-    const none =
-      r.tool === "list_tasks"
-        ? { tasks: [] }
-        : r.tool === "pending"
-          ? { unreadMessages: 0, openTasks: 0 }
-          : undefined;
-    if (!none) return undefined;
-    const result = { content: [], structuredContent: none };
-    return {
-      status: 200,
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: r.id, result }),
+  it("says why, and what it couldn't read", async () => {
+    proxy.faults.answer = (r) => {
+      if (r.path !== "/api/stream") return undefined;
+      if (!r.poll) return { status: 502, body: '{"error":"nobody home"}' };
+      return { status: 200, body: JSON.stringify({ id: "abcdef01-1", reset: false, events: {} }) };
     };
-  };
-
-  it("works against a 0.12 server", async () => {
-    let old = true;
-    proxy.faults.answer = (r) => (old ? as012(r) : undefined);
-    proxy.faults.rewrite = (body) =>
-      old ? body.replace(/"version":"[\d.]+"/, '"version":"0.12.1"') : body;
-    const task = send("fix login", { toAgentId: "bob", kind: "task", files: ["a.ts"] });
-    const bob = listen({
-      identity: { ...who("bob/claude", "0123456789"), legacyId: "Bob Builder", projectId: "acme" },
-    });
-    await bob.waitFor(2);
-    await settle(200);
-    expect(bob.events).toHaveLength(2);
-    expect(bob.events[0]).toMatchObject({
-      type: "task_offered",
-      key: `task:${task}`,
-      taskId: task,
-      from: "alice/claude",
-      body: "fix login",
-      files: ["a.ts"],
-    });
-    expect(bob.events[1]).toMatchObject({
-      type: "message",
-      from: "tower",
-      body: "You have 1 unread messages. Call fetch_messages to read them.",
-    });
-    send("hello", { toAgentId: "bob/claude" });
-    await bob.waitFor(3);
-    expect(bob.events[2]!.body).toMatch(/unread/);
-    const asked = proxy.requests.filter((r) => r.tool === "list_tasks");
-    expect([...new Set(asked.map((r) => r.args!.forAgentId))]).toEqual([
-      "bob/claude",
-      "bob",
-      "Bob Builder",
-    ]);
-    expect(beats()[0]!.args).toMatchObject({ agentId: "bob/claude", sessionId: "0123456789" });
-    expect(proxy.requests.some((r) => r.tool === "fetch_messages")).toBe(false);
-
-    old = false; // upgraded
-    await connected();
-    send("after the upgrade", { projectId: "acme" });
-    await vi.waitFor(() => expect(bob.bodies()).toContain("after the upgrade"), 5_000);
+    const bob = listen();
+    await vi.waitFor(() => expect(polls().length).toBeGreaterThan(1), 5_000);
+    expect(bob.said(/polling instead.*nobody home/)).toBe(1);
+    expect(bob.said(/no list of events/)).toBeGreaterThan(0);
   });
 });
 
@@ -461,15 +438,22 @@ describe("closing", () => {
     expect(bob.logs).toHaveLength(logged);
     expect(proxy.requests).toHaveLength(asked);
     expect(backend.service.store.sessions.list(60_000)).toHaveLength(1);
+  });
 
+  it("a process with nothing else to do gets past close(), even with a stuck handler", async () => {
+    send("m0");
     const script = fileURLToPath(new URL("./stream-client.child.test-helpers.ts", import.meta.url));
-    const other = child(["--import", "tsx", script, proxy.url]);
-    try {
-      await vi.waitFor(() => expect(other.out.text).toContain("closed"), 15_000);
-      const code = await Promise.race([other.exit, settle(5_000).then(() => "still running")]);
-      expect(code).toBe(0);
-    } finally {
-      other.kill();
-    }
+    await Promise.all(
+      ["done", "stuck"].map(async (handler, i) => {
+        const other = child(["--import", "tsx", script, proxy.url, handler, `b${i}`]);
+        try {
+          await vi.waitFor(() => expect(other.out.text).toContain("closed"), 15_000);
+          const code = await Promise.race([other.exit, settle(5_000).then(() => "still running")]);
+          expect(code).toBe(0);
+        } finally {
+          other.kill();
+        }
+      }),
+    );
   });
 });

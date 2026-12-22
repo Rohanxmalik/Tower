@@ -24,6 +24,7 @@ export const fast = {
   probeMs: 400,
   localMs: 20,
   closeWaitMs: 500,
+  rereadMs: 200,
 };
 
 export interface Seen {

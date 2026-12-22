@@ -39,13 +39,20 @@ export function asSelf(tool: ToolName, args: unknown, self: Self): unknown {
   };
 }
 
-/** The same call for a server that knows this window by another name. */
-export function renamed(
+/**
+ * The same call for a 0.12 server. It knows this window by another name. And it files a task
+ * under the repo's name alone, so whatever the model calls the repo, everybody has to say
+ * the same.
+ */
+export function forOldServer(
   args: Record<string, unknown>,
-  from: string,
-  to: string,
+  self: Self & { repo: string },
+  name: string,
 ): Record<string, unknown> {
-  if (from === to) return args;
-  const speaker = SPEAKER.filter((field) => args[field] === from);
-  return { ...args, ...Object.fromEntries(speaker.map((field) => [field, to])) };
+  const speaker = SPEAKER.filter((field) => args[field] === self.agentId);
+  return {
+    ...args,
+    ...Object.fromEntries(speaker.map((field) => [field, name])),
+    ...("repo" in args ? { repo: self.repo } : {}),
+  };
 }

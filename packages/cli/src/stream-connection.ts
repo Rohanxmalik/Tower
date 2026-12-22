@@ -24,12 +24,24 @@ export function streamHeaders(ctx: Context, remote: RemoteConfig, accept: string
 }
 
 /** The server's own words for turning a request down, and when it wants to be asked again. */
-export async function rejection(res: Response): Promise<HttpError> {
+export async function rejection(ctx: Context, res: Response): Promise<HttpError> {
   const body = (await res.json().catch(() => ({}))) as { error?: unknown };
   const why = typeof body.error === "string" ? body.error : res.statusText;
   const after = res.headers.get("retry-after");
   const wait = after ? Number(after) * 1000 || Date.parse(after) - Date.now() : NaN;
-  return new HttpError(res.status, why, wait > 0 ? wait : undefined);
+  return new HttpError(
+    res.status,
+    why,
+    wait > 0 ? Math.min(wait, ctx.timing.maxAskedMs) : undefined,
+  );
+}
+
+/** The events in an answer. They are checked one by one later, so that a bad one doesn't
+ * take the rest with it. */
+export function eventsIn(ctx: Context, events: unknown): unknown[] {
+  if (Array.isArray(events)) return events;
+  ctx.log("Tower's answer has no list of events in it, so whatever was new is missed");
+  return [];
 }
 
 /** How one connection ended. */
@@ -40,6 +52,7 @@ export interface Outcome {
   replaced: boolean;
   /** The server turned the request down. */
   error?: HttpError;
+  /** What else went wrong. */
   why?: string;
 }
 
@@ -74,8 +87,9 @@ export async function openStream(
       void ctx.delivery.accept([], message.id);
       return;
     }
-    const events = message.event === "sync" ? data?.events : data && [data];
-    void ctx.delivery.accept(Array.isArray(events) ? events : [], message.id);
+    if (data === undefined) return void ctx.delivery.accept([], message.id); // and said so
+    const events = message.event === "sync" ? eventsIn(ctx, data?.events) : [data];
+    void ctx.delivery.accept(events, message.id);
   };
 
   try {
@@ -83,7 +97,7 @@ export async function openStream(
       headers: streamHeaders(ctx, remote, "text/event-stream"),
       signal: attempt.signal,
     });
-    if (!res.ok || !res.body) return { ...outcome, error: await rejection(res) };
+    if (!res.ok || !res.body) return { ...outcome, error: await rejection(ctx, res) };
     const parser = createParser({ onEvent: onMessage });
     const decoder = new TextDecoder();
     for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
@@ -92,7 +106,8 @@ export async function openStream(
     }
     return outcome;
   } catch (err) {
-    return { ...outcome, why: errorText(err) };
+    if (!attempt.signal.aborted) return { ...outcome, why: errorText(err) };
+    return { ...outcome, why: outcome.hello ? "it went silent" : "no greeting in time" };
   } finally {
     attempt.abort();
     attempt.done();

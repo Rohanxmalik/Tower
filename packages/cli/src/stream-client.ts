@@ -44,6 +44,9 @@ const toStderr = (line: string): void => {
  * Call `onEvent` once for every event meant for this window, in order, until `close()`.
  * Without it, only say that this window is there, so that it keeps its claims and tasks.
  *
+ * An event waits until the handler is done with the one before, so a handler that does
+ * whole tasks keeps everything else waiting: start those from it, and return.
+ *
  * Nothing here keeps the process alive between connections: whoever listens does that.
  * `close()` leaves the session on the server; the caller decides whether it has ended.
  */
@@ -58,12 +61,17 @@ export function subscribe(opts: SubscribeOptions, onEvent?: OnEvent): { close():
       // a log that fails must not stop the events
     }
   };
+  const timing = { ...DEFAULT_TIMING, ...opts.timing };
   const ctx: Context = {
     opts,
-    timing: { ...DEFAULT_TIMING, ...opts.timing },
+    timing,
     log,
     closed: closed.signal,
-    delivery: createDelivery(onEvent ?? (() => {}), log, closed.signal),
+    delivery: createDelivery(onEvent ?? (() => {}), {
+      log,
+      closed: closed.signal,
+      slowMs: timing.slowMs,
+    }),
     beatOnly: onEvent === undefined,
   };
   const source = opts.remote ? runRemote(ctx, opts.remote) : runLocal(ctx);
@@ -71,8 +79,11 @@ export function subscribe(opts: SubscribeOptions, onEvent?: OnEvent): { close():
   const shutDown = async (): Promise<void> => {
     closed.abort();
     source.stop();
-    // A handler that is running gets a moment to finish.
-    await Promise.race([ctx.delivery.idle(), sleep(ctx.timing.closeWaitMs)]);
+    // A handler that is running gets a moment to finish. The process stays for that long,
+    // or whatever the caller does after closing would never happen.
+    const finished = new AbortController();
+    await Promise.race([ctx.delivery.idle(), sleep(timing.closeWaitMs, finished.signal, true)]);
+    finished.abort();
     silent = true;
     try {
       source.release();

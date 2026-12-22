@@ -4,9 +4,12 @@ import { openStream, streamUrl, type Outcome } from "./stream-connection.js";
 import { errorText, linked, sleep, type Context, type Source } from "./stream-context.js";
 import { createFallback } from "./stream-fallback.js";
 import { beatArgs, createHeartbeat } from "./stream-heartbeat.js";
+import { isOlder } from "./stream-older.js";
 
 /** Connections in a row without a greeting before polling stands in. */
 const ATTEMPTS = 3;
+/** Connections in a row that were greeted and cut at once before that is worth saying. */
+const CUTS = 5;
 
 /** Up to half, so that many clients don't all come back at the same moment. */
 const jittered = (ms: number): number => ms * (1 - Math.random() / 2);
@@ -16,10 +19,13 @@ export function runRemote(ctx: Context, remote: RemoteConfig): Source {
   streamUrl(ctx, remote); // an address that isn't one fails here, not for ever in the loop
   const { timing } = ctx;
   let live = false;
+  let greetedAt = 0;
   let failures = 0;
+  let cuts = 0;
   let backoff = timing.backoffMs;
   let saidRefused = false;
   let saidReplaced = false;
+  let saidWait = false;
   let wake: (() => void) | undefined;
 
   const heartbeat = createHeartbeat(
@@ -53,8 +59,9 @@ export function runRemote(ctx: Context, remote: RemoteConfig): Source {
   const connect = (): Promise<Outcome> =>
     openStream(ctx, remote, (version) => {
       live = true;
+      greetedAt = Date.now();
       failures = 0;
-      backoff = timing.backoffMs;
+      saidWait = false;
       accepted();
       if (fallback.stop()) ctx.log(`back on the stream (Tower ${version})`);
     });
@@ -68,14 +75,22 @@ export function runRemote(ctx: Context, remote: RemoteConfig): Source {
     early.done();
   };
 
-  const afterwards = async ({ error, hello, replaced }: Outcome): Promise<void> => {
+  /** One that lasted was fine. Else keep backing off, or this would go round at full speed. */
+  const noteEnd = (why: string): void => {
+    const lasted = Date.now() - greetedAt >= timing.helloMs;
+    cuts = lasted ? 0 : cuts + 1;
+    if (lasted) backoff = timing.backoffMs;
+    if (cuts === CUTS) ctx.log(`the stream keeps being cut right after it opens (${why})`);
+  };
+
+  const afterwards = async ({ error, hello, replaced, why }: Outcome): Promise<void> => {
     if (error?.status === 401 || error?.status === 403) {
       fallback.stop();
       failures = 0;
       refused(error);
       return sleep(timing.authRetryMs, ctx.closed);
     }
-    if (error?.status === 404) {
+    if (error?.status === 404 && (await isOlder(ctx, remote, ctx.closed))) {
       fallback.use("older");
       return waitForProbe(timing.probeMs);
     }
@@ -86,10 +101,16 @@ export function runRemote(ctx: Context, remote: RemoteConfig): Source {
       saidReplaced = true;
       return sleep(timing.replacedMs, ctx.closed);
     }
-    if (!hello) failures++;
+    const reason = error ? errorText(error) : (why ?? "the server closed it");
+    if (hello) noteEnd(reason);
+    else failures++;
     const asked = error?.retryAfterMs ?? 0;
+    if (asked > timing.maxBackoffMs && !saidWait) {
+      saidWait = true;
+      ctx.log(`Tower asked this client to wait ${Math.ceil(asked / 1000)} s (${reason})`);
+    }
     if (failures >= ATTEMPTS) {
-      fallback.use("poll");
+      fallback.use("poll", reason);
       return waitForProbe(Math.max(timing.probeMs, asked));
     }
     await sleep(Math.max(asked, jittered(backoff)), ctx.closed);
@@ -112,7 +133,7 @@ export function runRemote(ctx: Context, remote: RemoteConfig): Source {
         ctx.log(`the stream client hit an error, carrying on — ${errorText(err)}`);
         await sleep(timing.maxBackoffMs, ctx.closed);
       }
-      await heartbeat.beat(); // the server may have forgotten this session
+      await heartbeat.beat({ fresh: true }); // the server may have forgotten this session
     }
   };
   void run();

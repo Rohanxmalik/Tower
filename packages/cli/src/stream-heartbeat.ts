@@ -14,8 +14,10 @@ export function beatArgs(ctx: Context): HeartbeatWorkerInput {
 }
 
 export interface Heartbeat {
-  /** Beat now. One at a time; a second call waits for the running one. Never throws. */
-  beat(): Promise<void>;
+  /** Beat now. One at a time; a second call waits for the running one, and a `fresh` one
+   * then sends its own, as the running one may have gone to a server that is no more.
+   * Never throws. */
+  beat(opts?: { fresh?: boolean }): Promise<void>;
   start(): void;
   stop(): void;
   /** While the server refuses the token, the timer stays quiet. */
@@ -60,8 +62,9 @@ export function createHeartbeat(
     }
   };
 
-  const beat = (): Promise<void> => {
-    if (ctx.closed.aborted) return Promise.resolve();
+  const beat = async ({ fresh = false } = {}): Promise<void> => {
+    if (fresh) await running;
+    if (ctx.closed.aborted) return;
     running ??= once().finally(() => (running = undefined));
     return running;
   };

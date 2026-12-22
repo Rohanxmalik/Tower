@@ -17,7 +17,7 @@ import { buildService, loadPolicy } from "./lib.js";
 import { idOnServer } from "./presence.js";
 import { isOlderServer, lazyRemote, type RemoteConfig } from "./remote.js";
 import { gitDefaults, repoIdentity } from "./repo-identity.js";
-import { asSelf, renamed, type Self } from "./self.js";
+import { asSelf, forOldServer, type Self } from "./self.js";
 import { subscribe as subscribeToTower, type SubscribeOptions } from "./stream-client.js";
 
 /**
@@ -51,10 +51,10 @@ interface Backend {
   close(): Promise<void>;
 }
 
-function hosted(remote: RemoteConfig, self: () => Self, log: EditorDeps["log"]) {
+function hosted(remote: RemoteConfig, self: () => Identity, log: EditorDeps["log"]) {
   // The version is only known once connected, and an old server needs other names.
   const connection = lazyRemote(remote, log, (args, version) =>
-    renamed(args, self().agentId, idOnServer(version, self())),
+    isOlderServer(version) ? forOldServer(args, self(), idOnServer(version, self())) : args,
   );
   const backend: Backend = {
     server: (editor) => buildProxyMcpServer(connection.call, {}, editor),

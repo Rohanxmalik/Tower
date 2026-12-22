@@ -19,6 +19,12 @@ export interface StreamTiming {
   probeMs: number;
   localMs: number;
   closeWaitMs: number;
+  /** The longest wait a server can ask for: until then nothing arrives. */
+  maxAskedMs: number;
+  /** A handler busy for this long is reported, because everything else waits for it. */
+  slowMs: number;
+  /** How often unread mail on a 0.12 server is read again when its number hasn't changed. */
+  rereadMs: number;
 }
 
 export const DEFAULT_TIMING: StreamTiming = {
@@ -33,6 +39,9 @@ export const DEFAULT_TIMING: StreamTiming = {
   probeMs: 300_000,
   localMs: 500,
   closeWaitMs: 2_000,
+  maxAskedMs: 300_000,
+  slowMs: 180_000,
+  rereadMs: 60_000,
 };
 
 export const DEFAULT_POLL_MS = 15_000;
@@ -93,8 +102,8 @@ export function linked(
   return { signal: controller.signal, abort, limit, done };
 }
 
-/** Wait, or less if `signal` aborts. */
-export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+/** Wait, or less if `signal` aborts. The process may exit meanwhile, unless it is `held`. */
+export function sleep(ms: number, signal?: AbortSignal, held = false): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve();
     const end = (): void => {
@@ -103,7 +112,7 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       resolve();
     };
     const timer = setTimeout(end, ms);
-    timer.unref();
+    if (!held) timer.unref();
     signal?.addEventListener("abort", end, { once: true });
   });
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { TOOL_SCHEMAS, type ToolName } from "@tower/shared";
-import { asSelf, renamed } from "./self.js";
+import { asSelf, forOldServer } from "./self.js";
 
 const self = { agentId: "bob/claude", sessionId: "s1", legacyId: "Bob Builder" };
 const stamp = (tool: ToolName, args: unknown) =>
@@ -52,14 +52,23 @@ describe("asSelf — a window can only speak as itself", () => {
   });
 });
 
-describe("renamed", () => {
-  it("changes who is calling, and nobody else", () => {
-    const args = { fromAgentId: "bob/claude", toAgentId: "bob/claude", body: "x" };
-    expect(renamed(args, "bob/claude", "claude-11111111")).toEqual({
-      fromAgentId: "claude-11111111",
+describe("forOldServer", () => {
+  const args = { agentId: "bob/claude", toAgentId: "bob/claude", repo: "my-app", body: "hi" };
+  const here = { ...self, repo: "github.com/acme/app" };
+
+  it("changes who is speaking, not who is spoken to, and calls the repo by its real name", () => {
+    expect(forOldServer(args, here, "claude-11111111")).toEqual({
+      agentId: "claude-11111111",
       toAgentId: "bob/claude",
-      body: "x",
+      repo: "github.com/acme/app",
+      body: "hi",
     });
-    expect(renamed(args, "bob/claude", "bob/claude")).toBe(args);
+  });
+
+  it("adds no repo where the call names none", () => {
+    expect(forOldServer({ taskId: "t1", agentId: "bob/claude" }, here, "bob/claude")).toEqual({
+      taskId: "t1",
+      agentId: "bob/claude",
+    });
   });
 });

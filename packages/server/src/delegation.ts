@@ -9,6 +9,14 @@ import {
   type SendMessageInput,
   type SendMessageOutput,
 } from "@tower/shared";
+import {
+  Conversations,
+  type ConversationOptions,
+  type Placement,
+  type Sender,
+  type ThreadSummary,
+} from "./conversations.js";
+import { heldWarning } from "./engine/conversation.js";
 import { worsePlaced } from "./engine/routing.js";
 import type { TowerStore } from "./store/sqlite.js";
 import { SESSION_LIVE_MS, type Lapse, type TaskOutcome } from "./store/tasks.js";
@@ -17,6 +25,7 @@ import { SESSION_LIVE_MS, type Lapse, type TaskOutcome } from "./store/tasks.js"
 export interface DelegationHooks {
   finished(task: DelegatedTask): void;
   needsApproval(task: DelegatedTask): void;
+  threadPaused(thread: ThreadSummary): void;
 }
 
 const title = (task: DelegatedTask): string => task.body.slice(0, 120);
@@ -27,28 +36,69 @@ const title = (task: DelegatedTask): string => task.body.slice(0, 120);
  * nobody is told something that did not happen, or left out of something that did.
  */
 export class Delegation {
+  readonly conversations: Conversations;
+
   constructor(
     private readonly store: TowerStore,
     private readonly hooks: DelegationHooks,
-  ) {}
-
-  send(input: SendMessageInput): SendMessageOutput {
-    return this.store.transaction(() => {
-      const { id } = this.store.sendMessage(input);
-      // A task message is also a lifecycle object (same id) the worker can accept/complete.
-      if (input.kind === "task") {
-        this.store.createTask({ ...input, id });
-        this.offer(id, input.sessionId);
-      }
-      const known =
-        ["*", "board", "tower"].includes(input.toAgentId) ||
-        this.store.sessions.anyoneCalled(input.toAgentId, input);
-      if (known) return { id };
-      const warning =
-        `Nobody called "${input.toAgentId}" has been on this repo. This will wait for them; ` +
-        `if the name is a typo, send it again.`;
-      return { id, warning };
+    options: ConversationOptions,
+  ) {
+    this.conversations = new Conversations(store, options, {
+      offer: (id, fromSessionId) => this.offer(id, fromSessionId),
+      paused: (thread) => hooks.threadPaused(thread),
     });
+  }
+
+  /** `threadId` is for a person who names the thread they are answering. */
+  send(input: SendMessageInput, sender: Sender = {}, threadId?: string): SendMessageOutput {
+    const { out, nowPaused } = this.store.transaction(() => this.deliver(input, sender, threadId));
+    if (nowPaused) this.hooks.threadPaused(this.conversations.summary(out.threadId!));
+    return out;
+  }
+
+  private deliver(
+    input: SendMessageInput,
+    sender: Sender,
+    named: string | undefined,
+  ): { out: SendMessageOutput; nowPaused: boolean } {
+    const origin = this.conversations.origin(input, sender);
+    if (origin !== "human") this.conversations.checkRate(input.fromAgentId);
+    const placed = this.conversations.place(input, origin, named);
+    const { id, threadId, held } = placed;
+    this.store.sendMessage({
+      ...input,
+      id,
+      threadId,
+      origin,
+      held: held !== undefined,
+      expectsReply: input.expectsReply ?? false,
+    });
+    // A task message is also a lifecycle object (same id) the worker can accept/complete.
+    if (input.kind === "task") {
+      const quiet = origin === "unknown" ? "unknown" : held && "held";
+      this.store.createTask({ ...input, id, quiet });
+      if (!quiet) this.offer(id, input.sessionId);
+    }
+    return { out: this.receipt(input, placed), nowPaused: placed.nowPaused === true };
+  }
+
+  /** What the sender is told. Being held is not an error. */
+  private receipt(input: SendMessageInput, { id, threadId, held }: Placement): SendMessageOutput {
+    const known =
+      ["*", "board", "tower"].includes(input.toAgentId) ||
+      this.store.sessions.anyoneCalled(input.toAgentId, input);
+    const warnings = [
+      held && heldWarning(held),
+      !known &&
+        `Nobody called "${input.toAgentId}" has been on this repo. This will wait for them; ` +
+          `if the name is a typo, send it again.`,
+    ].filter(Boolean);
+    return {
+      id,
+      threadId,
+      ...(held ? { held: true, heldReason: held } : {}),
+      ...(warnings.length ? { warning: warnings.join(" ") } : {}),
+    };
   }
 
   private offer(id: string, fromSessionId?: string): void {
@@ -148,11 +198,13 @@ export class Delegation {
       input.filesChanged != null && input.filesChanged > 0
         ? ` · ${input.filesChanged} file${input.filesChanged === 1 ? "" : "s"} changed`
         : "";
+    this.conversations.countResult(task.id, input.agentId, this.about(task));
     this.tellDelegator(
       task,
       input.agentId,
       `[${verdict}] ${input.result || task.body}${refs ? ` (${refs})` : ""}${files}`,
       input.sessionId,
+      "result",
     );
   }
 
@@ -242,6 +294,7 @@ export class Delegation {
       toAgentId: agentId,
       toSessionId: sessionId,
       kind: "message",
+      origin: "system",
       body:
         `Tower didn't hear from you for a while, so ` +
         (failed
@@ -257,8 +310,16 @@ export class Delegation {
     return { repo: task.repo, ...(repoKey ? { repoKey } : {}), replyTo: task.id };
   }
 
-  private tellDelegator(task: DelegatedTask, from: string, body: string, sessionId?: string): void {
+  /** A result is the assignee speaking. Anything else said here is Tower's own news. */
+  private tellDelegator(
+    task: DelegatedTask,
+    from: string,
+    body: string,
+    sessionId?: string,
+    what: "result" | "news" = "news",
+  ): void {
     this.store.sendMessage({
+      ...(what === "news" ? { origin: "system" as const } : {}),
       ...this.about(task),
       fromAgentId: from,
       sessionId,

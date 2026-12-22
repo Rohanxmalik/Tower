@@ -19,6 +19,8 @@ beforeEach(() => {
   clock = { t: 1_000_000_000 };
   known = new Set();
   svc = new TowerService({ store: new TowerStore({ now: () => clock.t }) });
+  // These tests are about tasks, so the one handing them out has run an agent here.
+  svc.store.sessions.join({ repo, repoId }, "alice");
 });
 
 /** An agent that is running: its session has been heard from. */
@@ -135,7 +137,10 @@ describe("one winner", () => {
 
   it("a broadcast accepted from two connections has exactly one winner", () => {
     const path = join(dir, "tower.db");
-    const [a, b] = [0, 1].map(() => new TowerService({ store: new TowerStore({ path }) }));
+    const [a, b] = [0, 1].map(
+      () => new TowerService({ store: new TowerStore({ path }), messagesPerMin: 20 }),
+    );
+    a!.store.sessions.join({ repo }, "alice");
     for (let i = 0; i < 20; i++) {
       const { id } = a!.sendMessage({
         fromAgentId: "alice/claude",

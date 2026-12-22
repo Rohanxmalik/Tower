@@ -25,8 +25,13 @@ export let server: Server;
 export let base: string;
 export const readers: AbortController[] = [];
 
-export const newService = (file = "tower.db"): TowerService =>
-  new TowerService({ store: new TowerStore({ path: join(dir, file), now: () => clock.t }) });
+export function newService(file = "tower.db"): TowerService {
+  const store = new TowerStore({ path: join(dir, file), now: () => clock.t });
+  // These tests are about delivery: the sender has run an agent here, and may send a lot.
+  store.sessions.join({ repo, repoId }, "alice");
+  store.sessions.join({ repo: "github.com/acme/site", repoId: "c".repeat(40) }, "alice");
+  return new TowerService({ store, messagesPerMin: 1000 });
+}
 
 export async function listen(svc: TowerService, opts: Partial<HttpOptions> = {}): Promise<void> {
   service = svc;

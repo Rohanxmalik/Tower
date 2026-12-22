@@ -65,13 +65,24 @@ export function buildService(cwd: string, opts: BuildOptions = {}): TowerService
     path: dbPath(cwd),
     ...(sessionFirstMs !== undefined ? { sessionFirstMs } : {}),
   });
-  return new TowerService({ store, policy });
+  const messagesPerMin = envCount(process.env.TOWER_MESSAGES_PER_MIN);
+  return new TowerService({
+    store,
+    policy,
+    ...(messagesPerMin !== undefined ? { messagesPerMin } : {}),
+  });
 }
 
 /** A duration from the environment; anything that isn't one is ignored. */
 function envMs(value: string | undefined): number | undefined {
   const ms = Number(value);
   return value?.trim() && Number.isFinite(ms) && ms >= 0 ? ms : undefined;
+}
+
+/** A whole number of 1 or more from the environment; anything else is ignored. */
+function envCount(value: string | undefined): number | undefined {
+  const count = Number(value);
+  return Number.isInteger(count) && count >= 1 ? count : undefined;
 }
 
 export const EXAMPLE_POLICY = `# Tower policy — declare your modules so the sequencer can order agent work safely.

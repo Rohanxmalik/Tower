@@ -194,6 +194,8 @@ export interface McpContext {
   redact?: (tool: ToolName, result: unknown) => unknown;
   /** Cuts a reply down for a client that may be too old to take all of it. */
   legacyOutput?: (tool: ToolName, result: unknown) => unknown;
+  /** On a server with a token per person: did the caller use their own? */
+  proven?: boolean | undefined;
 }
 
 /** Build an MCP server exposing Tower's 20 tools, delegating to the given service. */
@@ -214,7 +216,7 @@ export function buildMcpServer(service: TowerService, ctx: McpContext = {}): Mcp
     next_task: (a) => service.nextTask(a as NextTaskInput),
     propose_intent: (a) => service.proposeIntent(a as ProposeIntentInput),
     record_reads: (a) => service.recordReads(a as RecordReadsInput),
-    send_message: (a) => service.sendMessage(a as SendMessageInput),
+    send_message: (a) => service.sendMessage(a as SendMessageInput, { proven: ctx.proven }),
     fetch_messages: (a) => service.fetchMessages(a as FetchMessagesInput),
     pending: (a) => service.pending(a as PendingInput),
     accept_task: (a) => service.acceptTask(a as AcceptTaskInput),

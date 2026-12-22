@@ -73,6 +73,7 @@ export const RECENT_INTENT_MS = 6 * 60 * 60 * 1000;
 export const DEPENDENCY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 import { TowerStore } from "./store/sqlite.js";
 import { Delegation } from "./delegation.js";
+import type { Conversations, Sender, ThreadSummary } from "./conversations.js";
 import {
   claimRepoKey,
   detectCollisions,
@@ -100,6 +101,10 @@ export interface BoardSnapshot {
   workers: Worker[];
   /** Pinned team rules (decisions tagged "rule") — every delegated prompt carries them. */
   rules: Decision[];
+  /** Conversations, the 50 most recently active. */
+  threads: ThreadSummary[];
+  /** Turn limits people have set for whole repos. */
+  turnSettings: { repoKey: string; turns: number }[];
   /** Server clock (ms) so the board can render TTL countdowns without clock skew. */
   now: number;
 }
@@ -109,6 +114,8 @@ const EMPTY_POLICY: Policy = { modules: [], maxAgentsPerModule: null };
 export interface TowerServiceOptions {
   store?: TowerStore;
   policy?: Policy;
+  /** How many messages one address may send in a minute. */
+  messagesPerMin?: number;
 }
 
 /**
@@ -124,11 +131,24 @@ export class TowerService {
   constructor(opts: TowerServiceOptions = {}) {
     this.store = opts.store ?? new TowerStore();
     this.policy = opts.policy ?? EMPTY_POLICY;
-    this.delegation = new Delegation(this.store, {
-      finished: (task) => this.onTaskCompleted?.(task),
-      needsApproval: (task) => this.onApprovalRequested?.(task),
-    });
+    this.delegation = new Delegation(
+      this.store,
+      {
+        finished: (task) => this.onTaskCompleted?.(task),
+        needsApproval: (task) => this.onApprovalRequested?.(task),
+        threadPaused: (thread) => this.onThreadPaused?.(thread),
+      },
+      { policy: () => this.policy, messagesPerMin: opts.messagesPerMin },
+    );
   }
+
+  /** What people do with threads: continue, stop, set limits. No MCP tool reaches this. */
+  get conversations(): Conversations {
+    return this.delegation.conversations;
+  }
+
+  /** Optional hook fired when a conversation starts to need a person. */
+  onThreadPaused?: (thread: ThreadSummary) => void;
 
   setPolicy(policy: Policy): void {
     this.policy = policy;
@@ -467,6 +487,7 @@ export class TowerService {
           repo: reader.repo,
           ...(reader.repoKey ? { repoKey: reader.repoKey } : {}),
           kind: "message",
+          origin: "system",
           body,
         });
         told.add(reader.agentId);
@@ -503,6 +524,8 @@ export class TowerService {
       tasks: this.store.listTasks({ limit: 100 }),
       workers: this.store.listWorkers(WORKER_CONNECTED_MS, WORKER_ONLINE_MS),
       rules: this.store.getDecisions({ tags: ["rule"] }).slice(0, 20),
+      threads: this.conversations.summaries(),
+      turnSettings: this.store.threads.allRepoTurns(),
       now: Date.now(),
     };
   }
@@ -554,9 +577,9 @@ export class TowerService {
     return mine.length;
   }
 
-  sendMessage(input: SendMessageInput): SendMessageOutput {
+  sendMessage(input: SendMessageInput, sender: Sender = {}, threadId?: string): SendMessageOutput {
     this.heardFrom(input.sessionId);
-    return this.delegation.send(input);
+    return this.delegation.send(input, sender, threadId);
   }
 
   fetchMessages(input: FetchMessagesInput): FetchMessagesOutput {
@@ -617,15 +640,11 @@ export class TowerService {
 
   /** Create a delegated task directly (the board's mobile send box). */
   createTask(input: CreateTaskInput): SendMessageOutput {
-    return this.sendMessage({
-      fromAgentId: input.fromAgentId,
-      toAgentId: input.toAgentId,
-      repo: input.repo,
-      kind: "task",
-      body: input.body,
-      ...(input.size ? { size: input.size } : {}),
-      ...(input.files ? { files: input.files } : {}),
-    });
+    const { size, files, ...rest } = input;
+    return this.sendMessage(
+      { ...rest, kind: "task", ...(size ? { size } : {}), ...(files ? { files } : {}) },
+      { human: true },
+    );
   }
 
   /** Optional hook fired when a worker parks a task for human approval — the HTTP

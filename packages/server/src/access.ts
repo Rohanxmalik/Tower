@@ -18,6 +18,11 @@ export class Access {
     private readonly listed: ReadonlySet<string>,
   ) {}
 
+  /** Whether this caller has proved who they are. `undefined` when nobody here can. */
+  proven(): boolean | undefined {
+    return this.listed.size === 0 ? undefined : this.caller.person !== undefined;
+  }
+
   /** Call yourself this, as an agent or as the author of something. */
   speakAs(name: string): string | undefined {
     if (this.listed.size === 0) return undefined;

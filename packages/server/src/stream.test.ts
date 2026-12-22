@@ -282,13 +282,19 @@ describe("GET /api/stream — losing and finding the connection", () => {
 });
 
 describe("GET /api/stream — one client can't hurt the others", () => {
+  /** Straight into the store: this much alike from one agent would pause its thread. */
+  const stored = (body: string): void => {
+    const from = { fromAgentId: "alice/claude", sessionId: "a1", repo, repoId };
+    service.store.sendMessage({ ...from, toAgentId: "bob", kind: "message", body });
+  };
+
   it("catching up on a lot of mail doesn't freeze the server", async () => {
     const early = await connect("bob/claude", "b1");
     const lastEventId = early.lastId();
     early.close();
     const big = "x".repeat(100_000);
     service.store.transaction(() => {
-      for (let i = 0; i < 150; i++) send("bob", big);
+      for (let i = 0; i < 150; i++) stored(big);
     });
     let longest = 0;
     let last = performance.now();
@@ -308,7 +314,7 @@ describe("GET /api/stream — one client can't hurt the others", () => {
       const lastEventId = early.lastId();
       early.close();
       service.store.transaction(() => {
-        for (let i = 0; i < 250; i++) send("bob", `${round}-${i} ${"x".repeat(size)}`);
+        for (let i = 0; i < 250; i++) stored(`${round}-${i} ${"x".repeat(size)}`);
       });
       const bob = await connect("bob/claude", "b1", { lastEventId });
       await vi.waitFor(() => expect(bob.events().length).toBe(250), { timeout: 5_000 });

@@ -288,10 +288,11 @@ describe("the turn limit on the board", () => {
     running("alice/claude", repo);
     running("bob/claude", "github.com/acme/site");
     send("alice/claude", "bob", "hi", { repo: "whatever a model calls it" });
-    running("carol/claude", "https://github.com/Acme/App.git"); // the same one
+    running("alice/claude", "https://github.com/Acme/App.git"); // the same one
     service.conversations.setRepoTurns({ repo }, 10);
     const board = openBoard(snapshot());
     expect(board.find("turns", "select", repo).value).toBe("10");
+    expect(text(board, "roster").match(/alice\/claude/g)).toHaveLength(1);
     expect(board.find("turns", "select", "acme/site").value).toBe("6");
     expect(board.byId.turns!.children.filter((c) => c.className === "limit")).toHaveLength(2);
   });

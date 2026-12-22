@@ -528,13 +528,17 @@ export class TowerService {
     const named = <T extends { repo: string }>(rows: T[]): T[] =>
       rows.map((row) => ({ ...row, repo: normalizeRepoUrl(row.repo) }));
     const claims = named(this.store.listClaims({ status: "active" }));
+    // Newest first, so of an agent seen under two spellings the later one counts.
+    const workers = named(this.store.listWorkers(WORKER_CONNECTED_MS, WORKER_ONLINE_MS));
+    const isFirst = (w: Worker, i: number): boolean =>
+      workers.findIndex((other) => other.agentId === w.agentId && other.repo === w.repo) === i;
     return {
       claims,
       conflicts: pairwiseCollisions(claims),
       messages: named(this.store.listMessages({ limit: 50 })),
       // Newest 100 — matches the 50-message reply window and keeps the DOM bounded.
       tasks: named(this.store.listTasks({ limit: 100 })),
-      workers: named(this.store.listWorkers(WORKER_CONNECTED_MS, WORKER_ONLINE_MS)),
+      workers: workers.filter(isFirst),
       rules: this.store.getDecisions({ tags: ["rule"] }).slice(0, 20),
       sessions: this.store.sessions.present(),
       threads: named(this.conversations.summaries()),

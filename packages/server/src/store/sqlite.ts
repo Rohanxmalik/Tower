@@ -141,6 +141,23 @@ export interface NewClaim {
   forced?: boolean;
 }
 
+/**
+ * Which messages and tasks a caller naming a repo may see. Not every caller derives a
+ * `repoId` (0.12 workers, `tower send`), so one repository's rows sit under two keys:
+ * the root commit sha and the normalized remote. Matching only the resolved key hid
+ * work from the other half of a team. A `projectId` is a deliberate partition, so it
+ * stays exact. Claims are not read through this.
+ */
+function repoFilter(scope: RepoScope): { sql: string; params: string[] } {
+  const key = resolveRepoKey(scope.repoId, scope.repo, scope.projectId);
+  if (scope.projectId?.trim()) return { sql: "repoKey = ?", params: [key] };
+  const label = normalizeRepoUrl(scope.repo);
+  // A caller with no repoId cannot compute the sha key, only recognise the row's label.
+  return scope.repoId?.trim()
+    ? { sql: "repoKey IN (?, ?)", params: [key, label] }
+    : { sql: "(repoKey IN (?, ?) OR norm_repo(repo) = ?)", params: [key, label, label] };
+}
+
 interface ClaimRow {
   id: string;
   agentId: string;
@@ -282,6 +299,12 @@ export class TowerStore {
     this.db = new DatabaseSync(opts.path ?? ":memory:");
     this.now = opts.now ?? Date.now;
     this.ttlMs = opts.ttlMs ?? DEFAULT_TTL_MS;
+    // The server, the CLI and the hooks share one file. Without this a second writer
+    // throws "database is locked" at once instead of waiting its turn.
+    this.db.exec("PRAGMA busy_timeout = 5000");
+    this.db.function("norm_repo", { deterministic: true }, (repo) =>
+      normalizeRepoUrl(String(repo)),
+    );
     this.db.exec(DDL);
     this.migrate();
   }
@@ -631,16 +654,18 @@ export class TowerStore {
    * Read state is per-agent (message_reads), so a broadcast stays unread for each
    * teammate until they fetch it themselves.
    */
-  unreadCount(agentId: string): number {
+  unreadCount(agentId: string, scope?: RepoScope): number {
+    const repo = scope ? repoFilter(scope) : { sql: "1", params: [] };
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS n FROM messages m
          WHERE m.fromAgentId != ? AND (m.toAgentId = ? OR m.toAgentId = '*')
            AND NOT EXISTS (
              SELECT 1 FROM message_reads r WHERE r.messageId = m.id AND r.agentId = ?
-           )`,
+           )
+           AND ${repo.sql}`,
       )
-      .get(agentId, agentId, agentId) as unknown as { n: number };
+      .get(agentId, agentId, agentId, ...repo.params) as unknown as { n: number };
     return Number(row.n);
   }
 
@@ -666,8 +691,9 @@ export class TowerStore {
       params.push(filter.agentId);
     }
     if (filter.repo) {
-      clauses.push("repoKey = ?");
-      params.push(resolveRepoKey(filter.repoId, filter.repo, filter.projectId));
+      const repo = repoFilter({ ...filter, repo: filter.repo });
+      clauses.push(repo.sql);
+      params.push(...repo.params);
     }
     const rows = this.db
       .prepare(`SELECT * FROM messages WHERE ${clauses.join(" AND ")} ORDER BY createdAt ASC`)
@@ -687,14 +713,12 @@ export class TowerStore {
   listMessages(
     filter: { repo?: string; repoId?: string; projectId?: string; limit?: number } = {},
   ): Message[] {
-    const limit = filter.limit ?? 50;
-    const rows = (filter.repo
-      ? this.db
-          .prepare(`SELECT * FROM messages WHERE repoKey = ? ORDER BY createdAt DESC LIMIT ?`)
-          .all(resolveRepoKey(filter.repoId, filter.repo, filter.projectId), limit)
-      : this.db
-          .prepare(`SELECT * FROM messages ORDER BY createdAt DESC LIMIT ?`)
-          .all(limit)) as unknown as MessageRow[];
+    const repo = filter.repo ? repoFilter({ ...filter, repo: filter.repo }) : undefined;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages ${repo ? `WHERE ${repo.sql}` : ""} ORDER BY createdAt DESC LIMIT ?`,
+      )
+      .all(...(repo?.params ?? []), filter.limit ?? 50) as unknown as MessageRow[];
     return rows.map(rowToMessage);
   }
 
@@ -728,6 +752,13 @@ export class TowerStore {
         now,
       );
     return this.getTask(input.id)!;
+  }
+
+  /** The partition a task was filed under, so notices about it can be filed there too. */
+  taskRepoKey(id: string): string | undefined {
+    const row = this.db.prepare(`SELECT repoKey FROM tasks WHERE id = ?`).get(id) as unknown as
+      { repoKey: string | null } | undefined;
+    return row?.repoKey ?? undefined;
   }
 
   getTask(id: string): DelegatedTask | undefined {
@@ -789,7 +820,7 @@ export class TowerStore {
         `UPDATE tasks SET approval = 'pending', assigneeAgentId = ?, updatedAt = ?
          WHERE id = ? AND status = 'open' AND approval IS NULL`,
       )
-      .run(agentId, this.now(), id);
+      .run(agentId, this.now(), this.resolveTaskId(id) ?? id);
     return Number(res.changes) > 0;
   }
 
@@ -797,19 +828,20 @@ export class TowerStore {
    * Reject is terminal: the task is marked failed so no worker mode ever runs it
    * and the 7-day pruner can age it out. */
   resolveApproval(id: string, approved: boolean): boolean {
+    const resolved = this.resolveTaskId(id) ?? id;
     const res = approved
       ? this.db
           .prepare(
             `UPDATE tasks SET approval = 'approved', updatedAt = ? WHERE id = ? AND approval = 'pending'`,
           )
-          .run(this.now(), id)
+          .run(this.now(), resolved)
       : this.db
           .prepare(
             `UPDATE tasks SET approval = 'rejected', status = 'failed',
                result = 'rejected by a human on the board', updatedAt = ?
              WHERE id = ? AND approval = 'pending'`,
           )
-          .run(this.now(), id);
+          .run(this.now(), resolved);
     return Number(res.changes) > 0;
   }
 
@@ -837,7 +869,7 @@ export class TowerStore {
         outcome.prUrl ?? null,
         outcome.filesChanged ?? null,
         this.now(),
-        id,
+        this.resolveTaskId(id) ?? id,
         agentId,
       );
     return Number(res.changes) > 0;
@@ -859,8 +891,9 @@ export class TowerStore {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
     if (filter.repo) {
-      clauses.push("repoKey = ?");
-      params.push(resolveRepoKey(filter.repoId, filter.repo, filter.projectId));
+      const repo = repoFilter({ ...filter, repo: filter.repo });
+      clauses.push(repo.sql);
+      params.push(...repo.params);
     }
     if (filter.status) {
       clauses.push("status = ?");
@@ -917,7 +950,7 @@ export class TowerStore {
       .prepare(
         `INSERT INTO workers (agentId,repo,repoKey,runner,status,lastSeen) VALUES (?,?,?,?,?,?)
          ON CONFLICT(agentId,repo) DO UPDATE SET runner=excluded.runner,
-           status=excluded.status, lastSeen=excluded.lastSeen`,
+           status=excluded.status, lastSeen=excluded.lastSeen, repoKey=excluded.repoKey`,
       )
       .run(
         input.agentId,

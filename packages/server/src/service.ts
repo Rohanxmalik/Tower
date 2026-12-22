@@ -158,7 +158,7 @@ export class TowerService {
 
     // "You've got mail" rides along on every claim, so agents notice their inbox
     // without polling (MCP has no push channel).
-    const unread = this.store.unreadCount(input.agentId);
+    const unread = this.store.unreadCount(input.agentId, input);
     const mail = unread > 0 ? { unreadMessages: unread } : {};
     const split = this.forkSplitWarning(repoKey, input.repo);
 
@@ -479,6 +479,8 @@ export class TowerService {
       this.store.createTask({
         id: msg.id,
         repo: input.repo,
+        ...(input.repoId ? { repoId: input.repoId } : {}),
+        ...(input.projectId ? { projectId: input.projectId } : {}),
         fromAgentId: input.fromAgentId,
         toAgentId: input.toAgentId,
         body: input.body,
@@ -495,9 +497,15 @@ export class TowerService {
   /** Read-only count of what's waiting for an agent: unread messages + open tasks
    * addressed to it (or "*"). Marks nothing read — this is the interactive nudge. */
   pending(input: PendingInput): PendingOutput {
-    const unreadMessages = this.store.unreadCount(input.agentId);
+    const { repo } = input;
+    const unreadMessages = this.store.unreadCount(
+      input.agentId,
+      repo ? { ...input, repo } : undefined,
+    );
     const openTasks = this.store.listTasks({
-      ...(input.repo ? { repo: input.repo } : {}),
+      ...(repo ? { repo } : {}),
+      ...(input.repoId ? { repoId: input.repoId } : {}),
+      ...(input.projectId ? { projectId: input.projectId } : {}),
       forAgentId: input.agentId,
       status: "open",
     }).length;
@@ -527,7 +535,9 @@ export class TowerService {
     });
     if (ok) {
       // Close the loop on the COMMS channel so the delegator hears the outcome.
-      const task = this.store.getTask(input.taskId)!;
+      const id = this.store.resolveTaskId(input.taskId)!;
+      const task = this.store.getTask(id)!;
+      const repoKey = this.store.taskRepoKey(id);
       // A "done" run that changed nothing isn't really a success — call it out so the
       // delegator doesn't read a green update as "work landed".
       const outcome = !input.success
@@ -544,6 +554,7 @@ export class TowerService {
         fromAgentId: input.agentId,
         toAgentId: task.fromAgentId,
         repo: task.repo,
+        ...(repoKey ? { repoKey } : {}),
         kind: "task_update",
         body: `[${outcome}] ${input.result || task.body}${refs ? ` (${refs})` : ""}${files}`,
         replyTo: task.id,
@@ -575,7 +586,9 @@ export class TowerService {
 
   requestApproval(input: RequestApprovalInput): OkOutput {
     const ok = this.store.requestApproval(input.taskId, input.agentId);
-    if (ok) this.onApprovalRequested?.(this.store.getTask(input.taskId)!);
+    if (ok) {
+      this.onApprovalRequested?.(this.store.getTask(this.store.resolveTaskId(input.taskId)!)!);
+    }
     return { ok };
   }
 
@@ -584,11 +597,14 @@ export class TowerService {
     if (ok && !input.approved) {
       // Rejection is terminal (the store marks the task failed) — tell the delegator
       // instead of leaving them waiting on a task that will never run.
-      const task = this.store.getTask(input.taskId)!;
+      const id = this.store.resolveTaskId(input.taskId)!;
+      const task = this.store.getTask(id)!;
+      const repoKey = this.store.taskRepoKey(id);
       this.store.sendMessage({
         fromAgentId: task.assigneeAgentId ?? "board",
         toAgentId: task.fromAgentId,
         repo: task.repo,
+        ...(repoKey ? { repoKey } : {}),
         kind: "task_update",
         body: `[FAILED] rejected by a human on the board — ${task.body.slice(0, 120)}`,
         replyTo: task.id,

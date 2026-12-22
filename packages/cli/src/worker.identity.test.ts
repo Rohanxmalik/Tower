@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { createRequire } from "node:module";
+import { EventEmitter } from "node:events";
 import { join } from "node:path";
+import type { AddressInfo } from "node:net";
+import { startHttp, TowerService, TowerStore } from "@tower/server";
 import { cmdWork, defaultExec, type Exec } from "./worker.js";
 import { buildService } from "./lib.js";
 import {
@@ -41,9 +44,11 @@ describe("the worker by address", { timeout: 30_000 }, () => {
   it("the worker takes a task sent to its old git name, holds a lease, and leaves a held task open without an error", async () => {
     const mine = seedTask(dir, "alice", "Bob Builder", "do it");
     let during: Record<string, unknown> | undefined;
+    let session: Record<string, unknown> | undefined;
     const exec: Exec = async (cmd, args, o) => {
       if (cmd !== "git") {
         during = query(`SELECT assigneeAgentId, assigneeSessionId, leaseUntil FROM tasks`)[0];
+        session = query(`SELECT * FROM sessions`)[0];
       }
       return defaultExec(cmd, args, o);
     };
@@ -52,7 +57,6 @@ describe("the worker by address", { timeout: 30_000 }, () => {
     expect(taskById(dir, mine)?.status).toBe("done");
     expect(during).toMatchObject({ assigneeAgentId: "bob/cmd" });
     expect(during?.leaseUntil).toEqual(expect.any(Number));
-    const [session] = query(`SELECT * FROM sessions`);
     expect(session).toMatchObject({
       sessionId: during?.assigneeSessionId,
       agentId: "bob/cmd",
@@ -81,9 +85,12 @@ describe("the worker by address", { timeout: 30_000 }, () => {
 
   it("parks a task for approval with its session", async () => {
     seedTask(dir, "alice", "bob/cmd", "do it");
-    await cmdWork(dir, { ...opts, auto: false, remoteApprove: true }, collect().out);
+    let modes: unknown;
+    await cmdWork(dir, { ...opts, auto: false, remoteApprove: true }, (line) => {
+      if (line.includes("awaiting approval")) modes = query(`SELECT mode FROM sessions`);
+    });
     expect(query(`SELECT approval FROM tasks`)).toEqual([{ approval: "pending" }]);
-    expect(query(`SELECT mode FROM sessions`)).toEqual([{ mode: "worker" }]);
+    expect(modes).toEqual([{ mode: "worker" }]);
   });
 
   it("prints the server's warning once", async () => {
@@ -103,10 +110,60 @@ describe("the worker by address", { timeout: 30_000 }, () => {
   });
 
   it("an --agent of someone else's choosing doesn't claim this machine's old name", async () => {
-    await cmdWork(dir, { ...opts, agentId: "carol/cmd" }, collect().out);
-    expect(query(`SELECT legacyId, personKey FROM sessions`)).toEqual([
-      { legacyId: null, personKey: null },
-    ]);
+    seedTask(dir, "alice", "carol/cmd", "do it");
+    let during: unknown;
+    const exec: Exec = async (cmd, args, o) => {
+      if (cmd !== "git") during = query(`SELECT legacyId, personKey FROM sessions`);
+      return defaultExec(cmd, args, o);
+    };
+    await cmdWork(dir, { ...opts, agentId: "carol/cmd", exec }, collect().out);
+    expect(during).toEqual([{ legacyId: null, personKey: null }]);
+  });
+
+  /** The runner, doing `meanwhile` while it works. */
+  const running =
+    (meanwhile: () => void): Exec =>
+    async (cmd, args, o) => {
+      if (cmd !== "git") meanwhile();
+      return defaultExec(cmd, args, o);
+    };
+
+  it("says so plainly when Tower had given the task back before it finished", async () => {
+    const id = seedTask(dir, "alice", "bob", "do it");
+    const exec = running(() => {
+      const db = new DatabaseSync(join(dir, ".tower", "tower.db"));
+      db.exec(`UPDATE tasks SET status = 'open', assigneeAgentId = NULL, assigneeSessionId = NULL`);
+      db.close();
+    });
+    const { out, lines } = collect();
+    await cmdWork(dir, { ...opts, exec }, out);
+    const said = lines.join("\n");
+    expect(said).not.toContain("✅");
+    expect(said).toContain("Tower had given it back");
+    expect(said).toContain("was not recorded");
+    expect(said).toContain(`tower/task-${id.slice(0, 8)}`);
+    expect(said).toContain(git(dir, ["rev-parse", "--short=7", `tower/task-${id.slice(0, 8)}`]));
+  });
+
+  it("ends its session when it stops", async () => {
+    await cmdWork(dir, opts, collect().out);
+    expect(query(`SELECT * FROM sessions`)).toEqual([]);
+  });
+
+  it("ends its session on Ctrl+C, then lets the signal stop it", async () => {
+    seedTask(dir, "alice", "bob/cmd", "do it");
+    const signals = new EventEmitter();
+    const raised: string[] = [];
+    let left: unknown;
+    const reraise = (signal: NodeJS.Signals): void => {
+      raised.push(signal);
+      left = query(`SELECT * FROM sessions`);
+    };
+    const exec = running(() => signals.emit("SIGINT", "SIGINT"));
+    await cmdWork(dir, { ...opts, exec, signals, reraise }, collect().out);
+    expect(raised).toEqual(["SIGINT"]);
+    expect(left).toEqual([]);
+    expect(signals.listenerCount("SIGINT") + signals.listenerCount("SIGTERM")).toBe(0);
   });
 
   it("runs what was approved for it, which its old git name was not", async () => {
@@ -127,5 +184,89 @@ describe("the worker by address", { timeout: 30_000 }, () => {
     svc.store.close();
     await cmdWork(dir, { ...opts, auto: false, remoteApprove: true }, collect().out);
     expect(taskById(dir, id)?.status).toBe("open");
+  });
+});
+
+describe("a task the server refuses", { timeout: 30_000 }, () => {
+  /** An editor session with first call on whatever is sent to plain "bob", a task it
+   * therefore holds, and a newer one only the worker is offered. */
+  function oneHeldOneFree(): { held: string; free: string } {
+    const svc = buildService(dir);
+    svc.heartbeatWorker({
+      agentId: "bob/claude",
+      sessionId: "editor",
+      mode: "listening",
+      repo: REPO,
+      runner: "interactive",
+      status: "ok",
+    });
+    svc.store.close();
+    const held = seedTask(dir, "alice", "bob", "for the editor");
+    const free = seedTask(dir, "alice", "bob/cmd", "for the worker");
+    return { held, free };
+  }
+  function approve(id: string): void {
+    const svc = buildService(dir);
+    svc.requestApproval({ taskId: id, agentId: "bob/cmd" });
+    svc.resolveApproval({ taskId: id, approved: true });
+    svc.store.close();
+  }
+
+  it("does not stand in the way of the next one with --auto", async () => {
+    const { held, free } = oneHeldOneFree();
+    await cmdWork(dir, opts, collect().out);
+    expect(taskById(dir, free)?.status).toBe("done");
+    expect(taskById(dir, held)?.status).toBe("open");
+  });
+
+  it("does not stand in the way of the next approved one", async () => {
+    const { held, free } = oneHeldOneFree();
+    approve(held);
+    approve(free);
+    await cmdWork(dir, { ...opts, auto: false, remoteApprove: true }, collect().out);
+    expect(taskById(dir, free)?.status).toBe("done");
+    expect(taskById(dir, held)?.status).toBe("open");
+  });
+
+  it("does not stand in the way of parking the next one", async () => {
+    const { free } = oneHeldOneFree();
+    const { out, lines } = collect();
+    await cmdWork(dir, { ...opts, auto: false, remoteApprove: true }, out);
+    expect(lines.join("\n")).toContain(`task ${free.slice(0, 8)} from alice — awaiting approval`);
+  });
+
+  it("is asked about once, and the next one is asked about in the same round", async () => {
+    const { held, free } = oneHeldOneFree();
+    const asked: string[] = [];
+    const ask = async (question: string): Promise<string> => {
+      asked.push(question.split(" ")[2]!);
+      return "y";
+    };
+    await cmdWork(dir, { ...opts, auto: false, ask, ticks: 3 }, collect().out);
+    expect(asked).toEqual([held.slice(0, 8), free.slice(0, 8)]);
+    expect(taskById(dir, free)?.status).toBe("done");
+  });
+});
+
+describe("the worker against a newer hosted Tower", { timeout: 30_000 }, () => {
+  it("is still given what was sent to its old git name", async () => {
+    const service = new TowerService({ store: new TowerStore() });
+    const server = await startHttp(service, { port: 0 });
+    process.env.TOWER_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+    try {
+      const { id } = service.sendMessage({
+        fromAgentId: "alice",
+        toAgentId: "Bob Builder",
+        repo: REPO,
+        body: "do it",
+        kind: "task",
+      });
+      await cmdWork(dir, opts, collect().out);
+      expect(service.listTasks({}).tasks.find((t) => t.id === id)?.status).toBe("done");
+    } finally {
+      delete process.env.TOWER_URL;
+      server.closeAllConnections();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
   });
 });

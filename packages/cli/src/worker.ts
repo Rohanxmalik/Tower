@@ -11,8 +11,8 @@ import type {
   HeartbeatWorkerOutput,
   WorkerStatus,
 } from "@tower/shared";
-import { TOWER_VERSION } from "@tower/shared";
-import { remoteConfig, withRemote } from "./remote.js";
+import { parseAddress, TOWER_VERSION } from "@tower/shared";
+import { isOlderServer, remoteConfig, withRemote } from "./remote.js";
 import { buildService, type BuildOptions } from "./lib.js";
 import { localIdentity, repoIdentityFor, type Identity, type Writer } from "./commands.js";
 
@@ -102,6 +102,9 @@ export interface WorkerOptions {
   ask?: (q: string) => Promise<string>;
   /** Injectable clock (tests). */
   now?: () => number;
+  /** Tests: where Ctrl+C comes from, and how it is passed on. */
+  signals?: Pick<NodeJS.EventEmitter, "once" | "off">;
+  reraise?: (signal: NodeJS.Signals) => void;
 }
 
 export interface RunnerCmd {
@@ -198,7 +201,9 @@ interface TaskApi {
     commitSha?: string;
     prUrl?: string;
     filesChanged?: number;
-  }): Promise<void>;
+  }): Promise<boolean>;
+  /** The worker is stopping: don't offer it work it can't take. */
+  end(): Promise<void>;
 }
 
 /**
@@ -229,9 +234,18 @@ function taskApi(cwd: string, opts: WorkerOptions, build?: BuildOptions): TaskAp
   // Without it the worker looks in a different partition from the CLI that sent the task.
   const scope = { repo: opts.repo, ...repoIdentityFor(cwd, opts.repo) };
   const { caller, legacyId, beat } = workerSelf(cwd, opts);
-  // A 0.12 server only matches ids exactly, so the old name is asked for as well.
-  const names = [opts.agentId, ...(legacyId ? [legacyId] : [])];
-  const queries = names.map((forAgentId) => ({ status: "open" as const, forAgentId, ...scope }));
+  const query = (forAgentId: string) => ({ status: "open" as const, forAgentId, ...scope });
+  // A 0.12 server matches ids exactly, so the old name and the bare person are asked for
+  // too. Newer servers know both from the heartbeat, and may rightly refuse the old name.
+  const queries = (older: boolean) =>
+    [
+      ...new Set([
+        opts.agentId,
+        ...(legacyId ? [legacyId] : []),
+        ...(older ? [parseAddress(opts.agentId)?.person ?? opts.agentId] : []),
+      ]),
+    ].map(query);
+  const goodbye = { ...beat, ...scope, status: "ok" as const, ended: true };
   // The first list wins: a task approved for this worker is not approved for its old name.
   const merged = (lists: DelegatedTask[][]): DelegatedTask[] =>
     lists.flat().filter((t, i, all) => all.findIndex((other) => other.id === t.id) === i);
@@ -239,11 +253,15 @@ function taskApi(cwd: string, opts: WorkerOptions, build?: BuildOptions): TaskAp
     const send = async <T>(tool: string, args: Record<string, unknown>): Promise<T> =>
       (await withRemote(remote, (call) => call(tool, args))) as T;
     return {
-      listOpen: async () => {
-        const lists: DelegatedTask[][] = [];
-        for (const q of queries) lists.push((await send<ListTasksOutput>("list_tasks", q)).tasks);
-        return merged(lists);
-      },
+      listOpen: async () =>
+        withRemote(remote, async (call, version) => {
+          const older = isOlderServer(version);
+          const lists: DelegatedTask[][] = [];
+          for (const q of older ? queries(true) : [query(opts.agentId)]) {
+            lists.push(((await call("list_tasks", q)) as ListTasksOutput).tasks);
+          }
+          return merged(lists);
+        }),
       accept: async (taskId) =>
         (await send<AcceptTaskOutput>("accept_task", { taskId, ...caller })).ok,
       requestApproval: async (taskId) =>
@@ -253,8 +271,12 @@ function taskApi(cwd: string, opts: WorkerOptions, build?: BuildOptions): TaskAp
           .warning,
       rules: async () =>
         (await send<GetDecisionsOutput>("get_decisions", { tags: ["rule"] })).decisions,
-      complete: async (input) => {
-        await send<OkOutput>("complete_task", { ...input, ...caller });
+      complete: async (input) =>
+        (await send<OkOutput>("complete_task", { ...input, ...caller })).ok,
+      end: async () => {
+        await withRemote(remote, async (call, version) => {
+          if (!isOlderServer(version)) await call("heartbeat_worker", goodbye);
+        });
       },
     };
   }
@@ -267,20 +289,23 @@ function taskApi(cwd: string, opts: WorkerOptions, build?: BuildOptions): TaskAp
     }
   };
   return {
-    listOpen: async () => local((svc) => merged(queries.map((q) => svc.listTasks(q).tasks))),
+    listOpen: async () => local((svc) => merged(queries(false).map((q) => svc.listTasks(q).tasks))),
     accept: async (taskId) => local((svc) => svc.acceptTask({ taskId, ...caller })).ok,
     requestApproval: async (taskId) =>
       local((svc) => svc.requestApproval({ taskId, ...caller })).ok,
     heartbeat: async (status) =>
       local((svc) => svc.heartbeatWorker({ ...beat, ...scope, status })).warning,
     rules: async () => local((svc) => svc.getDecisions({ tags: ["rule"] })).decisions,
-    complete: async (input) => {
-      local((svc) => svc.completeTask({ ...input, ...caller }));
+    complete: async (input) => local((svc) => svc.completeTask({ ...input, ...caller })).ok,
+    end: async () => {
+      local((svc) => svc.heartbeatWorker(goodbye));
     },
   };
 }
 
 const DIRTY = "working tree dirty";
+/** How long Ctrl+C waits for the server before stopping anyway. */
+const GOODBYE_MS = 3000;
 
 /** Also true when `git status` itself fails: a tree we cannot read is not safe to run in. */
 async function isDirty(exec: Exec, cwd: string): Promise<boolean> {
@@ -307,12 +332,20 @@ async function runTask(
   task: DelegatedTask,
   out: Writer,
   onFailureOutput?: (runOut: string) => void,
+  stopped: () => boolean = () => false,
 ): Promise<void> {
   const exec = opts.exec ?? defaultExec;
   const git = (...args: string[]) => exec("git", args, { cwd });
   const id8 = task.id.slice(0, 8);
+  /** Said when the server no longer counts the task as ours, so nobody is told the outcome. */
+  const lost = (where: string): void =>
+    out(
+      `⚠ task ${id8}: Tower had given it back before it finished, so the result was not ` +
+        `recorded. ${where}`,
+    );
   const fail = async (result: string): Promise<void> => {
-    await api.complete({ taskId: task.id, success: false, result });
+    const recorded = await api.complete({ taskId: task.id, success: false, result });
+    if (!recorded) lost("Nothing was committed.");
     out(`❌ task ${id8} failed — ${result}`);
   };
 
@@ -358,6 +391,8 @@ async function runTask(
     ...(runner.shell ? { shell: true } : {}),
   });
 
+  // Ctrl+C reaches the runner too. Stopping here leaves the tree as it is, not reset.
+  if (stopped()) return;
   if (run.timedOut) {
     await git("reset", "--hard");
     await restore();
@@ -414,7 +449,7 @@ async function runTask(
   await restore();
 
   const result = [...notes, tail(run.out)].filter(Boolean).join(" — ") || "done";
-  await api.complete({
+  const recorded = await api.complete({
     taskId: task.id,
     success: true,
     result,
@@ -422,6 +457,12 @@ async function runTask(
     ...(commitSha ? { commitSha } : {}),
     ...(prUrl ? { prUrl } : {}),
   });
+  if (!recorded) {
+    const work = commitSha
+      ? `The work is commit ${commitSha.slice(0, 7)} on branch ${branch}`
+      : `Nothing was committed; the branch is ${branch}`;
+    return lost(`${work}${prUrl ? ` (${prUrl})` : ""}.`);
+  }
   out(
     `✅ task ${id8} ${filesChanged === 0 ? "done (no file changes)" : "done"} — branch ${branch}` +
       (commitSha ? ` @ ${commitSha.slice(0, 7)}` : "") +
@@ -505,14 +546,58 @@ export async function cmdWork(
     return dirty;
   };
 
+  // Tasks the human already said yes to, so a refused one isn't asked about every round.
+  const agreed = new Set<string>();
+  let stopping = false;
+  /** False means leave this round: there is nothing more to try. */
+  const attempt = async (task: DelegatedTask): Promise<boolean> => {
+    if (await blockedByDirtyTree(task.id)) return false;
+    if (!opts.auto && !opts.remoteApprove && ask && !agreed.has(task.id)) {
+      const answer = await ask(
+        `Run task ${task.id.slice(0, 8)} from ${task.fromAgentId}: ` +
+          `"${task.body.slice(0, 80)}"? [y/N]: `,
+      );
+      if (!/^y(es)?$/i.test(answer.trim())) {
+        out(`skipped task ${task.id.slice(0, 8)} (answered no)`);
+        return false;
+      }
+      agreed.add(task.id);
+    }
+    // Refused: someone else won, or it is reserved or not ours. The next one may not be.
+    if (!(await api.accept(task.id))) return true;
+    startedAt.push(now());
+    await runTask(cwd, opts, api, task, out, noteRunFailure, () => stopping);
+    return false;
+  };
+
   // Presence must not flap while a long task runs (runTask can hold the loop for
   // minutes; the online window is 30s) — heartbeat on a timer, independent of ticks.
   const hb = setInterval(() => {
     api.heartbeat(capacity()).catch(() => {});
   }, 15_000);
   hb.unref();
+  const end = (): Promise<void> =>
+    api.end().catch((err: unknown) => {
+      out(`could not end the session: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  // Ctrl+C is how a daemon is stopped: say goodbye, then let the signal do what it did.
+  const signals = opts.signals ?? process;
+  const reraise = opts.reraise ?? ((signal: NodeJS.Signals) => process.kill(process.pid, signal));
+  const stop = (signal: NodeJS.Signals): void => {
+    stopping = true;
+    unlisten();
+    clearInterval(hb);
+    const patience = new Promise((r) => setTimeout(r, GOODBYE_MS).unref());
+    void Promise.race([end(), patience]).then(() => reraise(signal));
+  };
+  const unlisten = (): void => {
+    signals.off("SIGINT", stop);
+    signals.off("SIGTERM", stop);
+  };
+  signals.once("SIGINT", stop);
+  signals.once("SIGTERM", stop);
   try {
-    for (let tick = 0; opts.ticks == null || tick < opts.ticks; tick++) {
+    for (let tick = 0; !stopping && (opts.ticks == null || tick < opts.ticks); tick++) {
       if (tick > 0) await new Promise((r) => setTimeout(r, intervalMs));
       if (existsSync(stopFile)) {
         // Kill switch: `touch .tower/STOP` (or create the file from any editor) and the
@@ -544,46 +629,33 @@ export async function cmdWork(
         // Remote-approve: a human OKs each task from the board/phone. Park un-parked
         // tasks, ignore rejected ones, and only run once approved.
         if (opts.remoteApprove) {
-          const approved = candidates.find((t) => t.approval === "approved");
-          if (approved) {
-            if (await blockedByDirtyTree(approved.id)) continue;
-            if (await api.accept(approved.id)) {
-              startedAt.push(now());
-              await runTask(cwd, opts, api, approved, out, noteRunFailure);
-            }
-            continue;
+          const approved = candidates.filter((t) => t.approval === "approved");
+          let moreToTry = true;
+          for (const task of approved) {
+            moreToTry = await attempt(task);
+            if (!moreToTry) break;
           }
-          const unparked = candidates.find((t) => t.approval == null);
-          if (unparked && (await api.requestApproval(unparked.id))) {
+          if (!moreToTry) continue;
+          for (const task of candidates.filter((t) => t.approval == null)) {
+            if (!(await api.requestApproval(task.id))) continue;
             out(
-              `⏸ task ${unparked.id.slice(0, 8)} from ${unparked.fromAgentId} — awaiting approval on the board`,
+              `⏸ task ${task.id.slice(0, 8)} from ${task.fromAgentId} — awaiting approval on the board`,
             );
+            break;
           }
           continue; // pending/rejected tasks just wait
         }
 
-        const task = candidates[0];
-        if (!task) continue;
-        if (await blockedByDirtyTree(task.id)) continue;
-
-        if (!opts.auto && ask) {
-          const answer = await ask(
-            `Run task ${task.id.slice(0, 8)} from ${task.fromAgentId}: ` +
-              `"${task.body.slice(0, 80)}"? [y/N]: `,
-          );
-          if (!/^y(es)?$/i.test(answer.trim())) {
-            out(`skipped task ${task.id.slice(0, 8)} (answered no)`);
-            continue;
-          }
+        for (const task of candidates) {
+          if (!(await attempt(task))) break;
         }
-        if (!(await api.accept(task.id))) continue; // someone else won the race
-        startedAt.push(now());
-        await runTask(cwd, opts, api, task, out, noteRunFailure);
       } catch (err) {
         out(`worker error: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
   } finally {
     clearInterval(hb);
+    unlisten();
+    if (!stopping) await end();
   }
 }

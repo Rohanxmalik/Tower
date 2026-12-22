@@ -20,7 +20,7 @@ export const LEASE_MS = 90_000;
 /** How long an approved task is left to the machine it was approved for. */
 const APPROVED_FIRST_MS = 60_000;
 /** With no sweep for this long, Tower itself was away and nobody could renew anything. */
-const OUTAGE_MS = 30_000;
+export const OUTAGE_MS = 30_000;
 /** How often to note that Tower is running, while there are leases for it to matter to. */
 const WATCH_NOTE_MS = 15_000;
 /** After this many agents have taken a task and vanished, the task is the problem. */

@@ -47,7 +47,13 @@ import type {
   SymbolRef,
   Worker,
 } from "@tower/shared";
-import { isAddressedTo, looksLikeForkSplit, resolveRepoKey, sameActor } from "@tower/shared";
+import {
+  isAddressedTo,
+  looksLikeForkSplit,
+  normalizeRepoUrl,
+  resolveRepoKey,
+  sameActor,
+} from "@tower/shared";
 import type { Actor } from "@tower/shared";
 
 /**
@@ -518,17 +524,20 @@ export class TowerService {
   }
 
   boardSnapshot(): BoardSnapshot {
-    const claims = this.store.listClaims({ status: "active" });
+    // One name for each repo, however its clones spell their address.
+    const named = <T extends { repo: string }>(rows: T[]): T[] =>
+      rows.map((row) => ({ ...row, repo: normalizeRepoUrl(row.repo) }));
+    const claims = named(this.store.listClaims({ status: "active" }));
     return {
       claims,
       conflicts: pairwiseCollisions(claims),
-      messages: this.store.listMessages({ limit: 50 }),
+      messages: named(this.store.listMessages({ limit: 50 })),
       // Newest 100 — matches the 50-message reply window and keeps the DOM bounded.
-      tasks: this.store.listTasks({ limit: 100 }),
-      workers: this.store.listWorkers(WORKER_CONNECTED_MS, WORKER_ONLINE_MS),
+      tasks: named(this.store.listTasks({ limit: 100 })),
+      workers: named(this.store.listWorkers(WORKER_CONNECTED_MS, WORKER_ONLINE_MS)),
       rules: this.store.getDecisions({ tags: ["rule"] }).slice(0, 20),
       sessions: this.store.sessions.present(),
-      threads: this.conversations.summaries(),
+      threads: named(this.conversations.summaries()),
       turnSettings: this.store.threads.allRepoTurns(),
       now: Date.now(),
     };

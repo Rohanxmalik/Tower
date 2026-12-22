@@ -19,7 +19,7 @@ import {
 import { heldWarning } from "./engine/conversation.js";
 import { worsePlaced } from "./engine/routing.js";
 import type { TowerStore } from "./store/sqlite.js";
-import { SESSION_LIVE_MS, type Lapse, type TaskOutcome } from "./store/tasks.js";
+import { OUTAGE_MS, SESSION_LIVE_MS, type Lapse, type TaskOutcome } from "./store/tasks.js";
 
 /** Things worth buzzing a phone for. */
 export interface DelegationHooks {
@@ -28,6 +28,7 @@ export interface DelegationHooks {
   threadPaused(thread: ThreadSummary): void;
 }
 
+const EVER = 0;
 const title = (task: DelegatedTask): string => task.body.slice(0, 120);
 
 const unknownWarning = ({ proven }: Sender): string =>
@@ -44,6 +45,9 @@ const unknownWarning = ({ proven }: Sender): string =>
  */
 export class Delegation {
   readonly conversations: Conversations;
+  /** When this process last looked for quiet agents, and since when it does so steadily. */
+  private lookedAt = 0;
+  private backSince = 0;
 
   constructor(
     private readonly store: TowerStore,
@@ -74,14 +78,14 @@ export class Delegation {
     const origin = this.conversations.origin(message, sender);
     if (origin !== "human") this.conversations.checkRate(input.fromAgentId);
     const placed = this.conversations.place(message, origin, named);
-    const { id, threadId, held, fromPerson, repoKey } = placed;
+    const { id, threadId, held, fromPerson, filed } = placed;
     const asker =
       replyTo && input.kind !== "task"
         ? this.store.messages.windowThatSent(replyTo, input.toAgentId)
         : undefined;
     this.store.sendMessage({
       ...message,
-      ...(repoKey ? { repoKey } : {}),
+      ...filed,
       ...(asker ? { toSessionId: asker } : {}),
       id,
       threadId,
@@ -261,7 +265,7 @@ export class Delegation {
     if (this.store.tasks.allowForOutage()) this.store.reminders.startAgain();
     this.remindQuiet();
     this.reclaim();
-    this.store.messages.handOn();
+    this.store.messages.handOn(this.presentSince());
     if (this.store.tasks.hasHoldsToRelease()) {
       // They were not even offered it while someone better placed had first call.
       this.store.transaction(() => {
@@ -287,7 +291,16 @@ export class Delegation {
   sessionClosed(sessionId: string): void {
     this.store.tasks.endLeases(sessionId);
     this.reclaim();
-    this.store.messages.handOn();
+    this.store.messages.handOn(EVER); // only its own: it is no longer known at all
+  }
+
+  /** Since when a window must have been seen to count as there. While Tower was away or
+   * asleep none could be, so for a while after that everybody does. */
+  private presentSince(): number {
+    const now = this.store.now();
+    if (Math.abs(now - this.lookedAt) > OUTAGE_MS) this.backSince = now;
+    this.lookedAt = now;
+    return now - this.backSince >= SESSION_LIVE_MS ? now - SESSION_LIVE_MS : EVER;
   }
 
   /** Wake windows that hold a task and seem to have forgotten it. */

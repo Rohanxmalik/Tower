@@ -11,6 +11,14 @@ const pushed = (agentId: string, sessionId: string): string[] =>
   service.store
     .eventsAfter(0, { agentId, sessionId, repo })
     .events.map((e) => (JSON.parse(e.payload) as TowerEvent).body);
+/** Time goes by, and Tower looks after things as it does. */
+const pass = (ms: number, meanwhile = () => {}): void => {
+  for (let gone = 0; gone < ms; gone += 5_000) {
+    clock.t += 5_000;
+    meanwhile();
+    service.sweep();
+  }
+};
 const inbox = (agentId: string, sessionId: string, unreadOnly = false): string[] =>
   service.fetchMessages({ agentId, sessionId, repo, unreadOnly }).messages.map((m) => m.body);
 
@@ -64,17 +72,26 @@ describe("an answer goes to the window that asked", () => {
     const { id } = send("alice/claude", "bob", "and now?", { sessionId: "a3" });
     clock.t += 1;
     answer(id, "after a crash"); // since its last heartbeat
-    clock.t += 20_000;
-    beat("alice/claude", "a2");
-    service.sweep();
+    const alive = () => void beat("alice/claude", "a2");
+    pass(20_000, alive);
     expect(pushed("alice/claude", "a2")).not.toContain("after a crash"); // a slow heartbeat
-    clock.t += 60_000;
-    beat("alice/claude", "a2");
-    service.sweep();
-    service.sweep();
+    pass(60_000, alive);
     const got = pushed("alice/claude", "a2").filter((body) => body === "after a crash");
     expect(got).toHaveLength(1);
     expect(inbox("alice/claude", "a2")).toContain("after a crash");
+  });
+
+  it("while Tower was away nobody could say they are there, so nobody counts as gone", () => {
+    pass(60_000, () => (beat("alice/claude", "a1"), beat("alice/claude", "a2")));
+    answer(ask().id, "heard before it went away");
+    clock.t += 1;
+    clock.t += 5 * 60_000; // a deploy, or a laptop that slept
+    beat("alice/claude", "a2"); // this one is back first
+    service.sweep();
+    pass(20_000, () => void beat("alice/claude", "a2"));
+    beat("alice/claude", "a1");
+    pass(60_000, () => (beat("alice/claude", "a1"), beat("alice/claude", "a2")));
+    expect(pushed("alice/claude", "a2")).toEqual([]);
   });
 
   it("a window that turns out not to hear hands its answers on at once", () => {

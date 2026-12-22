@@ -24,14 +24,18 @@ export const THREADS_CSS = `
   .warn { flex-basis: 100%; border: 1px solid var(--amber); border-radius: 8px; padding: 0.7rem 0.8rem;
     margin-top: 0.5rem; font-size: 0.82rem; background: rgba(240,180,41,0.07); }
   .warn .acts { margin-top: 0.5rem; }
+  .oops { color: var(--red); font-size: 0.82rem; margin-top: 0.5rem; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   #needs:not(:empty) { margin-top: 1.1rem; }
   #turns { display: grid; gap: 0.4rem; margin-bottom: 0.8rem; }
 `;
 
-export const NEEDS_HTML = `<div id="needs"></div>`;
+/** `say` is for screen readers: what came of a tap. */
+export const NEEDS_HTML = `<div id="needs"></div>
+<div id="say" class="sr" role="alert"></div>`;
 
 export const THREADS_HTML = `
-      <h2 id="conversations">Conversations — agents talking with each other</h2>
+      <h2 id="conversations" tabindex="-1">Conversations — agents talking with each other</h2>
       <div class="card">
         <div id="turns"></div>
         <div id="threads"><span class="empty">No conversations yet.</span></div>
@@ -47,43 +51,93 @@ export const THREADS_JS = String.raw`
     stopped: "A person stopped this. Nothing gets through until somebody lets them go on."
   };
   var QUIET_MS = 10 * 60 * 1000;
-  var opened = {};  // threads somebody unfolded, or folded
-  var drafts = {};  // replies being written
-  var asked = {};   // limits waiting for a yes: what was picked, and the warning
+  // By thread, or by repo for the team's limit.
+  var opened = byName();  // threads somebody unfolded, or folded
+  var drafts = byName();  // replies being written
+  var picked = byName();  // limits chosen, but not set yet
+  var asked = byName();   // limits waiting for a yes: what was chosen, and the warning
+  var busy = byName();    // where something is on its way
+  var oops = byName();    // what went wrong there
+  var keyed = byName();   // buttons by what they do, to find one again after a redraw
+  var focusNext = null;
+
+  function say(text) { document.getElementById("say").textContent = text; }
 
   // Rebuilding would take away what somebody is typing in.
   function handsOn(host) {
     var at = document.activeElement;
     return Boolean(at && /^(input|select|textarea)$/i.test(at.tagName) && host.contains(at));
   }
+  function handsOnThreads() {
+    return handsOn(document.getElementById("threads")) || handsOn(document.getElementById("turns"));
+  }
 
+  // A redraw replaces the button that has the focus, and without it a keyboard starts over
+  // at the top of the page.
+  function takeFocus() {
+    var at = document.activeElement;
+    var key = focusNext || (at && at.getAttribute && at.getAttribute("data-key"));
+    focusNext = null;
+    keyed = byName();
+    return key;
+  }
+  function giveFocus(key) {
+    if (!key) return;
+    var again = keyed[key];
+    if (!again || again.disabled) {
+      again = keyed["head:" + key.slice(key.indexOf(":") + 1)] || document.getElementById("conversations");
+    }
+    again.focus({ preventScroll: true });
+  }
+  function mark(node, key) { node.setAttribute("data-key", key); keyed[key] = node; return node; }
+
+  function button(cls, text, onTap, key) {
+    var b = el("button", cls, text);
+    b.setAttribute("type", "button");
+    b.addEventListener("click", onTap);
+    return mark(b, key);
+  }
+
+  function placeOf(body) { return body.threadId || "repo:" + body.repo; }
+
+  // Do something about a conversation or a limit, and show there what came of it.
   function act(path, body, ask) {
+    var at = placeOf(body);
+    if (busy[at]) return Promise.resolve(false); // a second tap
+    busy[at] = true;
+    delete oops[at];
+    say("");
     if (body.threadId) opened[body.threadId] = true; // to see what came of it
+    if (handsOnThreads()) { // or nothing is redrawn
+      document.activeElement.blur();
+      focusNext = "head:" + at;
+    }
+    refresh();
+    function failed(text) { oops[at] = text; say(text); return false; }
     return fetch("api/" + path, {
       method: "POST",
       headers: authHeaders({ "content-type": "application/json" }),
       body: JSON.stringify(body)
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
-        if (r.ok) { refresh(); return true; }
+        if (r.ok) { say("Done."); return true; }
         if (j.confirm && ask) { ask(j.error); return false; }
-        setStatus("err", r.status === 401 ? "token needed — enter it top right" : j.error || "failed (error " + r.status + ")");
-        return false;
+        return failed(r.status === 401 ? "Not done: enter the token top right first." : "Not done: " + (j.error || "error " + r.status));
       });
-    }).catch(function () { setStatus("err", "offline — not done, try again"); return false; });
+    }).catch(function () {
+      return failed("No answer from Tower, so this may or may not have arrived. Look again when the board is back, before you repeat it.");
+    }).then(function (ok) {
+      delete busy[at];
+      refresh();
+      return ok;
+    });
   }
 
-  function button(cls, text, onTap) {
-    var b = el("button", cls, text);
-    b.setAttribute("type", "button");
-    b.addEventListener("click", onTap);
-    return b;
-  }
-
-  // How many turns agents may take unwatched. The server asks back above 15, in its words.
+  // How many turns agents may take unwatched. Choosing changes nothing yet: with the arrow
+  // keys one passes every limit on the way. The server asks back above 15, in its words.
   function limitPicker(label, current, path, body) {
-    var key = body.threadId || body.repo;
-    var question = asked[key];
+    var at = placeOf(body);
+    var question = asked[at];
     var box = el("div", "limit");
     var sel = el("select");
     sel.setAttribute("aria-label", label);
@@ -92,39 +146,53 @@ export const THREADS_JS = String.raw`
       o.value = String(n);
       sel.appendChild(o);
     });
-    sel.value = String(question ? question.turns : current);
+    var chosen = question ? question.turns : picked[at] === undefined ? current : picked[at];
+    sel.value = String(chosen);
+    var warn = question && el("div", "warn");
     function send(turns, confirmed) {
-      delete asked[key];
+      delete asked[at];
+      delete picked[at];
       var full = { turns: turns };
       Object.keys(body).forEach(function (k) { full[k] = body[k]; });
       if (confirmed) full.confirmed = true;
       act(path, full, function (warning) {
-        asked[key] = { turns: turns, warning: warning };
-        refresh();
+        asked[at] = { turns: turns, warning: warning };
+        say(warning);
+        focusNext = "keep:" + at;
       });
     }
+    var set = button("btn-go", "Set", function () { send(Number(sel.value), false); }, "set:" + at);
+    set.setAttribute("aria-label", "Set: " + label);
+    set.disabled = Boolean(busy[at] || question || chosen === current);
     sel.addEventListener("change", function () {
-      if (sel.blur) sel.blur(); // while it has the focus, nothing here is rebuilt
-      send(Number(sel.value), false);
+      delete asked[at];
+      if (warn) warn.hidden = true;
+      picked[at] = Number(sel.value);
+      set.disabled = Boolean(busy[at] || picked[at] === current);
     });
     box.appendChild(el("span", "", label));
     box.appendChild(sel);
+    box.appendChild(set);
     if (!question) return [box];
-    var warn = el("div", "warn");
     warn.appendChild(el("div", "", "⚠ " + question.warning));
     var acts = el("div", "acts");
-    acts.appendChild(button("btn-no", "Yes, up to " + question.turns + " turns", function () { send(question.turns, true); }));
-    acts.appendChild(button("", "Keep " + current, function () { delete asked[key]; refresh(); }));
+    acts.appendChild(button("btn-no", "Yes, up to " + question.turns + " turns", function () { send(question.turns, true); }, "yes:" + at));
+    acts.appendChild(button("", "Keep " + current, function () { delete asked[at]; focusNext = "head:" + at; refresh(); }, "keep:" + at));
     warn.appendChild(acts);
     return [box, warn];
   }
 
   function nameOf(id) { return id === "board" ? "You" : id; }
 
+  // Whom one can write to: not the people who wrote from the board themselves.
+  function agentsIn(t) {
+    return t.participants.filter(function (p) { return p !== "board" && (t.people || []).indexOf(p) < 0; });
+  }
+
   function replyBox(t) {
     var form = el("form", "acts");
-    var others = t.participants.filter(function (p) { return p !== "board"; });
-    var last = (t.recent || []).filter(function (l) { return l.from !== "board"; }).pop();
+    var others = agentsIn(t);
+    var last = (t.recent || []).filter(function (l) { return !l.human; }).pop();
     var to = el("select");
     to.setAttribute("aria-label", "who to write to");
     others.forEach(function (p) { var o = el("option", "", "to " + p); o.value = p; to.appendChild(o); });
@@ -139,16 +207,15 @@ export const THREADS_JS = String.raw`
     to.addEventListener("change", keep);
     var send = el("button", "btn-go", "Send");
     send.setAttribute("type", "submit");
+    send.disabled = Boolean(busy[t.id]);
     form.appendChild(to); form.appendChild(text); form.appendChild(send);
     form.addEventListener("submit", function (e) {
       e.preventDefault();
       var body = text.value.trim();
       if (!body || !to.value) return;
       act("message", { repo: t.repo, toAgentId: to.value, body: body, threadId: t.id }).then(function (ok) {
-        if (!ok) return;
+        if (!ok) return; // the draft is still there
         delete drafts[t.id];
-        text.value = "";
-        if (text.blur) text.blur();
         refresh();
       });
     });
@@ -159,7 +226,7 @@ export const THREADS_JS = String.raw`
     var needs = Boolean(t.needsHuman);
     var open = opened[t.id] === undefined ? needs : opened[t.id];
     var card = el("div", "thread" + (needs ? " needs" : ""));
-    var head = button("head", undefined, function () { opened[t.id] = !open; refresh(); });
+    var head = button("head", undefined, function () { opened[t.id] = !open; refresh(); }, "head:" + t.id);
     head.setAttribute("aria-expanded", String(open));
     head.appendChild(el("span", "who", (open ? "▾ " : "▸ ") + t.participants.map(nameOf).join(" ↔ ")));
     if (needs) head.appendChild(el("span", "st needsok", t.needsHuman === "stopped" ? "stopped" : "needs human"));
@@ -181,11 +248,17 @@ export const THREADS_JS = String.raw`
         "Nobody on your team? Then an agent did: see who has the token."));
     }
     var acts = el("div", "acts");
-    if (needs || t.held) acts.appendChild(button("btn-ok", "Let them go on", function () { act("thread/continue", { threadId: t.id }); }));
-    if (t.needsHuman !== "stopped") acts.appendChild(button("btn-no", "Stop", function () { act("thread/stop", { threadId: t.id }); }));
+    function tap(cls, text, path) {
+      var b = button(cls, text, function () { act(path, { threadId: t.id }); }, path + ":" + t.id);
+      b.disabled = Boolean(busy[t.id]);
+      acts.appendChild(b);
+    }
+    if (needs || t.held) tap("btn-ok", "Let them go on", "thread/continue");
+    if (t.needsHuman !== "stopped") tap("btn-no", "Stop", "thread/stop");
     limitPicker("Here they may take", t.limit, "thread/limit", { threadId: t.id }).forEach(function (n) { acts.appendChild(n); });
     card.appendChild(acts);
-    if (t.participants.some(function (p) { return p !== "board"; })) card.appendChild(replyBox(t));
+    if (agentsIn(t).length) card.appendChild(replyBox(t));
+    if (oops[t.id]) card.appendChild(el("div", "oops", oops[t.id]));
     return card;
   }
 
@@ -202,6 +275,8 @@ export const THREADS_JS = String.raw`
       var set = (data.turnSettings || []).filter(function (s) { return s.repo === repo.toLowerCase(); })[0];
       limitPicker("Agents on " + repo + " may take", set ? set.turns : TURN_LIMITS[0], "settings/turns", { repo: repo })
         .forEach(function (n) { host.appendChild(n); });
+      var wrong = oops[placeOf({ repo: repo })];
+      if (wrong) host.appendChild(el("div", "oops", wrong));
     });
   }
 
@@ -220,13 +295,13 @@ export const THREADS_JS = String.raw`
         setView("board");
         refresh();
         document.getElementById("conversations").scrollIntoView({ behavior: "smooth" });
-      }));
+      }, "look:" + waiting[0].id));
       box.appendChild(btns);
       needs.appendChild(box);
     }
 
     var host = document.getElementById("threads");
-    if (handsOn(host) || handsOn(document.getElementById("turns"))) return;
+    if (handsOnThreads()) return;
     renderTurns(data);
     host.replaceChildren();
     if (!threads.length) host.appendChild(el("span", "empty", "No conversations yet."));
@@ -237,7 +312,7 @@ export const THREADS_JS = String.raw`
   // How an agent can be reached: a window Tower wakes, one it can't, or a worker.
   var MODES = { listening: "listening", interactive: "panel", worker: "worker" };
   function reachOf(data) {
-    var reach = {};
+    var reach = byName();
     (data.sessions || []).forEach(function (s) {
       var r = (reach[s.agentId] = reach[s.agentId] || { modes: [], waiting: false });
       var mode = MODES[s.mode] || s.mode;

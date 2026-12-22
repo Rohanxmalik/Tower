@@ -179,13 +179,14 @@ export class MessageStore {
    * Answers kept for a window that is gone, or doesn't hear, and that it hasn't read: let
    * the agent's other windows have them. They are woken only for what that window can't have
    * heard; the rest they find when they look. Notices about its own work, such as a changed
-   * contract, mean nothing to the others and go with it.
+   * contract, mean nothing to the others and go with it. A listening window last seen at
+   * `presentSince` or later is still there.
    */
-  handOn(): void {
-    if (this.leftBehind().length === 0) return;
+  handOn(presentSince: number): void {
+    if (this.leftBehind(presentSince).length === 0) return;
     this.transaction(() => {
       const open = this.db.prepare(`UPDATE messages SET toSessionId = NULL WHERE id = ?`);
-      for (const row of this.leftBehind()) {
+      for (const row of this.leftBehind(presentSince)) {
         open.run(row.id);
         const heard = row.unheardSince === null || row.createdAt <= row.unheardSince;
         if (heard || row.heldAt !== null || row.origin === "unknown") continue;
@@ -201,7 +202,7 @@ export class MessageStore {
 
   /** `unheardSince`: what came later can't have been heard there. A window that said goodbye
    * was there until then, and one that isn't listening never heard anything. */
-  private leftBehind() {
+  private leftBehind(presentSince: number) {
     return this.db
       .prepare(
         `SELECT m.*, (SELECT CASE s.mode WHEN 'listening' THEN s.lastSeen ELSE 0 END
@@ -215,11 +216,26 @@ export class MessageStore {
              WHERE s.sessionId = m.toSessionId AND s.lastSeen >= ? AND s.mode = 'listening')
          ORDER BY createdAt, rowid`,
       )
-      .all(this.now() - SESSION_LIVE_MS) as unknown as (MessageRow & {
+      .all(presentSince) as unknown as (MessageRow & {
       repoKey: string;
       fromSessionId: string | null;
       unheardSince: number | null;
     })[];
+  }
+
+  /** Where to file what is written to `to` in a conversation: where it last spoke from
+   * itself, or else wherever the last message was. Two people talk in one conversation about
+   * all of their repos, and a window only looks at its own. */
+  lastPlace(threadId: string, to: string): { repo: string; repoKey: string } | undefined {
+    const rows = this.db
+      .prepare(
+        `SELECT fromAgentId, repo, repoKey FROM messages
+         WHERE threadId = ? AND COALESCE(origin, 'agent') = 'agent' AND repoKey IS NOT NULL
+         ORDER BY createdAt DESC, rowid DESC LIMIT 50`,
+      )
+      .all(threadId) as unknown as { fromAgentId: string; repo: string; repoKey: string }[];
+    const last = rows.find((r) => isAddressedTo(to, r.fromAgentId)) ?? rows[0];
+    return last && { repo: last.repo, repoKey: last.repoKey };
   }
 
   /** The thread a message is in. */

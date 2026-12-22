@@ -1,7 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { turnWarning } from "@tower/shared";
 import { openBoard, type Board } from "./board.test-helpers.js";
-import { chat, clock, fresh, human, remark, repo, send, service } from "./threads.test-helpers.js";
+import {
+  chat,
+  clock,
+  eventsFor,
+  fresh,
+  human,
+  remark,
+  repo,
+  send,
+  service,
+} from "./threads.test-helpers.js";
 
 const MINUTE = 60_000;
 beforeEach(() => void fresh());
@@ -88,11 +98,69 @@ describe("conversations on the board", () => {
   });
 });
 
+describe("tapping", () => {
+  it("twice sends once", async () => {
+    chat(7);
+    const board = openBoard(snapshot());
+    const input = board.find("threads", "input", "write to them");
+    input.value = "go on";
+    input.fire("input");
+    board.focus(input);
+    const form = board.find("threads", "form", "Send");
+    form.fire("submit");
+    form.fire("submit");
+    expect(board.find("threads", "button", "Send").disabled).toBe(true);
+    board.find("threads", "button", "Stop").fire("click");
+    await settle();
+    expect(board.posted.map((p) => p.path)).toEqual(["api/message"]);
+    expect(board.find("threads", "button", "Send").disabled).toBe(false);
+  });
+
+  it("without an answer it says so, and keeps what was written", async () => {
+    chat(7);
+    const board = openBoard(snapshot(), () => {
+      throw new Error("connection lost");
+    });
+    const input = () => board.find("threads", "input", "write to them");
+    input().value = "go on";
+    input().fire("input");
+    board.find("threads", "form", "Send").fire("submit");
+    await settle();
+    expect(text(board, "threads")).toContain("may or may not have arrived");
+    expect(input().value).toBe("go on");
+  });
+
+  it("leaves the keyboard where it was, or at that conversation", async () => {
+    chat(7);
+    const board = openBoard(snapshot());
+    const head = () => board.find("threads", "button", "alice/claude");
+    board.focus(head());
+    head().fire("click");
+    expect(board.focused()).toBe(head());
+    chat(1, 50);
+    board.render(snapshot());
+    expect(board.focused()).toBe(head());
+    head().fire("click");
+    const go = board.find("threads", "button", "Let them go on");
+    board.focus(go);
+    go.fire("click");
+    await settle();
+    expect(board.focused()).toBe(head());
+  });
+
+  it("sign out takes everything off the screen", () => {
+    const board = openBoard(snapshot());
+    board.byId.forget!.fire("click");
+    expect(board.reloads()).toBe(1);
+  });
+});
+
 describe("the turn limit on the board", () => {
   const picked = (board: Board, host: string, turns: number) => {
     const select = board.find(host, "select", host === "turns" ? "Agents on" : "Here they may");
     select.value = String(turns);
     select.fire("change");
+    board.find(host, "button", "Set").fire("click");
   };
 
   it("for a conversation: up to 15 at once, above that only after a yes to the warning", async () => {
@@ -104,6 +172,7 @@ describe("the turn limit on the board", () => {
         : { status: 200, body: { ok: true } },
     );
     picked(board, "threads", 15);
+    await settle();
     picked(board, "threads", 50);
     await settle();
     expect(text(board, "threads")).toContain(warning);
@@ -132,6 +201,50 @@ describe("the turn limit on the board", () => {
     board.find("turns", "button", "Keep 6").fire("click");
     expect(board.posted).toEqual([{ path: "api/settings/turns", body: { turns: 25, repo } }]);
     expect(board.find("turns", "select", "Agents on").value).toBe("6");
+  });
+
+  it("choosing one changes nothing until it is set, and survives a redraw", () => {
+    chat(2);
+    const board = openBoard(snapshot());
+    const set = () => board.find("turns", "button", "Set");
+    expect(set().disabled).toBe(true);
+    const select = board.find("turns", "select", "Agents on");
+    for (const turns of ["10", "15"]) {
+      select.value = turns; // the arrow keys on a closed list
+      select.fire("change");
+    }
+    expect(board.posted).toEqual([]);
+    board.render(snapshot());
+    expect(board.find("turns", "select", "Agents on").value).toBe("15");
+    set().fire("click");
+    expect(board.posted).toEqual([{ path: "api/settings/turns", body: { turns: 15, repo } }]);
+  });
+
+  it("the warning is read out, and the keyboard lands on the way back", async () => {
+    chat(2);
+    const refused = { status: 400, body: { error: "Up to 50 replies", confirm: true } };
+    const board = openBoard(snapshot(), () => refused);
+    picked(board, "turns", 50);
+    await settle();
+    expect(text(board, "say")).toBe("Up to 50 replies");
+    expect(board.focused()!.textContent).toBe("Keep 6");
+    // Choosing another takes the question back.
+    const select = board.find("turns", "select", "Agents on");
+    select.value = "10";
+    select.fire("change");
+    board.render(snapshot());
+    expect(text(board, "turns")).not.toContain("Up to 50 replies");
+  });
+
+  it("one that was refused goes back to what is set, and says why right there", async () => {
+    chat(7);
+    const error = "That belongs to bob.";
+    const board = openBoard(snapshot(), () => ({ status: 403, body: { error } }));
+    picked(board, "threads", 10);
+    await settle();
+    expect(board.find("threads", "select", "Here they may").value).toBe("6");
+    expect(text(board, "threads")).toContain(`Not done: ${error}`);
+    expect(text(board, "say")).toContain(error);
   });
 
   it("for the team shows what is set, for each repo", () => {
@@ -182,6 +295,39 @@ describe("who can be reached", () => {
   });
 });
 
+describe("names", () => {
+  it("a person who writes under their own name isn't who the next reply is for", () => {
+    const { threadId } = chat(7)[0]!;
+    human("bob/claude", "go on", {}, threadId, "dana");
+    human("bob/claude", "and hurry", {}, threadId, "dana");
+    const board = openBoard(snapshot());
+    board.find("threads", "button", "alice/claude").fire("click");
+    const to = board.find("threads", "select", "who to write to");
+    expect(to.value).toBe("alice/claude"); // the last agent that said something
+    expect(to.textContent).not.toContain("dana");
+    expect(text(board, "threads")).toContain("dana: and hurry");
+  });
+
+  it("an agent may be called anything", () => {
+    for (const name of ["constructor", "__proto__", "toString"]) {
+      service.store.sessions.join({ repo }, name);
+      service.heartbeatWorker({
+        agentId: name,
+        sessionId: name,
+        mode: "worker",
+        repo,
+        runner: "claude",
+        status: "ok",
+      });
+      send(name, "bob", `hi from ${name}`);
+      send(name, "bob", "do it", { kind: "task" });
+      const board = openBoard(snapshot());
+      expect(text(board, "roster")).toContain(name);
+      expect(text(board, "map")).toContain(name);
+    }
+  });
+});
+
 describe("a reply from the board", () => {
   it("reaches an agent that looks under the repo's id, whatever the repo was called", () => {
     const repoId = "a".repeat(40);
@@ -194,6 +340,24 @@ describe("a reply from the board", () => {
     );
     human("alice/claude", "from the board", { repo: "app" }, first.threadId);
     expect(events()).toEqual(["from the board"]);
+  });
+
+  it("goes to the repo its reader has moved on to, not to the one they started in", () => {
+    const site = "github.com/acme/site";
+    for (const who of ["alice", "bob"]) service.store.sessions.join({ repo: site }, who);
+    const { threadId } = send("alice/claude", "bob", "hi");
+    send("bob/claude", "alice", "over here now", { repo: site });
+    human("bob/claude", "go on", { repo }, threadId);
+    const got = (where: string) =>
+      service.store
+        .eventsAfter(0, { agentId: "bob/claude", repo: where })
+        .events.map((e) => JSON.parse(e.payload) as { body: string; repo: string })
+        .filter((e) => e.body === "go on");
+    expect(got(site)).toMatchObject([{ repo: site }]);
+    expect(got(repo)).toEqual([]);
+    // Who hasn't said anything yet is where the conversation is.
+    human("alice/claude", "you too", { repo: site }, threadId);
+    expect(eventsFor("alice/claude").map((e) => e.body)).toContain("you too");
   });
 });
 

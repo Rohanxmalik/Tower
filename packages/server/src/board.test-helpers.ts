@@ -9,10 +9,14 @@ export interface Node {
   textContent: string;
   value: string;
   hidden: boolean;
+  disabled: boolean;
   attrs: Record<string, string>;
   appendChild(c: Node): Node;
   replaceChildren(...c: Node[]): void;
   setAttribute(k: string, v: string): void;
+  getAttribute(k: string): string | null;
+  focus(): void;
+  blur(): void;
   addEventListener(type: string, run: (e: object) => void): void;
   contains(other: Node): boolean;
   fire(type: string): void;
@@ -45,10 +49,16 @@ export function makeNode(tag: string): Node {
     setAttribute(k: string, v: string) {
       this.attrs[k] = v;
     },
+    getAttribute(k: string) {
+      return this.attrs[k] ?? null;
+    },
+    focus() {},
+    blur() {},
     addEventListener(type: string, run: (e: object) => void) {
       (listeners[type] ??= []).push(run);
     },
     fire(type: string) {
+      if (type === "click" && this.disabled) return;
       for (const run of listeners[type] ?? []) run({ preventDefault() {} });
     },
     contains(other: Node): boolean {
@@ -77,13 +87,17 @@ export interface Board {
   posted: Posted[];
   /** Show another snapshot, as the next poll does. */
   render(snapshot: Record<string, unknown>): void;
-  /** Where the cursor is. */
+  /** Put the cursor somewhere. */
   focus(node: Node | null): void;
+  focused(): Node | null;
+  /** How often the page has been loaded again. */
+  reloads(): number;
   /** The first element in `host` with this tag whose text or label has `text` in it. */
   find(host: string, tag: string, text: string): Node;
 }
 
-/** Load the page and show it a snapshot. `answer` is what the server says to a POST. */
+/** Load the page and show it a snapshot. `answer` is what the server says to a POST; when it
+ * throws, the connection broke. */
 export function openBoard(
   snapshot: Record<string, unknown>,
   answer: (p: Posted) => { status: number; body: object } = () => ({ status: 200, body: {} }),
@@ -91,9 +105,16 @@ export function openBoard(
   const byId: Record<string, Node> = {};
   const posted: Posted[] = [];
   let latest = snapshot;
+  let reloads = 0;
+  const focusable = (tag: string): Node => {
+    const node = makeNode(tag);
+    node.focus = () => void (document.activeElement = node);
+    node.blur = () => void (document.activeElement = null);
+    return node;
+  };
   const document = {
-    createElement: makeNode,
-    getElementById: (id: string) => (byId[id] ??= makeNode("div")),
+    createElement: focusable,
+    getElementById: (id: string) => (byId[id] ??= focusable("div")),
     addEventListener() {},
     querySelectorAll: () => [],
     querySelector: () => null,
@@ -116,7 +137,7 @@ export function openBoard(
     clearInterval() {},
     clearTimeout() {},
     console,
-    location: { origin: "http://x", href: "http://x", hash: "" },
+    location: { origin: "http://x", href: "http://x", hash: "", reload: () => void reloads++ },
     navigator: {},
   };
   ctx.globalThis = ctx;
@@ -150,6 +171,8 @@ export function openBoard(
     posted,
     render,
     focus: (node) => void (document.activeElement = node),
+    focused: () => document.activeElement,
+    reloads: () => reloads,
     find(host, tag, text) {
       const found = search(byId[host]!, tag, text);
       if (!found) throw new Error(`no <${tag}> with "${text}" in #${host}`);

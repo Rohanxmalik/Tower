@@ -25,6 +25,8 @@ export interface Line {
   body: string;
   at: number;
   held?: true;
+  /** A person wrote it. */
+  human?: true;
 }
 
 /** Who last let it go on, and when. An agent with a shell can reach that button too, so
@@ -37,12 +39,16 @@ export interface SteppedIn {
 /** A thread as the board shows it, still without its limit worked out. */
 export interface ThreadRow extends Thread {
   participants: string[];
+  /** Those of them who are persons at the board, and not agents one could write to. */
+  people: string[];
   held: number;
   updatedAt: number;
   steppedIn?: SteppedIn;
   recent: Line[];
 }
 
+/** So many that need a person are shown, whatever has been said elsewhere since. */
+const MAX_PAUSED = 50;
 const LINES = 4;
 const LINE_CHARS = 280;
 
@@ -94,12 +100,14 @@ export class ThreadStore {
       .all(person) as unknown as Thread[];
   }
 
-  /** The conversations of a repo that ran into its limit, not into one of their own. */
+  /** The conversations of a repo that wait at a limit which goes by the repo's: not at one of
+   * their own. */
   atLimitOf(repoKeys: string[]): Thread[] {
     return this.db
       .prepare(
-        `SELECT ${COLUMNS} FROM threads WHERE needsHuman = 'limit' AND turnLimit IS NULL
-           AND tooMuchBy IS NULL AND repoKey IN (SELECT value FROM json_each(?))`,
+        `SELECT ${COLUMNS} FROM threads WHERE needsHuman = 'limit'
+           AND (turnLimit IS NULL OR tooMuchBy IS NOT NULL)
+           AND repoKey IN (SELECT value FROM json_each(?))`,
       )
       .all(JSON.stringify(repoKeys)) as unknown as Thread[];
   }
@@ -146,19 +154,28 @@ export class ThreadStore {
       .run(who, this.now(), id);
   }
 
-  /** The newest threads, or the one asked for. */
+  /** The newest threads and those that need a person, or the one asked for. */
   list(limit: number, id?: string): ThreadRow[] {
     const rows = this.db
       .prepare(
-        `SELECT ${COLUMNS}, updatedAt, steppedInBy, steppedInAt FROM threads WHERE ? IS NULL OR id = ?
-         ORDER BY updatedAt DESC, rowid DESC LIMIT ?`,
+        `SELECT ${COLUMNS}, updatedAt, steppedInBy, steppedInAt FROM threads
+         WHERE CASE WHEN ? IS NOT NULL THEN id = ? ELSE rowid IN (
+             SELECT rowid FROM (
+               SELECT rowid FROM threads ORDER BY updatedAt DESC, rowid DESC LIMIT ?)
+             UNION SELECT rowid FROM (
+               SELECT rowid FROM threads WHERE needsHuman IS NOT NULL
+               ORDER BY updatedAt DESC, rowid DESC LIMIT ?)) END
+         ORDER BY updatedAt DESC, rowid DESC`,
       )
-      .all(id ?? null, id ?? null, limit) as unknown as (Omit<ThreadRow, "steppedIn"> & {
+      .all(id ?? null, id ?? null, limit, MAX_PAUSED) as unknown as (Omit<
+      ThreadRow,
+      "steppedIn"
+    > & {
       steppedInBy: string | null;
       steppedInAt: number | null;
     })[];
     const messages = this.db.prepare(
-      `SELECT fromAgentId, toAgentId, heldAt, kind, substr(body, 1, ${LINE_CHARS + 1}) AS body,
+      `SELECT fromAgentId, toAgentId, heldAt, kind, origin, substr(body, 1, ${LINE_CHARS + 1}) AS body,
               createdAt
        FROM messages
        WHERE threadId = ? AND COALESCE(origin, 'agent') IN ('agent', 'human')
@@ -170,12 +187,16 @@ export class ThreadStore {
         toAgentId: string;
         heldAt: number | null;
         kind: string;
+        origin: string | null;
         body: string;
         createdAt: number;
       }[];
+      const agents = new Set(said.filter((m) => m.origin !== "human").map((m) => m.fromAgentId));
+      const people = said.filter((m) => m.origin === "human").map((m) => m.fromAgentId);
       return {
         ...row,
         participants: parties(said.flatMap((m) => [m.fromAgentId, m.toAgentId])),
+        people: [...new Set(people)].filter((name) => !agents.has(name)),
         held: said.filter((m) => m.heldAt !== null).length,
         ...(steppedInAt ? { steppedIn: { who: steppedInBy ?? "board", at: steppedInAt } } : {}),
         recent: said.slice(-LINES).map((m) => ({
@@ -185,6 +206,7 @@ export class ThreadStore {
           body: m.body.length > LINE_CHARS ? `${m.body.slice(0, LINE_CHARS)}…` : m.body,
           at: m.createdAt,
           ...(m.heldAt !== null ? { held: true as const } : {}),
+          ...(m.origin === "human" ? { human: true as const } : {}),
         })),
       };
     });

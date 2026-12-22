@@ -10,7 +10,7 @@ import {
   type EditorOptions,
   type TowerService,
 } from "@tower/server";
-import { runnerFromClient, type ToolName } from "@tower/shared";
+import { ListTasksOutput, runnerFromClient, type ToolName } from "@tower/shared";
 import { Channel } from "./channel.js";
 import { whoAt, type Identity } from "./identity.js";
 import { buildService, loadPolicy, storeProblem } from "./lib.js";
@@ -47,6 +47,7 @@ export interface EditorDeps {
 interface Backend {
   server(editor: EditorOptions): McpServer;
   markRead(self: Self, ids: string[]): Promise<void>;
+  openTasks(): Promise<{ id: string }[]>;
   /** Passed on to `subscribe`. */
   source: Pick<SubscribeOptions, "remote" | "service">;
   close(): Promise<void>;
@@ -64,6 +65,9 @@ function hosted(remote: RemoteConfig, self: () => Identity, log: EditorDeps["log
       if (isOlderServer(await connection.version())) return;
       await connection.call("fetch_messages", { agentId, sessionId, ids });
     },
+    async openTasks() {
+      return ListTasksOutput.parse(await connection.call("list_tasks", { status: "open" })).tasks;
+    },
     source: { remote },
     close: connection.close,
   };
@@ -78,6 +82,7 @@ function local(cwd: string): Backend {
     async markRead({ agentId, sessionId }, ids) {
       service.fetchMessages({ agentId, sessionId, ids, unreadOnly: true });
     },
+    openTasks: async () => service.listTasks({ status: "open" }).tasks,
     source: { service },
     async close() {
       stopUpkeep();
@@ -132,6 +137,7 @@ export async function serveEditor(cwd: string, args: EditorArgs, deps: EditorDep
             params: { ...note },
           }),
         markRead: (ids) => backend.markRead(me, ids),
+        isOpen: async (id) => (await backend.openTasks()).some((task) => task.id === id),
         members: loadPolicy(cwd).members,
         log,
       });

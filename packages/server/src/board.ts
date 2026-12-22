@@ -117,9 +117,7 @@ ${THREADS_HTML}
   var forgetBtn = document.getElementById("forget");
   forgetBtn.addEventListener("click", function () {
     localStorage.removeItem("tower-token");
-    tokInput.value = "";
-    forgetBtn.hidden = true;
-    poll();
+    location.reload(); // what is on screen goes too
   });
   function saveToken() {
     localStorage.setItem("tower-token", tokInput.value.trim());
@@ -137,6 +135,9 @@ ${THREADS_HTML}
     if (t) h.authorization = "Bearer " + t;
     return h;
   }
+
+  // Agents choose their names, and in a plain object "constructor" is taken.
+  function byName() { return Object.create(null); }
 
   function el(tag, cls, text) {
     var n = document.createElement(tag);
@@ -301,11 +302,12 @@ ${THREADS_JS}
   }
 
   function render(data) {
+    var focused = takeFocus();
     window.__repo = repoOf(data);
     window.__data = data;
 
     // replies: task_update messages keyed by the task id they reply to
-    var replies = {};
+    var replies = byName();
     data.messages.forEach(function (m) { if (m.kind === "task_update" && m.replyTo) replies[m.replyTo] = m; });
 
     // APPROVALS — needs your OK (pending tasks)
@@ -317,8 +319,8 @@ ${THREADS_JS}
       c.appendChild(el("div", "q", "🔔 " + who + " wants to run a task" + (t.fromAgentId ? " from " + t.fromAgentId : "") + ":"));
       c.appendChild(el("div", "cmd", t.body));
       var btns = el("div", "btns");
-      var yes = el("button", "btn-ok", "Approve"); yes.onclick = function () { decide(t.id, true); };
-      var no = el("button", "btn-no", "Reject"); no.onclick = function () { decide(t.id, false); };
+      var yes = mark(el("button", "btn-ok", "Approve"), "approve:" + t.id); yes.onclick = function () { decide(t.id, true); };
+      var no = mark(el("button", "btn-no", "Reject"), "reject:" + t.id); no.onclick = function () { decide(t.id, false); };
       btns.appendChild(yes); btns.appendChild(no);
       c.appendChild(btns);
       ap.appendChild(c);
@@ -452,7 +454,7 @@ ${THREADS_JS}
       "No agents seen yet.");
 
     // 2 — ACTIVE CLAIMS
-    var conflictAgents = {};
+    var conflictAgents = byName();
     data.conflicts.forEach(function (c) { conflictAgents[c.aAgentId] = c; conflictAgents[c.bAgentId] = c; });
     table("edits",
       ["Agent", "File", "Symbol", "Purpose", "ETA"],
@@ -491,7 +493,7 @@ ${THREADS_JS}
     // Presence maps still consumed by the map view, the activity log and the send box's
     // recipient list. The three tables above render from the snapshot directly; these
     // keep the rest of the page working off the same data.
-    var online = {}, runnerOf = {}, statusOf = {}, seen = {};
+    var online = byName(), runnerOf = byName(), statusOf = byName(), seen = byName();
     function note(id, doing) {
       if (!id || id === "*" || id === "board") return;
       if (!seen[id] || (doing && !seen[id].doing)) {
@@ -585,6 +587,7 @@ ${THREADS_JS}
 
     renderThreads(data);
     renderMap(data, online, runnerOf, statusOf, seen, repliesFor(data));
+    giveFocus(focused);
 
     var n = data.claims.length, tq = data.tasks.filter(function (t) { return t.status === "open" || t.status === "accepted"; }).length;
     // The dot is the page's own link state; the counts describe agents. Keeping them in
@@ -598,7 +601,7 @@ ${THREADS_JS}
   }
 
   function repliesFor(data) {
-    var r = {};
+    var r = byName();
     data.messages.forEach(function (m) { if (m.kind === "task_update" && m.replyTo) r[m.replyTo] = m; });
     return r;
   }
@@ -618,7 +621,7 @@ ${THREADS_JS}
     tree.appendChild(root);
 
     // group tasks by commander (fromAgentId)
-    var byCommander = {};
+    var byCommander = byName();
     data.tasks.forEach(function (t) {
       (byCommander[t.fromAgentId] = byCommander[t.fromAgentId] || []).push(t);
     });
@@ -663,7 +666,7 @@ ${THREADS_JS}
     });
 
     // idle online workers with no task yet — available capacity to command
-    var tasked = {};
+    var tasked = byName();
     data.tasks.forEach(function (t) { tasked[t.assigneeAgentId || t.toAgentId] = true; });
     var idle = Object.keys(online).filter(function (id) { return !tasked[id]; });
     if (idle.length) {

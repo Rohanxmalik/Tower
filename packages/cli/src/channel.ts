@@ -25,6 +25,8 @@ export interface ChannelOptions {
   self: string;
   notify: (note: ChannelNote) => Promise<void>;
   markRead: (ids: string[]) => Promise<void>;
+  /** Is this task still waiting for somebody to take it? */
+  isOpen: (taskId: string) => Promise<boolean>;
   /** Only these people may wake this window, when the project keeps a list. */
   members?: string[] | undefined;
   log: (line: string) => void;
@@ -98,6 +100,8 @@ export class Channel {
   };
   /** Offers to this agent by name, and when they were made. */
   private readonly unanswered = new Map<string, number>();
+  /** Those of them being looked up. */
+  private readonly asking = new Set<string>();
 
   constructor(private readonly opts: ChannelOptions) {
     this.now = opts.now ?? Date.now;
@@ -170,16 +174,31 @@ export class Channel {
   /** What to tell the server about this window. "Listening" gives it first call on tasks,
    * so it is taken back when an offer meant for it goes unanswered. Events still come. */
   mode(): "listening" | "interactive" {
-    const overdue = [...this.unanswered.values()].some((at) => this.now() - at > ANSWER_MS);
-    if (overdue && this.hearing) {
+    for (const [taskId, at] of this.unanswered) {
+      if (this.now() - at > ANSWER_MS) void this.isOverdue(taskId);
+    }
+    return this.hearing ? "listening" : "interactive";
+  }
+
+  /** Nobody has taken it here. That says something about this window only if nobody has
+   * anywhere: another window of the same agent was offered it as well. */
+  private async isOverdue(taskId: string): Promise<void> {
+    if (!this.hearing || this.asking.has(taskId)) return;
+    this.asking.add(taskId);
+    try {
+      if (!(await this.opts.isOpen(taskId))) this.unanswered.delete(taskId);
+      if (!this.unanswered.has(taskId) || !this.hearing) return;
       this.hearing = false;
       this.proven = false; // whatever was heard before, what comes now may not be
       this.opts.log(
         `Tower: Claude hasn't reacted to a task sent to it, so this window may not be hearing ` +
           `Tower. Was it opened with "tower start"?`,
       );
+    } catch {
+      // Tower is away. It is asked again with the next sign of life.
+    } finally {
+      this.asking.delete(taskId);
     }
-    return this.hearing ? "listening" : "interactive";
   }
 
   private async markRead(): Promise<void> {

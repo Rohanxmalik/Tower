@@ -7,11 +7,14 @@ let clock: number;
 let sent: ChannelNote[];
 let read: string[][];
 let said: string[];
+/** Tasks that somebody has accepted. */
+let taken: Set<string>;
 beforeEach(() => {
   clock = 1_000_000;
   sent = [];
   read = [];
   said = [];
+  taken = new Set();
 });
 
 const make = (extra: Partial<ConstructorParameters<typeof Channel>[0]> = {}): Channel =>
@@ -19,10 +22,18 @@ const make = (extra: Partial<ConstructorParameters<typeof Channel>[0]> = {}): Ch
     self: "bob/claude",
     notify: async (note) => void sent.push(note),
     markRead: async (ids) => void read.push(ids),
+    isOpen: async (id) => !taken.has(id),
     log: (line) => said.push(line),
     now: () => clock,
     ...extra,
   });
+
+/** What it reports with its next signs of life. */
+async function reported(channel: Channel): Promise<string> {
+  channel.mode();
+  await new Promise((resolve) => setImmediate(resolve));
+  return channel.mode();
+}
 
 const message = (id: string, extra: Partial<TowerEvent> = {}): TowerEvent => ({
   key: `message:${id}`,
@@ -149,15 +160,15 @@ describe("is it really being heard?", () => {
     clock += 4 * MINUTE;
     expect(channel.mode()).toBe("listening");
     clock += 2 * MINUTE;
-    expect(channel.mode()).toBe("interactive");
-    expect(channel.mode()).toBe("interactive");
+    expect(await reported(channel)).toBe("interactive");
+    expect(await reported(channel)).toBe("interactive");
     expect(said).toHaveLength(1); // said once, not at every heartbeat
     await channel.deliver(offer("t2"));
     expect(sent).toHaveLength(2); // it is still told
     await channel.called("accept_task", { taskId: "t2" });
     expect(channel.mode()).toBe("listening");
     clock += 60 * MINUTE;
-    expect(channel.mode()).toBe("listening"); // t1 isn't held against it again
+    expect(await reported(channel)).toBe("listening"); // t1 isn't held against it again
   });
 
   it("answering what it was told by the hook, or found by looking, proves nothing", async () => {
@@ -188,7 +199,7 @@ describe("is it really being heard?", () => {
     expect(read).toEqual([["m1", "m2"]]);
     await channel.deliver(offer("t1"));
     clock += 6 * MINUTE;
-    expect(channel.mode()).toBe("interactive");
+    expect(await reported(channel)).toBe("interactive");
     await channel.deliver(message("m3"));
     expect(read).toEqual([["m1", "m2"], ["t1"]]);
   });
@@ -199,24 +210,46 @@ describe("is it really being heard?", () => {
     await looked.called("list_tasks", {});
     await looked.called("accept_task", { taskId: "aaaaaaaa" });
     clock += 30 * MINUTE;
-    expect(looked.mode()).toBe("listening");
+    expect(await reported(looked)).toBe("listening");
     expect(read).toEqual([]); // still no proof that it hears
 
     const busy = make(); // in the middle of a long test run, say
     await busy.deliver(message("m1"));
     await busy.deliver(offer("t1"));
     clock += 7 * MINUTE;
-    expect(busy.mode()).toBe("interactive");
+    expect(await reported(busy)).toBe("interactive");
     await busy.called("accept_task", { taskId: "t1" });
     expect(busy.mode()).toBe("listening");
     expect(read).toEqual([]);
+  });
+
+  it("one that another window of the same agent took says nothing about this one", async () => {
+    const channel = make();
+    await channel.deliver(offer("t1"));
+    taken.add("t1");
+    clock += 6 * MINUTE;
+    expect(await reported(channel)).toBe("listening");
+    await channel.deliver(offer("t2"));
+    clock += 6 * MINUTE;
+    expect(await reported(channel)).toBe("interactive");
+    expect(said).toHaveLength(1);
+  });
+
+  it("nor does one that Tower can't be asked about, until it can", async () => {
+    const isOpen = vi.fn(async (_id: string) => true);
+    isOpen.mockRejectedValueOnce(new Error("offline"));
+    const channel = make({ isOpen });
+    await channel.deliver(offer("t1"));
+    clock += 6 * MINUTE;
+    expect(await reported(channel)).toBe("listening");
+    expect(await reported(channel)).toBe("interactive");
   });
 
   it("nobody has to answer an offer to everyone", async () => {
     const channel = make();
     await channel.deliver(offer("t1", { to: "*" }));
     clock += 60 * MINUTE;
-    expect(channel.mode()).toBe("listening");
+    expect(await reported(channel)).toBe("listening");
   });
 
   it("a notification that can't be sent is not a delivery", async () => {

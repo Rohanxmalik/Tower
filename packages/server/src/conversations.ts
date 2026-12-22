@@ -51,6 +51,8 @@ export interface ThreadSummary {
   id: string;
   repo: string;
   participants: string[];
+  /** Those of them who are persons at the board. */
+  people: string[];
   turns: number;
   limit: number;
   needsHuman?: HeldReason;
@@ -80,7 +82,7 @@ export interface Placement {
   /** The person sending it, which an old name doesn't say by itself. */
   fromPerson: string;
   /** Where to file it, when that isn't what the message itself says. */
-  repoKey?: string;
+  filed?: { repo: string; repoKey: string };
   held?: HeldReason;
   /** Set when this message is what paused the conversation. */
   nowPaused?: boolean;
@@ -142,10 +144,11 @@ export class Conversations {
       const answered = this.answered(input, named);
       const thread = answered ?? this.live(key) ?? this.started(id, key, input);
       this.stepIn({ ...thread, activeAt: this.store.now() }, fromPerson);
-      // Beside what it answers: the board only knows a name for the repo, and the agents in
-      // this conversation may be looking under its id.
-      const repoKey = answered?.repoKey;
-      return { id, fromPerson, threadId: thread.id, ...(repoKey ? { repoKey } : {}) };
+      // Not where the board says: it only knows a name for the repo, and the agents in this
+      // conversation may be looking under its id, or be in another one by now.
+      if (!answered) return { id, fromPerson, threadId: thread.id };
+      const { repo, repoKey } = this.store.messages.lastPlace(answered.id, to) ?? answered;
+      return { id, fromPerson, threadId: thread.id, filed: { repo, repoKey } };
     }
     const thread = this.live(key) ?? this.started(id, key, input);
     const speaker = { agentId: input.fromAgentId, person: fromPerson, sessionId: input.sessionId };
@@ -184,19 +187,24 @@ export class Conversations {
     const who = speakerIn(thread.pairKey, speaker);
     const next = talk && !broadcast ? takeTurn(thread, who) : thread;
     const activeAt = this.store.now();
-    const held = thread.needsHuman ?? this.whyHeld(thread, next.turns, speaker, input);
-    if (held) {
-      const first = thread.needsHuman === null;
-      const onlyTotal = first && held === "limit" && this.sentTooMuch(speaker, input);
-      const tooMuchBy = first ? (onlyTotal ? speaker.person : null) : thread.tooMuchBy;
-      this.store.threads.save({ ...thread, needsHuman: held, activeAt, tooMuchBy });
-      return { held, nowPaused: first };
+    if (thread.needsHuman) {
+      this.store.threads.save({ ...thread, activeAt });
+      return { held: thread.needsHuman, nowPaused: false };
+    }
+    const held = this.whyHeld(thread, next.turns, speaker, input);
+    // Only when nothing in this conversation itself is used up: see `tooMuchBy`.
+    const tooMuchBy = !held && this.sentTooMuch(speaker, input) ? speaker.person : null;
+    const reason = held ?? (tooMuchBy ? "limit" : undefined);
+    if (reason) {
+      this.store.threads.save({ ...thread, needsHuman: reason, activeAt, tooMuchBy });
+      return { held: reason, nowPaused: true };
     }
     this.store.threads.save({ ...next, activeAt });
     if (talk && broadcast) this.countBroadcast(speaker);
     return {};
   }
 
+  /** What in this conversation itself keeps a message from going out. */
   private whyHeld(
     thread: Thread,
     turns: number,
@@ -219,15 +227,18 @@ export class Conversations {
     if (this.repeats(thread, speaker, input.body)) return "repeating";
     const broadcasts = broadcast ? messages.countBetween(pairKey, "message", hour) : 0;
     const tooMany = broadcasts >= BROADCASTS_PER_HOUR || turns > this.limitOf(thread);
-    return tooMany || this.sentTooMuch(speaker, input) ? "limit" : undefined;
+    return tooMany ? "limit" : undefined;
   }
 
   /** What one person's agents have sent to anybody, in an hour and since a person last
    * looked: a ring of agents never uses up any pair's turns. */
   private sentTooMuch({ person }: Speaker, input: SendMessageInput): boolean {
-    if (input.kind === "task") return false;
+    return input.kind !== "task" && this.saidTooMuch(person, keysOf(input)[0]!, input.repo);
+  }
+
+  private saidTooMuch(person: string, repoKey: string, repo: string): boolean {
     const { messages } = this.store;
-    const turns = this.repoTurns(keysOf(input)[0]!, input.repo);
+    const turns = this.repoTurns(repoKey, repo);
     return isUsedUp([
       {
         used: messages.countFrom(person, this.store.now() - HOUR_MS),
@@ -265,8 +276,21 @@ export class Conversations {
     const current = this.store.threads.current(thread.pairKey);
     if (current && current.id !== thread.id) this.restart(current, who);
     for (const person of personsIn(thread.pairKey)) {
-      for (const other of this.store.threads.pausedByTotalOf(person)) this.letGo(other);
+      for (const other of this.store.threads.pausedByTotalOf(person)) {
+        if (!this.isStopped(other)) this.letGo(other);
+      }
     }
+  }
+
+  /** Has a person stopped the two who are in this conversation, or in a newer one? */
+  private isStopped({ pairKey }: Thread): boolean {
+    return this.store.threads.current(pairKey)?.needsHuman === "stopped";
+  }
+
+  /** A person has raised a limit it was waiting at. They may have meant another conversation,
+   * so unlike "Continue" this doesn't take back a "Stop". */
+  private raised(thread: Thread, who: string): void {
+    if (!this.isStopped(thread)) this.stepIn(thread, who);
   }
 
   /** The counts start over and what was held goes out. */
@@ -315,7 +339,7 @@ export class Conversations {
       const enough = turnLimit >= this.limitOf(thread) && turnLimit > thread.turns;
       const changed = { ...thread, turnLimit, activeAt: this.store.now() };
       this.store.threads.save(changed);
-      if (thread.needsHuman === "limit" && enough) this.stepIn(changed, who);
+      if (thread.needsHuman === "limit" && enough) this.raised(changed, who);
     });
   }
 
@@ -325,8 +349,8 @@ export class Conversations {
     return this.store.transaction(() => {
       const thread = this.store.threads.get(threadId);
       if (!thread) return false;
-      const current = this.store.threads.current(thread.pairKey);
       apply(thread);
+      const current = this.store.threads.current(thread.pairKey); // as it is after that
       if (current && current.id !== thread.id) apply(current);
       return true;
     });
@@ -337,11 +361,23 @@ export class Conversations {
     this.store.transaction(() => {
       const named = !scope.projectId?.trim() && !scope.repoId?.trim();
       const keys = named ? this.store.threads.keysNamed(scope.repo) : keysFor(scope);
+      const waiting = this.store.threads
+        .atLimitOf(keys)
+        .map((thread) => ({ thread, before: this.limitOf(thread) }));
       this.store.threads.setRepoTurns(keys, scope.repo, turns);
-      for (const thread of this.store.threads.atLimitOf(keys)) {
-        if (turns > thread.turns) this.stepIn(thread, who);
-      }
+      for (const { thread, before } of waiting) this.afterChange(thread, before, who);
     });
+  }
+
+  /** The repo's limit has changed: does what this conversation waits at give way now? It may
+   * be another limit altogether, such as that on broadcasts in an hour. */
+  private afterChange(thread: Thread, before: number, who: string): void {
+    if (thread.tooMuchBy !== null) {
+      const still = this.saidTooMuch(thread.tooMuchBy, thread.repoKey, thread.repo);
+      if (!still && !this.isStopped(thread)) this.letGo(thread);
+    } else if (thread.turns >= before && thread.turns < this.limitOf(thread)) {
+      this.raised(thread, who);
+    }
   }
 
   private repoTurns(repoKey: string, repo: string): number {
@@ -358,6 +394,7 @@ export class Conversations {
       id: row.id,
       repo: row.repo,
       participants: row.participants,
+      people: row.people,
       turns: row.turns,
       limit: this.limitOf(row),
       ...(row.needsHuman ? { needsHuman: row.needsHuman } : {}),

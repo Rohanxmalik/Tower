@@ -415,6 +415,77 @@ describe("what a person does to a conversation", () => {
     expect(threads().find((t) => t.id === other)!.needsHuman).toBe("stopped");
   });
 
+  const broadcasts = (count: number, start = 0) =>
+    Array.from({ length: count }, (_, i) => send("alice/claude", "*", remark(i + start)));
+
+  it("changing the repo's limit lets nothing go that another limit holds", () => {
+    service.conversations.setRepoTurns({ repo }, 15);
+    expect(held(broadcasts(25))).toBe(5);
+    for (const turns of [6, 25]) {
+      service.conversations.setRepoTurns({ repo }, turns);
+      expect(threads()[0]).toMatchObject({ needsHuman: "limit", held: 5 });
+    }
+  });
+
+  it("a lower limit for the repo is no reason to go on", () => {
+    service.conversations.setRepoTurns({ repo }, 10);
+    chat(11);
+    service.conversations.setRepoTurns({ repo }, 6);
+    expect(threads()[0]).toMatchObject({ needsHuman: "limit", held: 1 });
+  });
+
+  it("raising a limit, the repo's or an older conversation's, doesn't undo a Stop", () => {
+    const old = chat(7)[0]!.threadId!;
+    clock.t += 2 * HOUR;
+    const current = next(10).threadId!;
+    service.conversations.stop(current);
+    service.conversations.setRepoTurns({ repo }, 25);
+    service.conversations.setThreadLimit(old, 50);
+    const at = (id: string) => threads().find((t) => t.id === id)!;
+    expect(at(current).needsHuman).toBe("stopped");
+    expect(at(old).held).toBe(1);
+    service.conversations.resume(old); // but Continue does
+    expect(at(current).needsHuman).toBeUndefined();
+  });
+
+  /** alice's agents have said all that they may, to people who each answered. */
+  const saidTooMuch = (count: number) => {
+    for (const who of ["dana", "erin"]) service.store.sessions.join({ repo }, who);
+    for (let sent = 0; sent < count; sent++) {
+      expect(send("alice/claude", sent % 2 ? "dana" : "erin", remark(sent)).held).toBeUndefined();
+      clock.t += 61 * MINUTE;
+    }
+  };
+
+  it("a conversation at its own limit isn't let go because another one was looked at", () => {
+    saidTooMuch(297);
+    expect(held(chat(7))).toBe(1); // 6 of 6 turns, and alice's 300 messages
+    const other = send("alice/claude", "dana", "and now?");
+    expect(other.heldReason).toBe("limit");
+    service.conversations.resume(other.threadId!);
+    const [bob] = threads().filter((t) => t.participants.includes("bob/claude"));
+    expect(bob).toMatchObject({ needsHuman: "limit", held: 1 });
+  });
+
+  it("raising the repo's limit lets go what only the total held, as that grows with it", () => {
+    saidTooMuch(300);
+    const { threadId } = send("alice/claude", "dana", "and now?");
+    service.conversations.setRepoTurns({ repo }, 10);
+    expect(threads().find((t) => t.id === threadId)).toMatchObject({ held: 0 });
+    expect(send("alice/claude", "dana", "go on then").held).toBeUndefined();
+  });
+
+  it("one that needs a person stays on the board, however many come after it", () => {
+    const paused = chat(7)[0]!.threadId;
+    for (let i = 0; i < 40; i++) {
+      service.store.sessions.join({ repo }, `p${i}`);
+      send(`p${i}/claude`, "carol", remark(i));
+    }
+    const shown = threads();
+    expect(shown).toHaveLength(31);
+    expect(shown.find((t) => t.id === paused)).toMatchObject({ needsHuman: "limit" });
+  });
+
   it("writing into an older conversation lets the current one go on as well", () => {
     const old = chat(2)[0]!.threadId!;
     clock.t += 2 * HOUR;

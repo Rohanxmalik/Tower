@@ -146,6 +146,10 @@ describe("a connection that breaks", () => {
     const after = await flaky("after");
     expect(await after.remote.call("list_tasks", {})).toEqual({ tasks: [] });
     await after.close();
+    const suggestion = await flaky("after");
+    const next = { agentId: "bob/claude", repo: "r", branch: "main" };
+    await expect(suggestion.remote.call("next_task", next)).resolves.toBeDefined();
+    await suggestion.close();
   });
 
   it("does nothing more once it is closed", async () => {

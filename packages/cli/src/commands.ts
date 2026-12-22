@@ -1029,6 +1029,7 @@ export async function cmdSend(
     fromAgentId: args.from,
     toAgentId: args.to,
     repo: args.repo,
+    ...repoIdentity(cwd),
     body: args.body,
     kind: (args.task ? "task" : "message") as "task" | "message",
     ...(args.replyTo ? { replyTo: args.replyTo } : {}),
@@ -1065,6 +1066,7 @@ export async function cmdInbox(
   const input = {
     agentId: args.agentId,
     ...(args.repo ? { repo: args.repo } : {}),
+    ...repoIdentity(cwd),
     unreadOnly: true,
   };
   const remote = remoteConfig();
@@ -1088,7 +1090,11 @@ export async function cmdNudge(
   out: Writer = stdout,
   build?: BuildOptions,
 ): Promise<void> {
-  const input = { agentId: args.agentId, ...(args.repo ? { repo: args.repo } : {}) };
+  const input = {
+    agentId: args.agentId,
+    ...(args.repo ? { repo: args.repo } : {}),
+    ...repoIdentity(cwd),
+  };
   const remote = remoteConfig();
   const { unreadMessages, openTasks } = remote
     ? ((await withRemote(remote, (call) => call("pending", input))) as PendingOutput)
@@ -1162,6 +1168,7 @@ export async function cmdPresence(
   const payload = {
     agentId: args.agentId,
     repo: args.repo,
+    ...repoIdentity(cwd, args),
     runner: args.runner ?? "interactive",
     status: "ok" as const,
   };

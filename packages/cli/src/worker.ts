@@ -12,7 +12,7 @@ import type {
 import { TOWER_VERSION } from "@tower/shared";
 import { remoteConfig, withRemote } from "./remote.js";
 import { buildService, type BuildOptions } from "./lib.js";
-import type { Writer } from "./commands.js";
+import { repoIdentity, type Writer } from "./commands.js";
 
 /** Shell-out contract; injectable so tests can fake runners and failures. */
 export type Exec = (
@@ -201,12 +201,14 @@ interface TaskApi {
 /** Task operations against the hosted Tower (TOWER_URL) or the local repo store. */
 function taskApi(cwd: string, opts: WorkerOptions, build?: BuildOptions): TaskApi {
   const remote = remoteConfig();
+  // Without it the worker looks in a different partition from the CLI that sent the task.
+  const scope = { repo: opts.repo, ...repoIdentity(cwd) };
   if (remote) {
     return {
       listOpen: async () =>
         (
           (await withRemote(remote, (call) =>
-            call("list_tasks", { status: "open", forAgentId: opts.agentId, repo: opts.repo }),
+            call("list_tasks", { status: "open", forAgentId: opts.agentId, ...scope }),
           )) as ListTasksOutput
         ).tasks,
       accept: async (taskId) =>
@@ -225,7 +227,7 @@ function taskApi(cwd: string, opts: WorkerOptions, build?: BuildOptions): TaskAp
         (await withRemote(remote, (call) =>
           call("heartbeat_worker", {
             agentId: opts.agentId,
-            repo: opts.repo,
+            ...scope,
             runner: opts.runner,
             status,
           }),
@@ -254,8 +256,7 @@ function taskApi(cwd: string, opts: WorkerOptions, build?: BuildOptions): TaskAp
   };
   return {
     listOpen: async () =>
-      local((svc) => svc.listTasks({ status: "open", forAgentId: opts.agentId, repo: opts.repo }))
-        .tasks,
+      local((svc) => svc.listTasks({ status: "open", forAgentId: opts.agentId, ...scope })).tasks,
     accept: async (taskId) => local((svc) => svc.acceptTask({ taskId, agentId: opts.agentId })).ok,
     requestApproval: async (taskId) =>
       local((svc) => svc.requestApproval({ taskId, agentId: opts.agentId })).ok,
@@ -263,7 +264,7 @@ function taskApi(cwd: string, opts: WorkerOptions, build?: BuildOptions): TaskAp
       local((svc) =>
         svc.heartbeatWorker({
           agentId: opts.agentId,
-          repo: opts.repo,
+          ...scope,
           runner: opts.runner,
           status,
         }),

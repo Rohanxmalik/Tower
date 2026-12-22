@@ -1,0 +1,108 @@
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cmdInbox, cmdNudge, cmdPresence, cmdSend, gitRepoId } from "./commands.js";
+import { cmdWork } from "./worker.js";
+import { buildService } from "./lib.js";
+
+const { DatabaseSync } = createRequire(import.meta.url)(
+  "node:sqlite",
+) as typeof import("node:sqlite");
+
+const REPO = "team/app";
+
+let dir: string;
+let sha: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "tower-identity-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
+  git("init", "-q", "-b", "main");
+  writeFileSync(join(dir, ".gitignore"), ".tower/\n");
+  git("add", "-A");
+  git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "root");
+  sha = gitRepoId(dir)!;
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+});
+
+/** The stored partition is not on the wire, so read it from the database itself. */
+function repoKeys(table: "workers" | "tasks" | "messages"): unknown[] {
+  buildService(dir).store.close();
+  const db = new DatabaseSync(join(dir, ".tower", "tower.db"));
+  const rows = db.prepare(`SELECT repoKey FROM ${table}`).all() as { repoKey: string }[];
+  db.close();
+  return rows.map((r) => r.repoKey);
+}
+
+/** A sender on a checkout whose remote is spelled differently: only the sha matches. */
+function sendFromOtherSpelling(kind: "task" | "message"): string {
+  const svc = buildService(dir);
+  const { id } = svc.sendMessage({
+    fromAgentId: "alice",
+    toAgentId: "bob",
+    repo: "github.com/carol/app-fork",
+    repoId: sha,
+    body: "add rate limiting",
+    kind,
+  });
+  svc.store.close();
+  return id;
+}
+
+const quiet = (): void => {};
+
+describe("CLI repo identity", () => {
+  it("cmdPresence sends repoId", async () => {
+    await cmdPresence(dir, { agentId: "bob", repo: REPO }, quiet);
+    expect(repoKeys("workers")).toEqual([sha]);
+  });
+
+  it("cmdSend files the task and message under repoId", async () => {
+    await cmdSend(dir, { from: "alice", to: "bob", repo: REPO, body: "x", task: true }, quiet);
+    expect(repoKeys("messages")).toEqual([sha]);
+    expect(repoKeys("tasks")).toEqual([sha]);
+  });
+
+  it("cmdSend honours a projectId", async () => {
+    buildService(dir).store.close();
+    writeFileSync(join(dir, ".tower", "policy.yaml"), "projectId: nimbus\n");
+    await cmdSend(dir, { from: "alice", to: "bob", repo: REPO, body: "x", task: true }, quiet);
+    expect(repoKeys("tasks")).toEqual(["project:nimbus"]);
+  });
+
+  it("cmdInbox and cmdNudge find mail by repoId", async () => {
+    sendFromOtherSpelling("task");
+    const lines: string[] = [];
+    await cmdNudge(dir, { agentId: "bob", repo: REPO, json: true }, (l) => lines.push(l));
+    expect(JSON.parse(lines.join(""))).toEqual({ unreadMessages: 1, openTasks: 1 });
+    lines.length = 0;
+    await cmdInbox(dir, { agentId: "bob", repo: REPO }, (l) => lines.push(l));
+    expect(lines.join("\n")).toContain("add rate limiting");
+  });
+
+  it("the worker finds tasks by repoId and heartbeats under it", async () => {
+    const id = sendFromOtherSpelling("task");
+    await cmdWork(
+      dir,
+      {
+        agentId: "bob",
+        repo: REPO,
+        runner: "cmd",
+        cmdTemplate: "node --version",
+        ticks: 1,
+        auto: true,
+        push: false,
+        pr: false,
+      },
+      quiet,
+    );
+    expect(repoKeys("workers")).toEqual([sha]);
+    const svc = buildService(dir);
+    expect(svc.listTasks({}).tasks.find((t) => t.id === id)?.status).toBe("done");
+    svc.store.close();
+  }, 20_000);
+});

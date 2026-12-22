@@ -18,6 +18,8 @@ import {
   cmdSetup,
   gatherSendArgs,
   gitDefaults,
+  localIdentity,
+  personAt,
   type ClaimArgs,
   type SendArgs,
 } from "./commands.js";
@@ -56,17 +58,19 @@ Commands:
   complete --claim <id> [--sha <sha>]     Complete a claim (used by the git hook)
   claim --agent <id> --repo <r> [--branch b] [--file p]... [--symbol path#name]... [--purpose s] [--eta m]
                              Register an edit intent and print any collisions
-  guard <same args as claim> [--force]
+  guard <same args as claim> [--force]   (--agent defaults to <person>/git)
                              Enforcement: exit 2 (blocked) on a hard collision, else claim.
                              --force claims anyway (the [f] option). Used by the PreToolUse hook.
   next-task --agent <id> --repo <r>
                              The [d] option: a module that's safe to start right now
                              (needs modules in .tower/policy.yaml)
   send                       Message another agent — just run it; it asks the rest.
-                             (--from/--repo are inferred from git; flags for scripts:
-                              --to <id|*> --body <text> [--task] [--reply-to <id>])
-  inbox [--agent <id>]       Read your messages (marks them read; agent inferred from git)
-  nudge [--agent <id>] [--json]  Count tasks+messages waiting (marks nothing read; for a Claude Code hook)
+                             (from you, on this repo; flags for scripts:
+                              --to <id|*> --body <text> [--from n] [--task] [--reply-to <id>])
+  inbox [--agent <id>]       Read your messages (marks them read; you are inferred from git)
+  nudge [--agent <id>] [--session s] [--json]
+                             Count tasks+messages waiting for <person>/claude
+                             (marks nothing read; for a Claude Code hook)
   work [--auto | --approve remote] [--runner claude|codex|cmd] [--allow-from a,b] [--budget n]
                              Worker daemon: picks up delegated tasks, runs your local
                              agent headlessly, commits on a branch, opens a PR, reports
@@ -76,7 +80,7 @@ Commands:
                              failure the worker cools down 10 min and reports low capacity.
                              --permission-mode bypass lets a task run git/tests/builds
                              (claude runner) — use only with --approve remote / a trusted clone.
-                             Also: --agent <id> --repo <r> (default: from git)
+                             Also: --agent <id> (default <person>/<runner>) --repo <r> (from git)
                              --cmd "<shell>" (runner cmd; the task prompt arrives on stdin)
                              --interval <s> (poll, default 15) --max-minutes <m> (per task,
                              default 15) --no-push --no-pr (keep the result local)
@@ -90,8 +94,9 @@ function toNum(v: string | undefined): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
-/** Parse the shared claim/guard options, or return null after printing an error. */
-function parseClaimArgs(rest: string[]): ClaimArgs | null {
+/** Parse the shared claim/guard options, or return null after printing an error.
+ * `defaultAgent` stands in for a missing --agent where a command has one. */
+function parseClaimArgs(rest: string[], defaultAgent?: () => string): ClaimArgs | null {
   const { values } = parseArgs({
     args: rest,
     options: {
@@ -107,12 +112,13 @@ function parseClaimArgs(rest: string[]): ClaimArgs | null {
     },
     allowPositionals: false,
   });
-  if (!values.agent || !values.repo) {
-    process.stderr.write("requires --agent and --repo\n");
+  const agentId = values.agent ?? defaultAgent?.();
+  if (!agentId || !values.repo) {
+    process.stderr.write(`requires ${defaultAgent ? "" : "--agent and "}--repo\n`);
     return null;
   }
   return {
-    agentId: values.agent,
+    agentId,
     repo: values.repo,
     ...(values["repo-id"] ? { repoId: values["repo-id"] } : {}),
     branch: values.branch ?? "main",
@@ -267,7 +273,8 @@ export async function run(argv: string[]): Promise<number> {
     }
 
     case "guard": {
-      const args = parseClaimArgs(rest);
+      // The git hooks guard a commit for whoever is making it, person or agent.
+      const args = parseClaimArgs(rest, () => localIdentity(cwd, { runner: "git" }).agentId);
       if (!args) return 1;
       const blocked = await cmdGuard(cwd, args);
       return blocked ? 2 : 0;
@@ -314,7 +321,7 @@ export async function run(argv: string[]): Promise<number> {
         process.stderr.write("send requires --to and --body (from/repo are inferred from git)\n");
         return 1;
       }
-      const defaults = gitDefaults(cwd);
+      const defaults = { ...gitDefaults(cwd), defaultFrom: personAt(cwd) };
       let full: SendArgs;
       if (interactive) {
         const { createInterface } = await import("node:readline/promises");
@@ -382,7 +389,7 @@ export async function run(argv: string[]): Promise<number> {
       }
       const defaults = gitDefaults(cwd);
       const opts: WorkerOptions = {
-        agentId: values.agent ?? defaults.defaultFrom,
+        agentId: values.agent ?? localIdentity(cwd, { runner }).agentId,
         repo: values.repo ?? defaults.defaultRepo,
         runner,
         ...(permMode ? { permissionMode: permMode as "acceptEdits" | "bypass" } : {}),
@@ -422,8 +429,8 @@ export async function run(argv: string[]): Promise<number> {
         options: { agent: { type: "string" }, repo: { type: "string" } },
         allowPositionals: false,
       });
-      // No --agent? Use the same identity `send` would (TOWER_AGENT / git user.name).
-      const agentId = values.agent ?? gitDefaults(cwd).defaultFrom;
+      // No --agent? Read the mail of the person `send` would send as.
+      const agentId = values.agent ?? personAt(cwd);
       await cmdInbox(cwd, {
         agentId,
         ...(values.repo ? { repo: values.repo } : {}),
@@ -438,14 +445,16 @@ export async function run(argv: string[]): Promise<number> {
           agent: { type: "string" },
           repo: { type: "string" },
           json: { type: "boolean" },
+          session: { type: "string" },
         },
         allowPositionals: false,
       });
-      const agentId = values.agent ?? gitDefaults(cwd).defaultFrom;
+      const agentId = values.agent ?? localIdentity(cwd, { runner: "claude" }).agentId;
       await cmdNudge(cwd, {
         agentId,
         ...(values.repo ? { repo: values.repo } : {}),
         ...(values.json ? { json: true } : {}),
+        ...(values.session ? { sessionId: values.session } : {}),
       });
       return 0;
     }

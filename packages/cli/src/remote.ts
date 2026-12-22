@@ -59,7 +59,7 @@ export async function openRemote(
  */
 export async function withRemote<T>(
   cfg: RemoteConfig,
-  fn: (call: RemoteCall) => Promise<T>,
+  fn: (call: RemoteCall, serverVersion?: string) => Promise<T>,
 ): Promise<T> {
   const transport = new StreamableHTTPClientTransport(new URL(cfg.url), transportOptions(cfg));
   const client = new Client({ name: "tower-cli", version: TOWER_VERSION });
@@ -73,8 +73,14 @@ export async function withRemote<T>(
       };
       if (res.isError) throw new Error(res.content?.[0]?.text ?? `remote tool "${tool}" failed`);
       return res.structuredContent;
-    });
+    }, client.getServerVersion()?.version);
   } finally {
     await client.close();
   }
+}
+
+/** A Tower from before 0.13. An unknown version counts, so nothing new is assumed. */
+export function isOlderServer(version: string | undefined): boolean {
+  const [major = 0, minor = 0] = (version ?? "").split(".").map(Number);
+  return !(major > 0 || minor >= 13);
 }

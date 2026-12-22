@@ -20,7 +20,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
-import { agentIdFor, finish, repoContext, loadCommands } from "./_tower-lib.mjs";
+import { finish, repoContext, loadCommands } from "./_tower-lib.mjs";
 
 function readStdin() {
   try {
@@ -35,17 +35,20 @@ const cwd = input.cwd ?? process.cwd();
 
 try {
   const { repo, repoId } = repoContext(cwd);
-  const { cmdPresence } = await loadCommands(dirname(fileURLToPath(import.meta.url)));
-  await cmdPresence(
+  const here = dirname(fileURLToPath(import.meta.url));
+  const { cmdPresence, hookIdentity } = await loadCommands(here);
+  const warning = await cmdPresence(
     cwd,
     {
-      agentId: agentIdFor(input),
+      ...hookIdentity(cwd, input),
       repo,
       ...(repoId ? { repoId } : {}),
       runner: "interactive",
+      mode: "interactive",
     },
     () => {}, // silent on the happy path — a hook that prints costs context every session
   );
+  if (warning) process.stderr.write(`Tower: ${warning}\n`);
 } catch (err) {
   process.stderr.write(
     `Tower: this session is NOT registered — ${err?.message || err}\n` +

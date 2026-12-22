@@ -16,6 +16,9 @@ const AMBIENT = [
   "TOWER_AGENT",
   "TOWER_USER",
   "TOWER_SESSION_FIRST_MS",
+  // Set inside Claude Code, where they would decide which window a test is.
+  "CLAUDE_PID",
+  "CLAUDE_CODE_SESSION_ID",
 ] as const;
 
 for (const key of AMBIENT) delete process.env[key];

@@ -1,6 +1,7 @@
+// MUST be first: the hooks load this module directly, and must stay silent.
+import "./hush.js";
 import { writeFileSync, existsSync, readFileSync, mkdirSync, chmodSync } from "node:fs";
-import { join, basename } from "node:path";
-import { execSync } from "node:child_process";
+import { join } from "node:path";
 import type { Server } from "node:http";
 import {
   startStdio,
@@ -24,10 +25,11 @@ import type {
   FetchMessagesOutput,
   PendingOutput,
 } from "@tower/shared";
-import { normalizeRepoUrl, pickRootCommit, sameActor } from "@tower/shared";
 import { renderConflicts, renderClaimsTable, formatAgo } from "./render.js";
+import { repoIdentity, repoIdentityFor } from "./repo-identity.js";
+import { legacyNameFor } from "./identity.js";
 import { hookContext, readWarning, renderAlternatives, towerRule } from "./nobody-waits.js";
-import { remoteConfig, withRemote, openRemote, type RemoteCall } from "./remote.js";
+import { isOlderServer, remoteConfig, withRemote, openRemote, type RemoteCall } from "./remote.js";
 import {
   buildService,
   towerDir,
@@ -38,8 +40,12 @@ import {
   PRE_COMMIT_HOOK,
   POST_COMMIT_HOOK_SCRIPT,
   type BuildOptions,
-  loadProjectId,
 } from "./lib.js";
+
+export { gitDefaults, gitRepoId, repoIdentity, repoIdentityFor } from "./repo-identity.js";
+export { localIdentity, personAt, windowId, type Identity } from "./identity.js";
+export { cmdPresence, cmdRelease, forgetWindow, hookIdentity } from "./presence.js";
+export type { PresenceArgs } from "./presence.js";
 
 export type Writer = (line: string) => void;
 const stdout: Writer = (l) => process.stdout.write(l + "\n");
@@ -105,6 +111,8 @@ export interface ClaimArgs {
   etaMinutes?: number;
   /** guard only: proceed past a hard collision (the [f] option), claiming anyway. */
   force?: boolean;
+  /** The window claiming, so it never collides with itself and ends with its claims. */
+  sessionId?: string;
 }
 
 /**
@@ -445,9 +453,9 @@ export async function cmdClaim(
   const intent = {
     agentId: args.agentId,
     repo: args.repo,
-    // Fall back to deriving it here, so every caller partitions the same way even if it
-    // forgot to pass one.
-    ...((args.repoId ?? gitRepoId(cwd)) ? { repoId: args.repoId ?? gitRepoId(cwd) } : {}),
+    // Derived here, so every caller partitions the same way even if it passed nothing.
+    ...repoIdentityFor(cwd, args.repo, args),
+    ...(args.sessionId ? { sessionId: args.sessionId } : {}),
     branch: args.branch,
     files: args.files,
     symbols,
@@ -512,11 +520,11 @@ export async function cmdGuard(
   build?: BuildOptions,
 ): Promise<boolean> {
   const symbols = await resolveSymbols(cwd, args.files, args.symbols);
-  const repoId = args.repoId ?? gitRepoId(cwd);
   const intent = {
     agentId: args.agentId,
     repo: args.repo,
-    ...(repoId ? { repoId } : {}),
+    ...repoIdentityFor(cwd, args.repo, args),
+    ...(args.sessionId ? { sessionId: args.sessionId } : {}),
     branch: args.branch,
     files: args.files,
     symbols,
@@ -582,57 +590,6 @@ export interface NextTaskArgs {
  * (dependencies idle, under the per-module agent limit), given everyone's active claims.
  * Candidates come from `.tower/policy.yaml` modules.
  */
-/**
- * The identity every server call must carry so a fork, a mirror and the upstream all
- * land in one coordination space. Resolution order matches `resolveRepoKey`:
- * an explicit flag, then `.tower/policy.yaml`'s projectId, then the git root commit.
- *
- * Every command that reaches the server sends this — a command that forgets it is
- * invisible to the ones that don't, which is the exact bug this release fixes.
- */
-export function repoIdentity(
-  cwd: string,
-  args: { repoId?: string; projectId?: string } = {},
-): { repoId?: string; projectId?: string } {
-  const projectId = args.projectId ?? loadProjectId(cwd);
-  const repoId = args.repoId ?? gitRepoId(cwd);
-  return { ...(repoId ? { repoId } : {}), ...(projectId ? { projectId } : {}) };
-}
-
-/** True when `repo` names the checkout at `cwd`: its origin, or its folder without one. */
-function isThisRepo(cwd: string, repo: string): boolean {
-  const git = (cmd: string): string => {
-    try {
-      return execSync(cmd, { cwd, stdio: ["ignore", "pipe", "ignore"] })
-        .toString()
-        .trim();
-    } catch {
-      return "";
-    }
-  };
-  const origin = git("git config --get remote.origin.url");
-  // The hooks name the top-level folder, `tower send` the current one.
-  const names = origin ? [origin] : [basename(git("git rev-parse --show-toplevel")), basename(cwd)];
-  return names.some((n) => n !== "" && normalizeRepoUrl(n) === normalizeRepoUrl(repo));
-}
-
-/**
- * {@link repoIdentity} for a command that may name some other repository. This checkout's
- * identity on another repo's row would file it where nobody in that repo looks. Ids the
- * caller passed are always kept.
- */
-export function repoIdentityFor(
-  cwd: string,
-  repo: string | undefined,
-  args: { repoId?: string; projectId?: string } = {},
-): { repoId?: string; projectId?: string } {
-  if (repo === undefined || isThisRepo(cwd, repo)) return repoIdentity(cwd, args);
-  return {
-    ...(args.repoId ? { repoId: args.repoId } : {}),
-    ...(args.projectId ? { projectId: args.projectId } : {}),
-  };
-}
-
 export async function cmdNextTask(
   cwd: string,
   args: NextTaskArgs,
@@ -642,7 +599,7 @@ export async function cmdNextTask(
   const input = {
     agentId: args.agentId,
     repo: args.repo,
-    ...repoIdentity(cwd, args),
+    ...repoIdentityFor(cwd, args.repo, args),
     candidates: [],
   };
   const remote = remoteConfig();
@@ -977,57 +934,6 @@ export interface SendArgs {
  */
 export { normalizeRepoUrl } from "@tower/shared";
 
-/** Root-commit lookups shell out to git, so cache per (cwd, process). */
-const repoIdCache = new Map<string, string | undefined>();
-
-/**
- * The repository's root commit sha — identical across every clone, fork and mirror,
- * which is what lets a fork and its upstream share one coordination space.
- * `undefined` for shallow clones and non-repos; callers fall back to the remote URL.
- */
-export function gitRepoId(cwd: string): string | undefined {
-  if (repoIdCache.has(cwd)) return repoIdCache.get(cwd);
-  let id: string | undefined;
-  try {
-    const out = execSync("git rev-list --max-parents=0 HEAD", {
-      cwd,
-      stdio: ["ignore", "pipe", "ignore"],
-    }).toString();
-    id = pickRootCommit(out);
-  } catch {
-    id = undefined; // shallow clone, empty repo, or not a repo at all
-  }
-  repoIdCache.set(cwd, id);
-  return id;
-}
-
-/** Best-effort defaults so `tower send` can skip questions: agent id + repo from git. */
-export function gitDefaults(
-  cwd: string,
-  env: NodeJS.ProcessEnv = process.env,
-): {
-  defaultFrom: string;
-  defaultRepo: string;
-  defaultRepoId?: string;
-} {
-  const git = (cmd: string): string => {
-    try {
-      return execSync(cmd, { cwd, stdio: ["ignore", "pipe", "ignore"] })
-        .toString()
-        .trim();
-    } catch {
-      return "";
-    }
-  };
-  const origin = git("git config --get remote.origin.url");
-  const repoId = gitRepoId(cwd);
-  return {
-    defaultFrom: env.TOWER_AGENT || git("git config user.name") || "dev",
-    defaultRepo: origin ? normalizeRepoUrl(origin) : basename(cwd),
-    ...(repoId ? { defaultRepoId: repoId } : {}),
-  };
-}
-
 export type Ask = (question: string) => Promise<string>;
 
 /**
@@ -1111,16 +1017,39 @@ export async function cmdInbox(
     ...repoIdentityFor(cwd, args.repo),
     unreadOnly: true,
   };
+  const legacy = legacyNameFor(cwd, args.agentId);
+  const read = async (
+    fetch: (i: typeof input) => FetchMessagesOutput | Promise<FetchMessagesOutput>,
+  ): Promise<Message[]> => {
+    const { messages } = await fetch(input);
+    if (!legacy) return messages;
+    // A server with a token per person won't let anyone read as a free-form name.
+    const old = await Promise.resolve()
+      .then(() => fetch({ ...input, agentId: legacy }))
+      .catch(() => ({ messages: [] as Message[] }));
+    return withOldMail(args.agentId, messages, old.messages);
+  };
   const remote = remoteConfig();
-  const { messages } = remote
-    ? ((await withRemote(remote, (call) => call("fetch_messages", input))) as FetchMessagesOutput)
-    : (() => {
-        const service = buildService(cwd, build);
-        const r = service.fetchMessages(input);
-        service.store.close();
-        return r;
-      })();
+  let messages: Message[];
+  if (remote) {
+    messages = await withRemote(remote, (call) =>
+      read(async (i) => (await call("fetch_messages", i)) as FetchMessagesOutput),
+    );
+  } else {
+    const service = buildService(cwd, build);
+    messages = await read((i) => service.fetchMessages(i));
+    service.store.close();
+  }
   out(renderMessages(messages, Date.now()));
+}
+
+/** What was sent to the git name a person went by before 0.13 is theirs too. A broadcast
+ * comes back under both names, and what they sent themselves is not mail. */
+function withOldMail(me: string, messages: Message[], old: Message[]): Message[] {
+  const seen = new Set(messages.map((m) => m.id));
+  const mine = (from: string): boolean => from === me || from.startsWith(`${me}/`);
+  const more = old.filter((m) => !seen.has(m.id) && !mine(m.fromAgentId));
+  return [...messages, ...more].sort((a, b) => a.createdAt - b.createdAt);
 }
 
 /** Read-only nudge: how many tasks/messages are waiting for you. Marks nothing read,
@@ -1128,7 +1057,7 @@ export async function cmdInbox(
  * interactive agent gets "🗼 Tower: N tasks waiting" without polling the board. */
 export async function cmdNudge(
   cwd: string,
-  args: { agentId: string; repo?: string; json?: boolean },
+  args: { agentId: string; repo?: string; json?: boolean; sessionId?: string },
   out: Writer = stdout,
   build?: BuildOptions,
 ): Promise<void> {
@@ -1136,16 +1065,28 @@ export async function cmdNudge(
     agentId: args.agentId,
     ...(args.repo ? { repo: args.repo } : {}),
     ...repoIdentityFor(cwd, args.repo),
+    ...(args.sessionId ? { sessionId: args.sessionId } : {}),
   };
   const remote = remoteConfig();
-  const { unreadMessages, openTasks } = remote
-    ? ((await withRemote(remote, (call) => call("pending", input))) as PendingOutput)
-    : (() => {
-        const service = buildService(cwd, build);
-        const r = service.pending(input);
-        service.store.close();
-        return r;
-      })();
+  let waiting: PendingOutput;
+  if (remote) {
+    waiting = await withRemote(remote, async (call, version) => {
+      const now = (await call("pending", input)) as PendingOutput;
+      // A 0.12 server can't match the old name to the new one, so ask under both.
+      const legacy = isOlderServer(version) ? legacyNameFor(cwd, args.agentId) : undefined;
+      if (!legacy) return now;
+      const old = (await call("pending", { ...input, agentId: legacy })) as PendingOutput;
+      return {
+        unreadMessages: Math.max(now.unreadMessages, old.unreadMessages),
+        openTasks: Math.max(now.openTasks, old.openTasks),
+      };
+    });
+  } else {
+    const service = buildService(cwd, build);
+    waiting = service.pending(input);
+    service.store.close();
+  }
+  const { unreadMessages, openTasks } = waiting;
 
   if (args.json) {
     out(JSON.stringify({ unreadMessages, openTasks }));
@@ -1187,80 +1128,6 @@ export async function cmdWatch(
   });
 }
 
-export interface PresenceArgs {
-  agentId: string;
-  repo: string;
-  repoId?: string;
-  runner?: string;
-}
-
-/**
- * Announce that an agent session is alive, and extend the claims it holds.
- *
- * Presence used to depend on an agent volunteering `heartbeat_worker`, which an
- * interactive editor session never does — so the board reported zero agents during
- * active multi-agent work. The session-lifecycle hooks call this instead, so liveness
- * is driven by the harness rather than by agent goodwill.
- */
-export async function cmdPresence(
-  cwd: string,
-  args: PresenceArgs,
-  out: Writer = stdout,
-): Promise<void> {
-  const payload = {
-    agentId: args.agentId,
-    repo: args.repo,
-    ...repoIdentityFor(cwd, args.repo, args),
-    runner: args.runner ?? "interactive",
-    status: "ok" as const,
-  };
-
-  const remote = remoteConfig();
-  if (remote) {
-    await withRemote(remote, async (call) => {
-      await call("heartbeat_worker", payload);
-      return undefined;
-    });
-    out(`presence: ${args.agentId} on ${remote.url}`);
-    return;
-  }
-
-  const service = buildService(cwd);
-  service.heartbeatWorker(payload);
-  service.store.close();
-  out(`presence: ${args.agentId} (local)`);
-}
-
-/**
- * Release every active claim an agent holds — called when a session ends, so a closed
- * editor stops blocking files it is no longer editing.
- */
-export async function cmdRelease(
-  cwd: string,
-  agentId: string,
-  out: Writer = stdout,
-  /** Without it, every window of this agent loses its claims, not just the one closing. */
-  sessionId?: string,
-): Promise<number> {
-  const actor = { agentId, sessionId };
-  const remote = remoteConfig();
-  if (remote) {
-    return withRemote(remote, async (call) => {
-      const { claims } = (await call("list_claims", { status: "active" })) as ListClaimsOutput;
-      const mine = claims.filter((c) => sameActor(c, actor));
-      for (const c of mine) await call("release_claim", { claimId: c.id });
-      out(`released ${mine.length} claim(s) for ${agentId}`);
-      return mine.length;
-    });
-  }
-
-  const service = buildService(cwd);
-  const released = service.endSession(actor);
-  service.store.close();
-  out(`released ${released} claim(s) for ${agentId}`);
-  return released;
-}
-
 export interface RecordReadsArgs {
   agentId: string;
   repo: string;
@@ -1268,6 +1135,8 @@ export interface RecordReadsArgs {
   /** So a read of work on another branch is warned as soft. The hook passes it. */
   branch?: string;
   file: string;
+  /** The window that read it, so another window of this agent doesn't inherit the read. */
+  sessionId?: string;
 }
 
 /**
@@ -1288,17 +1157,14 @@ export async function cmdRecordReads(cwd: string, args: RecordReadsArgs): Promis
   );
   if (reads.length === 0) return [];
 
-  const projectId = loadProjectId(cwd);
-  // Derived exactly as cmdClaim derives it. Without the fallback a caller that omitted
-  // repoId recorded its reads under the bare repo name while its claims went under the
-  // root commit — two partitions, so no read was ever matched against a claim.
-  const repoId = args.repoId ?? gitRepoId(cwd);
   const payload = {
     agentId: args.agentId,
     repo: args.repo,
-    ...(repoId ? { repoId } : {}),
-    ...(projectId ? { projectId } : {}),
+    // Derived exactly as cmdClaim derives it, or reads and claims land in two partitions
+    // and no read is ever matched against a claim.
+    ...repoIdentityFor(cwd, args.repo, args),
     ...(args.branch ? { branch: args.branch } : {}),
+    ...(args.sessionId ? { sessionId: args.sessionId } : {}),
     reads,
   };
   // The warnings come back to the caller — the PostToolUse hook — which is what gets

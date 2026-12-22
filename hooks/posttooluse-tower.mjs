@@ -17,7 +17,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
-import { agentIdFor, finish, repoContext, loadCommands } from "./_tower-lib.mjs";
+import { finish, repoContext, loadCommands } from "./_tower-lib.mjs";
 
 function readStdin() {
   try {
@@ -44,8 +44,10 @@ async function main() {
       if (file) {
         const { repo, repoId, branch } = repoContext(cwd);
         const cli = await loadCommands(dirname(fileURLToPath(import.meta.url)));
+        const { agentId, sessionId } = cli.hookIdentity(cwd, input);
         const args = {
-          agentId: agentIdFor(input),
+          agentId,
+          ...(sessionId ? { sessionId } : {}),
           repo,
           ...(repoId ? { repoId } : {}),
           branch,
@@ -72,14 +74,17 @@ async function main() {
 
   try {
     const { repo, repoId } = repoContext(cwd);
-    const { cmdPresence } = await loadCommands(dirname(fileURLToPath(import.meta.url)));
+    const here = dirname(fileURLToPath(import.meta.url));
+    const { cmdPresence, hookIdentity } = await loadCommands(here);
+    // Sent whole every time: a beat without the old name or email hash would erase them.
     await cmdPresence(
       cwd,
       {
-        agentId: agentIdFor(input),
+        ...hookIdentity(cwd, input),
         repo,
         ...(repoId ? { repoId } : {}),
         runner: "interactive",
+        mode: "interactive",
       },
       () => {},
     );

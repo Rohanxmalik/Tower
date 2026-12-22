@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type {
@@ -7,12 +8,13 @@ import type {
   AcceptTaskOutput,
   OkOutput,
   GetDecisionsOutput,
+  HeartbeatWorkerOutput,
   WorkerStatus,
 } from "@tower/shared";
 import { TOWER_VERSION } from "@tower/shared";
 import { remoteConfig, withRemote } from "./remote.js";
 import { buildService, type BuildOptions } from "./lib.js";
-import { repoIdentityFor, type Writer } from "./commands.js";
+import { localIdentity, repoIdentityFor, type Identity, type Writer } from "./commands.js";
 
 /** Shell-out contract; injectable so tests can fake runners and failures. */
 export type Exec = (
@@ -185,7 +187,8 @@ interface TaskApi {
   listOpen(): Promise<DelegatedTask[]>;
   accept(taskId: string): Promise<boolean>;
   requestApproval(taskId: string): Promise<boolean>;
-  heartbeat(status: WorkerStatus): Promise<void>;
+  /** Returns the server's warning, if it has one. */
+  heartbeat(status: WorkerStatus): Promise<string | undefined>;
   /** Pinned team rules (decisions tagged "rule") — prepended to every task prompt. */
   rules(): Promise<GetDecisionsOutput["decisions"]>;
   complete(input: {
@@ -198,51 +201,60 @@ interface TaskApi {
   }): Promise<void>;
 }
 
+/**
+ * This run of the worker: one session, so the server can give it a lease and renew it from
+ * its heartbeats. The old git name and email hash go only with this machine's own address;
+ * an `--agent` naming someone else must not inherit their mail.
+ */
+function workerSelf(cwd: string, opts: WorkerOptions) {
+  const me: Identity = localIdentity(cwd, { runner: opts.runner, sessionId: randomUUID() });
+  const own = me.agentId === opts.agentId;
+  const legacyId = own && me.legacyId !== opts.agentId ? me.legacyId : undefined;
+  const caller = { agentId: opts.agentId, sessionId: me.sessionId, mode: "worker" as const };
+  return {
+    caller,
+    legacyId,
+    beat: {
+      ...caller,
+      runner: opts.runner,
+      ...(legacyId ? { legacyId } : {}),
+      ...(own && me.personKey ? { personKey: me.personKey } : {}),
+    },
+  };
+}
+
 /** Task operations against the hosted Tower (TOWER_URL) or the local repo store. */
 function taskApi(cwd: string, opts: WorkerOptions, build?: BuildOptions): TaskApi {
   const remote = remoteConfig();
   // Without it the worker looks in a different partition from the CLI that sent the task.
   const scope = { repo: opts.repo, ...repoIdentityFor(cwd, opts.repo) };
+  const { caller, legacyId, beat } = workerSelf(cwd, opts);
+  // A 0.12 server only matches ids exactly, so the old name is asked for as well.
+  const names = [opts.agentId, ...(legacyId ? [legacyId] : [])];
+  const queries = names.map((forAgentId) => ({ status: "open" as const, forAgentId, ...scope }));
+  const merged = (lists: DelegatedTask[][]): DelegatedTask[] => [
+    ...new Map(lists.flat().map((t) => [t.id, t] as const)).values(),
+  ];
   if (remote) {
+    const send = async <T>(tool: string, args: Record<string, unknown>): Promise<T> =>
+      (await withRemote(remote, (call) => call(tool, args))) as T;
     return {
-      listOpen: async () =>
-        (
-          (await withRemote(remote, (call) =>
-            call("list_tasks", { status: "open", forAgentId: opts.agentId, ...scope }),
-          )) as ListTasksOutput
-        ).tasks,
-      accept: async (taskId) =>
-        (
-          (await withRemote(remote, (call) =>
-            call("accept_task", { taskId, agentId: opts.agentId }),
-          )) as AcceptTaskOutput
-        ).ok,
-      requestApproval: async (taskId) =>
-        (
-          (await withRemote(remote, (call) =>
-            call("request_approval", { taskId, agentId: opts.agentId }),
-          )) as OkOutput
-        ).ok,
-      heartbeat: async (status) => {
-        (await withRemote(remote, (call) =>
-          call("heartbeat_worker", {
-            agentId: opts.agentId,
-            ...scope,
-            runner: opts.runner,
-            status,
-          }),
-        )) as OkOutput;
+      listOpen: async () => {
+        const lists: DelegatedTask[][] = [];
+        for (const q of queries) lists.push((await send<ListTasksOutput>("list_tasks", q)).tasks);
+        return merged(lists);
       },
+      accept: async (taskId) =>
+        (await send<AcceptTaskOutput>("accept_task", { taskId, ...caller })).ok,
+      requestApproval: async (taskId) =>
+        (await send<OkOutput>("request_approval", { taskId, ...caller })).ok,
+      heartbeat: async (status) =>
+        (await send<HeartbeatWorkerOutput>("heartbeat_worker", { ...beat, ...scope, status }))
+          .warning,
       rules: async () =>
-        (
-          (await withRemote(remote, (call) =>
-            call("get_decisions", { tags: ["rule"] }),
-          )) as GetDecisionsOutput
-        ).decisions,
+        (await send<GetDecisionsOutput>("get_decisions", { tags: ["rule"] })).decisions,
       complete: async (input) => {
-        (await withRemote(remote, (call) =>
-          call("complete_task", { ...input, agentId: opts.agentId }),
-        )) as OkOutput;
+        await send<OkOutput>("complete_task", { ...input, ...caller });
       },
     };
   }
@@ -255,24 +267,15 @@ function taskApi(cwd: string, opts: WorkerOptions, build?: BuildOptions): TaskAp
     }
   };
   return {
-    listOpen: async () =>
-      local((svc) => svc.listTasks({ status: "open", forAgentId: opts.agentId, ...scope })).tasks,
-    accept: async (taskId) => local((svc) => svc.acceptTask({ taskId, agentId: opts.agentId })).ok,
+    listOpen: async () => local((svc) => merged(queries.map((q) => svc.listTasks(q).tasks))),
+    accept: async (taskId) => local((svc) => svc.acceptTask({ taskId, ...caller })).ok,
     requestApproval: async (taskId) =>
-      local((svc) => svc.requestApproval({ taskId, agentId: opts.agentId })).ok,
-    heartbeat: async (status) => {
-      local((svc) =>
-        svc.heartbeatWorker({
-          agentId: opts.agentId,
-          ...scope,
-          runner: opts.runner,
-          status,
-        }),
-      );
-    },
+      local((svc) => svc.requestApproval({ taskId, ...caller })).ok,
+    heartbeat: async (status) =>
+      local((svc) => svc.heartbeatWorker({ ...beat, ...scope, status })).warning,
     rules: async () => local((svc) => svc.getDecisions({ tags: ["rule"] })).decisions,
     complete: async (input) => {
-      local((svc) => svc.completeTask({ ...input, agentId: opts.agentId }));
+      local((svc) => svc.completeTask({ ...input, ...caller }));
     },
   };
 }
@@ -489,6 +492,7 @@ export async function cmdWork(
     );
   };
   let wasLow = false;
+  let warned = false;
   // Asked before accepting: a task accepted into a dirty tree can only fail, while a
   // task left open can still be run here later or by another worker.
   let wasDirty = false;
@@ -517,7 +521,12 @@ export async function cmdWork(
         return;
       }
       try {
-        await api.heartbeat(capacity()); // presence + self-reported capacity for the board
+        // presence + self-reported capacity for the board
+        const warning = await api.heartbeat(capacity());
+        if (warning && !warned) {
+          out(`⚠ ${warning}`);
+          warned = true;
+        }
         const low = capacity() === "low";
         if (low && !wasLow) {
           out(

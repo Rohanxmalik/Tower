@@ -36,11 +36,6 @@ export function repoContext(cwd) {
   return { repo, repoId, branch };
 }
 
-/** A stable per-session agent id, so the board can tell two open editors apart. */
-export function agentIdFor(input) {
-  return process.env.TOWER_AGENT || `claude-${(input?.session_id ?? "code").slice(0, 8)}`;
-}
-
 /** How long a finished hook may linger before it is ended by force. */
 const FINISH_GRACE_MS = 2000;
 

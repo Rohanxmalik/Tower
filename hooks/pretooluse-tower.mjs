@@ -11,8 +11,9 @@
 //
 // Requires a build first: `npm run build`. Fails OPEN (never blocks on its own error).
 import { readFileSync } from "node:fs";
-import { relative, isAbsolute } from "node:path";
-import { agentIdFor, finish, repoContext } from "./_tower-lib.mjs";
+import { dirname, relative, isAbsolute } from "node:path";
+import { fileURLToPath } from "node:url";
+import { finish, repoContext, loadCommands } from "./_tower-lib.mjs";
 
 const ALLOW = 0;
 const BLOCK = 2;
@@ -89,9 +90,6 @@ async function main() {
   if (!filePath) return ALLOW;
 
   const rel = isAbsolute(filePath) ? relative(cwd, filePath) : filePath;
-  // The same identity presence and session-end use, or TOWER_AGENT splits one session in two.
-  const agentId = agentIdFor(input);
-
   // One shared derivation — repo label, fork-proof repoId (root commit sha) and branch.
   // The hook used to normalize with its own private copy while the MCP path did not,
   // which put the two in different partitions.
@@ -104,12 +102,16 @@ async function main() {
   // honest answer for a Write, a new file, or an edit between declarations.
   const symbols = await symbolsForEdit(cwd, filePath, rel, tool, input.tool_input ?? {});
 
-  const { cmdGuard } = await import(new URL("../packages/cli/dist/commands.js", import.meta.url));
+  const here = dirname(fileURLToPath(import.meta.url));
+  const { cmdGuard, hookIdentity } = await loadCommands(here);
+  // The same identity and window presence and session-end use, or one session splits in two.
+  const { agentId, sessionId } = hookIdentity(cwd, input);
   const lines = [];
   const blocked = await cmdGuard(
     cwd,
     {
       agentId,
+      ...(sessionId ? { sessionId } : {}),
       repo,
       ...(repoId ? { repoId } : {}),
       branch,

@@ -10,12 +10,12 @@
 #   cp examples/git-hooks/pre-commit .git/hooks/pre-commit
 #   chmod +x .git/hooks/pre-commit
 #
-# Optional env: TOWER_AGENT (defaults to git user.name), TOWER_URL, TOWER_TOKEN.
+# Optional env: TOWER_AGENT (defaults to <person>/git), TOWER_URL, TOWER_TOKEN.
 
 FILES=$(git diff --cached --name-only --diff-filter=ACMR)
 [ -z "$FILES" ] && exit 0
 
-AGENT="${TOWER_AGENT:-$(git config user.name || echo dev)}"
+WHO="${TOWER_AGENT:-$(git config user.name || echo dev)}"
 BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)
 # Stable repo id from origin (host/owner/repo), matching the enforcement hook.
 ORIGIN=$(git config --get remote.origin.url 2>/dev/null)
@@ -30,8 +30,11 @@ FILE_ARGS=""
 for f in $FILES; do FILE_ARGS="$FILE_ARGS --file $f"; done
 
 # guard exits 2 on a hard collision (block), 0 when clear (and registers a claim).
-npx -y tower-mcp guard --agent "$AGENT" --repo "$REPO" --branch "$BRANCH" \
-  --purpose "commit by $AGENT" $FILE_ARGS
+# Without --agent, guard claims as <person>/git.
+set --
+[ -n "$TOWER_AGENT" ] && set -- --agent "$TOWER_AGENT"
+npx -y tower-mcp guard "$@" --repo "$REPO" --branch "$BRANCH" \
+  --purpose "commit by $WHO" $FILE_ARGS
 STATUS=$?
 
 if [ "$STATUS" -eq 2 ]; then

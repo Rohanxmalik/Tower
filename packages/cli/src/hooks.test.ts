@@ -90,7 +90,7 @@ describe.skipIf(!built)("the hooks, spawned against the built CLI", { timeout: 3
     expect(res.status).toBe(2);
   });
 
-  it("the edit hook uses agentIdFor like the other hooks", async () => {
+  it("the edit hook honours TOWER_AGENT like the other hooks", async () => {
     await aliceHoldsVerify();
     // alice's own session: under TOWER_AGENT her claim is hers, not a stranger's.
     const res = runHook(

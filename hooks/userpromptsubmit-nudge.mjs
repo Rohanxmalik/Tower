@@ -20,7 +20,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { finish } from "./_tower-lib.mjs";
+import { finish, loadCommands } from "./_tower-lib.mjs";
 
 function readStdin() {
   try {
@@ -43,7 +43,12 @@ try {
     throw new Error("the built CLI is missing — run `npm run build` in your Tower clone");
   }
 
-  const out = execFileSync(process.execPath, [localCli, "nudge"], {
+  // Ask for the address and window the other hooks use, or this checks the wrong inbox.
+  const { hookIdentity } = await loadCommands(here);
+  const { agentId, sessionId } = hookIdentity(cwd, input);
+  const who = ["--agent", agentId, ...(sessionId ? ["--session", sessionId] : [])];
+
+  const out = execFileSync(process.execPath, [localCli, "nudge", ...who], {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],

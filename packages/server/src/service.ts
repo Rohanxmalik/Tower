@@ -506,6 +506,11 @@ export class TowerService {
   }
 
   heartbeatWorker(input: HeartbeatWorkerInput): HeartbeatWorkerOutput {
+    // A goodbye, not a sign of life: registering it would bring the session back.
+    if (input.ended && input.sessionId) {
+      this.endSession({ agentId: input.agentId, sessionId: input.sessionId });
+      return { ok: true };
+    }
     this.store.heartbeatWorker(input);
     this.store.sessions.join(input, input.agentId);
     const { sessionId } = input;

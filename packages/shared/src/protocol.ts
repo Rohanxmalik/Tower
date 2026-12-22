@@ -612,6 +612,9 @@ export const HeartbeatWorkerInput = z.object({
   legacyId: z.string().min(1).optional(),
   /** A hash of the git email. Two different ones on one address mean two people share it. */
   personKey: z.string().min(1).optional(),
+  /** The session named by `sessionId` is over: let go of what it holds. The only way a
+   * client on another machine can say so; a 0.12 server ignores it. */
+  ended: z.boolean().optional(),
 });
 export type HeartbeatWorkerInput = z.infer<typeof HeartbeatWorkerInput>;
 

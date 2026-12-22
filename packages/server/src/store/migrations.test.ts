@@ -85,6 +85,44 @@ describe("a real 0.12.1 database file upgrades in place", () => {
     expect(readFileSync(path).includes("ghp_secret")).toBe(false);
   });
 
+  it("takes an agent that is there under several spellings of one address", () => {
+    const db = new DatabaseSync(path);
+    const spellings = [
+      "ssh://git@github.com/acme/app.git",
+      "https://bob:one@github.com/acme/app",
+      "https://bob:two@github.com/acme/app",
+    ];
+    for (const [i, repo] of spellings.entries()) {
+      db.exec(`INSERT INTO workers (agentId, repo, runner, status, lastSeen, repoKey)
+               VALUES ('bob', '${repo}', 'claude', 'ok', ${NOW - i}, NULL)`);
+    }
+    // Two of them, and no short one to give way to.
+    for (const repo of spellings.slice(1)) {
+      db.exec(`INSERT INTO workers (agentId, repo, runner, status, lastSeen, repoKey)
+               VALUES ('carol', '${repo}', 'claude', 'ok', ${NOW}, NULL)`);
+    }
+    db.close();
+    open().close();
+    expect(raw("SELECT agentId, repo FROM workers WHERE agentId IN ('bob', 'carol')")).toEqual([
+      { agentId: "bob", repo: "github.com/acme/app" },
+      { agentId: "carol", repo: "github.com/acme/app" },
+    ]);
+  });
+
+  it("leaves no login in a key either, whatever table it is in", () => {
+    const db = new DatabaseSync(path);
+    const key = "alice:ghp_secret@github.com/acme/app";
+    db.exec(`UPDATE reads SET repoKey = '${key}'; UPDATE waiters SET repoKey = 'me@host:app';`);
+    const [reads] = db.prepare("SELECT COUNT(*) AS n FROM reads").all() as { n: number }[];
+    expect(reads!.n).toBeGreaterThan(0);
+    db.close();
+    open().close();
+    expect(raw("SELECT DISTINCT repoKey FROM reads")).toEqual([{ repoKey: "github.com/acme/app" }]);
+    // Not a login but part of the address, as it is for whoever writes there next.
+    expect(raw("SELECT DISTINCT repoKey FROM waiters")).toEqual([{ repoKey: "me@host:app" }]);
+    expect(readFileSync(path).includes("ghp_secret")).toBe(false);
+  });
+
   it("adds what an earlier build of the same version didn't have", () => {
     open().close();
     const db = new DatabaseSync(path);

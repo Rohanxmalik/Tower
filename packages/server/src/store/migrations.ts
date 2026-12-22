@@ -261,33 +261,38 @@ function backfillRepoKeys(db: DatabaseSync): void {
   }
 }
 
+/** `alice:ghp_…@github.com/acme/app`, which is what 0.12 made of a clone's address for a key.
+ * Not `me@host:acme/app`: that is how ssh writes an address, and stays one. */
+const KEY_WITH_LOGIN = /^[^/\s]*@[^/:@]+(?::\d+)?\//;
+
+function withoutLogin(key: string): string {
+  if (key.startsWith("project:")) return key;
+  if (key.includes("://")) return normalizeRepoUrl(key);
+  return KEY_WITH_LOGIN.test(key) ? normalizeRepoUrl(`https://${key}`) : key;
+}
+
 /** 0.12 stored clone addresses as they came, with the password or token some of them carry,
  * and showed them on the board. */
 function removeLogins(db: DatabaseSync): void {
   db.exec("PRAGMA secure_delete = ON"); // or they stay readable in the file's free space
   const tables = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all();
-  for (const table of tables.map((t) => String(t.name))) {
-    const columns = columnsOf(db, table);
-    if (!columns.includes("repo")) continue;
+  const replace = (table: string, column: string, like: string, by: (old: string) => string) => {
+    if (!columnsOf(db, table).includes(column)) return;
     const found = db
-      .prepare(`SELECT DISTINCT repo FROM ${table} WHERE repo LIKE '%://%@%'`)
-      .all() as unknown as { repo: string }[];
-    for (const { repo } of found) {
-      const name = normalizeRepoUrl(repo);
-      if (columns.includes("repoKey")) {
-        // How 0.12 made a key of it.
-        const old = repo
-          .replace(/^https?:\/\//, "")
-          .replace(/\.git$/, "")
-          .toLowerCase();
-        db.prepare(`UPDATE ${table} SET repoKey = ? WHERE repo = ? AND repoKey = ?`).run(
-          name,
-          repo,
-          old,
-        );
-      }
-      db.prepare(`UPDATE ${table} SET repo = ? WHERE repo = ?`).run(name, repo);
+      .prepare(`SELECT DISTINCT ${column} AS old FROM ${table} WHERE ${column} LIKE ?`)
+      .all(like) as unknown as { old: string }[];
+    for (const { old } of found) {
+      const name = by(old);
+      if (name === old) continue;
+      // The same thing may be there under its short name already, or under two logins. One of
+      // them is enough, and there is only one place for it.
+      db.prepare(`UPDATE OR IGNORE ${table} SET ${column} = ? WHERE ${column} = ?`).run(name, old);
+      db.prepare(`DELETE FROM ${table} WHERE ${column} = ?`).run(old);
     }
+  };
+  for (const table of tables.map((t) => String(t.name))) {
+    replace(table, "repo", "%://%@%", normalizeRepoUrl);
+    replace(table, "repoKey", "%@%", withoutLogin);
   }
 }
 

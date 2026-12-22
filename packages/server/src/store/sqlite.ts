@@ -181,7 +181,12 @@ export class TowerStore {
     this.db.function("norm_repo", { deterministic: true }, (repo) =>
       normalizeRepoUrl(String(repo)),
     );
-    migrate(this.db);
+    try {
+      migrate(this.db);
+    } catch (err) {
+      this.db.close(); // or Windows keeps the file locked for as long as this process lives
+      throw err;
+    }
     this.sessions = new SessionStore(this.db, this.now);
     this.tasks = new TaskStore(this.db, this.now, opts.sessionFirstMs);
     this.offers = new OfferStore(this.db, this.now);

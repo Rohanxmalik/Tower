@@ -155,7 +155,8 @@ export async function cmdServe(
     const token = args.token ?? env.TOWER_TOKEN;
     const host = args.host ?? "127.0.0.1";
     const members = parseMembers(env.TOWER_MEMBERS, token); // may refuse, so before the store
-    const service = buildService(cwd);
+    const dataDir = env.TOWER_DATA_DIR?.trim();
+    const service = buildService(cwd, dataDir ? { dataDir } : {});
     const server = await startHttp(service, {
       port,
       host,

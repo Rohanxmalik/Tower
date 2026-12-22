@@ -8,3 +8,8 @@ coverage
 .tower/*.db
 .tower/claim-id
 *.log
+# Of this checkout, not of the server
+.superpowers
+.playwright-mcp
+.claude
+videos

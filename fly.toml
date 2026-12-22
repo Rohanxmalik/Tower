@@ -1,0 +1,35 @@
+# Tower on Fly.io, with a disk that survives restarts and deploys.
+#
+#   fly launch --copy-config --ha=false --no-deploy
+#   fly secrets set TOWER_TOKEN=<a long random secret>
+#   fly deploy --ha=false
+#
+# --ha=false matters: by default Fly starts two machines, each with a disk of its own, and
+# half of the team would talk to one and half to the other.
+
+app = "tower-change-me"
+primary_region = "ams"
+
+[http_service]
+  internal_port = 4319
+  force_https = true
+  # Agents keep a connection open to be woken by, so it would hardly ever sleep anyway.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "15s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/health"
+
+[mounts]
+  source = "tower_data"
+  destination = "/app/.tower"
+  initial_size = "1gb"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

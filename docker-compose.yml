@@ -6,7 +6,10 @@ services:
     ports:
       - "4319:4319"
     environment:
-      - TOWER_TOKEN=${TOWER_TOKEN:-changeme}
+      # Required: whoever has it can act as your team.
+      - TOWER_TOKEN=${TOWER_TOKEN:?Set TOWER_TOKEN to a long random secret}
+      # Optional, a token for each person: alice:<token>,bob:<token> (see `tower token`)
+      - TOWER_MEMBERS=${TOWER_MEMBERS:-}
     volumes:
       - tower-data:/app/.tower
     restart: unless-stopped

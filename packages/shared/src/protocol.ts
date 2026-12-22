@@ -145,6 +145,11 @@ export type Task = z.infer<typeof Task>;
 export const MessageKind = z.enum(["message", "task", "task_update"]);
 export type MessageKind = z.infer<typeof MessageKind>;
 
+/** Who a message is from, as far as Tower knows: a person, an agent, Tower itself, or a
+ * sender this repo has never seen, who wakes nobody. */
+export const MessageOrigin = z.enum(["human", "agent", "system", "unknown"]);
+export type MessageOrigin = z.infer<typeof MessageOrigin>;
+
 /** An async agent-to-agent message (the "Slack" in Slack-for-agents). */
 export const Message = z.object({
   id: z.string(),
@@ -163,6 +168,8 @@ export const Message = z.object({
   expectsReply: z.boolean().optional(),
   /** Stored but not waking anyone — see `SendMessageOutput.heldReason`. */
   held: z.boolean().optional(),
+  /** Left out for an ordinary agent. */
+  origin: MessageOrigin.optional(),
 });
 export type Message = z.infer<typeof Message>;
 
@@ -750,6 +757,46 @@ export const StreamPage = z.object({
   more: z.boolean().optional(),
 });
 export type StreamPage = z.infer<typeof StreamPage>;
+
+// ---------------------------------------------------------------------------
+// What only people do, over HTTP and never as an MCP tool
+// ---------------------------------------------------------------------------
+
+/** How many turns agents may take with each other before a person has to look. */
+export const TURN_LIMITS: readonly number[] = [6, 10, 15, 25, 50];
+
+export const turnWarning = (limit: number): string =>
+  `Up to ${limit} replies with nobody checking. Each reply re-reads that agent's whole ` +
+  `conversation, so this can burn a lot of tokens, and long chats often go in circles. ` +
+  `You can stop it at any time.`;
+
+const turns = z.custom<number>((n) => TURN_LIMITS.includes(n as number), {
+  message: `turns must be one of ${TURN_LIMITS.join(", ")}`,
+});
+/** Needed above 15. */
+const confirmed = z.boolean().optional();
+const threadId = z.string().min(1);
+
+export const HumanMessageInput = z.object({
+  repo: z.string().min(1),
+  repoId: z.string().optional(),
+  projectId: z.string().optional(),
+  toAgentId: z.string().min(1),
+  body: z.string().min(1),
+  replyTo: z.string().optional(),
+  threadId: threadId.optional(),
+});
+export type HumanMessageInput = z.infer<typeof HumanMessageInput>;
+
+export const TurnSettingInput = z.object({
+  repo: z.string().min(1),
+  repoId: z.string().optional(),
+  projectId: z.string().optional(),
+  turns,
+  confirmed,
+});
+export const ThreadLimitInput = z.object({ threadId, turns, confirmed });
+export const ThreadInput = z.object({ threadId });
 
 /** Registry consumed by the MCP server to declare tools. */
 export const TOOL_SCHEMAS = {

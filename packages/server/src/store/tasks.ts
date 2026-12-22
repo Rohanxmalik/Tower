@@ -47,6 +47,7 @@ interface TaskRow {
   updatedAt: number;
   leaseUntil: number | null;
   offeredAt: number | null;
+  quiet: string | null;
   attempts: number;
   files: string | null;
 }
@@ -189,13 +190,15 @@ export class TaskStore {
       body: string;
       size?: DelegatedTask["size"];
       files?: string[] | undefined;
+      /** Why nobody is to be told about it: see `quiet` in migrations.ts. */
+      quiet?: "unknown" | "held" | undefined;
     },
   ): DelegatedTask {
     const now = this.now();
     this.db
       .prepare(
-        `INSERT INTO tasks (id,repo,repoKey,fromAgentId,toAgentId,body,status,size,files,createdAt,updatedAt,offeredAt)
-         VALUES (?,?,?,?,?,?,'open',?,?,?,?,?)`,
+        `INSERT INTO tasks (id,repo,repoKey,fromAgentId,toAgentId,body,status,size,files,createdAt,updatedAt,offeredAt,quiet)
+         VALUES (?,?,?,?,?,?,'open',?,?,?,?,?,?)`,
       )
       .run(
         input.id,
@@ -209,8 +212,19 @@ export class TaskStore {
         now,
         now,
         now,
+        input.quiet ?? null,
       );
     return this.get(input.id)!;
+  }
+
+  /** A person let a held task go, so it is on offer from now. */
+  release(id: string): void {
+    const now = this.now();
+    this.db
+      .prepare(
+        `UPDATE tasks SET quiet = NULL, offeredAt = ?, updatedAt = ? WHERE id = ? AND quiet = 'held'`,
+      )
+      .run(now, now, id);
   }
 
   private row(id: string): TaskRow | undefined {
@@ -269,7 +283,9 @@ export class TaskStore {
   /** Meant for this caller, and nobody else has first call on it right now. */
   private availableTo(caller: KnownCaller): SqlPart {
     const now = this.now();
-    const parts = [this.meantFor(caller), this.notHeld(caller)];
+    // A held task is nobody's to take until a person has released it.
+    const released = { sql: "quiet IS NOT 'held'", params: [] };
+    const parts = [this.meantFor(caller), this.notHeld(caller), released];
     if (caller.mode === "worker") {
       const session = sessionCouldTakeIt(now);
       parts.push({
@@ -354,7 +370,7 @@ export class TaskStore {
     const cap = this.withinCap(caller);
     const row = this.db
       .prepare(
-        `SELECT status, approval, assigneeAgentId, assigneeSessionId,
+        `SELECT status, approval, quiet, assigneeAgentId, assigneeSessionId,
            COALESCE(offeredAt, createdAt) AS offered,
            ${mine.sql} AS mine, ${session.sql} AS sessionFirst, ${cap.sql} AS hasRoom,
            (SELECT until FROM task_holds h WHERE h.taskId = tasks.id AND h.agentId = ?) AS heldUntil
@@ -364,6 +380,7 @@ export class TaskStore {
       | {
           status: string;
           approval: string | null;
+          quiet: string | null;
           assigneeAgentId: string | null;
           assigneeSessionId: string | null;
           offered: number;
@@ -375,6 +392,8 @@ export class TaskStore {
       | undefined;
     if (!row) return { ok: false, reason: "not_found" };
     if (!row.mine) return { ok: false, reason: "not_addressed" };
+    // A reason 0.12 knows, for what is also waiting on a person.
+    if (row.quiet === "held") return { ok: false, reason: "awaiting_approval" };
     if (row.approval === "pending") return { ok: false, reason: "awaiting_approval" };
     if (row.approval === "rejected") return { ok: false, reason: "rejected" };
     if (row.status !== "open") {
@@ -426,7 +445,7 @@ export class TaskStore {
    * key it has seen, so offering a task `again` needs a key of its own. */
   offer(id: string, again?: number): { event: TowerEvent; repoKey: string } | undefined {
     const row = this.row(id);
-    if (!row) return undefined;
+    if (!row || row.quiet !== null) return undefined;
     const event = offerOf(row);
     return {
       event: again === undefined ? event : { ...event, key: `${event.key}:${again}` },
@@ -445,7 +464,7 @@ export class TaskStore {
     const cap = this.withinCap(who);
     const row = this.db
       .prepare(
-        `SELECT * FROM tasks WHERE id = ? AND status = 'open'
+        `SELECT * FROM tasks WHERE id = ? AND status = 'open' AND quiet IS NULL
            AND (approval IS NULL OR approval = 'approved') AND ${held.sql} AND ${cap.sql}`,
       )
       .get(id, ...held.params, ...cap.params) as unknown as TaskRow | undefined;
@@ -671,7 +690,9 @@ export class TaskStore {
     };
     if (filter.repo) parts.push(repoFilter({ ...filter, repo: filter.repo }));
     if (filter.status) equals("status", filter.status);
-    if (filter.forAgentId) parts.push(addressedTo(filter.forAgentId));
+    if (filter.forAgentId) {
+      parts.push(addressedTo(filter.forAgentId), { sql: "quiet IS NOT 'held'", params: [] });
+    }
     if (filter.assigneeAgentId) equals("assigneeAgentId", filter.assigneeAgentId);
     const where = parts.length ? `WHERE ${parts.map((p) => p.sql).join(" AND ")}` : "";
     const rows = this.db

@@ -3,7 +3,7 @@ import { normalizeRepoUrl, parseAddress } from "@tower/shared";
 import { transaction } from "./tx.js";
 
 /** Raise this with every change to the DDL or the steps below, or existing files skip it. */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS claims (
@@ -122,6 +122,8 @@ CREATE TABLE IF NOT EXISTS task_holds (
 /** Indexes on columns an old file only gets from the steps below, so they come after. */
 const LATE_INDEXES = `
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages (threadId, createdAt);
+CREATE INDEX IF NOT EXISTS idx_messages_created ON messages (createdAt);
+CREATE INDEX IF NOT EXISTS idx_messages_human ON messages (threadId) WHERE origin = 'human';
 CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks (assigneeAgentId, status);
 CREATE INDEX IF NOT EXISTS idx_events_repo ON events (repoKey, seq);
 CREATE INDEX IF NOT EXISTS idx_events_ref ON events (refId);
@@ -196,6 +198,7 @@ function addMissingColumns(db: DatabaseSync): void {
   add("tasks", "attempts", "INTEGER NOT NULL DEFAULT 0");
   add("tasks", "files");
   add("tasks", "approvalFor");
+  add("tasks", "quiet"); // 'unknown' or 'held': why nobody is told about it
   add("messages", "threadId");
   add("messages", "origin");
   add("messages", "expectsReply", "INTEGER");

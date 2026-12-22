@@ -29,6 +29,7 @@ import { migrate } from "./migrations.js";
 import type { RepoScope } from "./scope.js";
 import { SessionStore } from "./sessions.js";
 import { OfferStore, type Window } from "./offers.js";
+import { ThreadStore } from "./threads.js";
 import { TaskStore, type AcceptResult, type TaskOutcome } from "./tasks.js";
 import { inTransaction, snapshot, transaction } from "./tx.js";
 
@@ -158,10 +159,12 @@ export class TowerStore {
   readonly events: EventStore;
   readonly offers: OfferStore;
   readonly messages: MessageStore;
+  readonly threads: ThreadStore;
+  /** The store's clock, for what decides things by how long ago they happened. */
+  readonly now: () => number;
   /** The newest rows {@link adoptForeign} has looked at. */
   private adopted: Adopted;
   private readonly db: DatabaseSyncType;
-  private readonly now: () => number;
   private readonly ttlMs: number;
   /** Clock time of the last opportunistic prune run by sweepExpired(). */
   private lastPruneAt = 0;
@@ -180,6 +183,7 @@ export class TowerStore {
     this.sessions = new SessionStore(this.db, this.now);
     this.tasks = new TaskStore(this.db, this.now, opts.sessionFirstMs);
     this.offers = new OfferStore(this.db, this.now);
+    this.threads = new ThreadStore(this.db, this.now);
     this.events = new EventStore(this.db, this.now);
     this.messages = new MessageStore(this.db, this.now, this.events, (fn) => this.transaction(fn));
     this.adopted = this.readAdopted() ?? this.saveAdopted(this.newestRows());
@@ -441,6 +445,7 @@ export class TowerStore {
         ...(w.repoKey ? { repoKey: w.repoKey } : {}),
         kind: "message",
         eventType: "claim_freed",
+        origin: "system",
         body,
       });
     }

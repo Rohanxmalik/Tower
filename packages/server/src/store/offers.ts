@@ -123,7 +123,7 @@ export class OfferStore {
     const row = this.db
       .prepare(
         `SELECT id FROM tasks
-         WHERE status = 'open' AND toAgentId = '*' AND fromAgentId <> ?
+         WHERE status = 'open' AND toAgentId = '*' AND fromAgentId <> ? AND quiet IS NULL
            AND (approval IS NULL OR approval = 'approved')
            AND COALESCE(offeredAt, createdAt) <= ?
            AND EXISTS (SELECT 1 FROM sessions s

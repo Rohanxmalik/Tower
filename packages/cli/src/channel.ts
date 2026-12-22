@@ -1,0 +1,162 @@
+import { personOf, type TowerEvent } from "@tower/shared";
+
+/**
+ * Turns what Tower pushes into Claude Code channel notifications, which is what wakes an
+ * idle session.
+ *
+ * Claude Code never says whether a notification arrived: with the channel switched off it
+ * is dropped without a word. So being heard has to be shown. Claude shows it by accepting a
+ * task, or answering a message, that it can only know about from here. Until then nothing
+ * is marked as read, and a failure means that something is said twice, not never.
+ */
+
+/** The parameters of `notifications/claude/channel`. Keys of `meta` may only hold letters,
+ * digits and underscores. */
+export interface ChannelNote {
+  content: string;
+  meta: Record<string, string>;
+}
+
+export interface ChannelOptions {
+  /** This window's own address. */
+  self: string;
+  notify: (note: ChannelNote) => Promise<void>;
+  markRead: (ids: string[]) => Promise<void>;
+  /** Only these people may wake this window, when the project keeps a list. */
+  members?: string[] | undefined;
+  log: (line: string) => void;
+  now?: () => number;
+}
+
+const MAX_TEXT = 4_000;
+const MAX_META = 200;
+/** How long an offer to this agent by name may go unanswered. */
+const ANSWER_MS = 5 * 60_000;
+/** Not teammates, but who a teammate speaks through. */
+const ALWAYS = ["board", "tower"];
+
+/** The text stands inside a <channel> tag, which it must not be able to leave. */
+const harmless = (text: string): string => text.replace(/<(?=\/?channel)/gi, "&lt;");
+
+/** The same for a name, which stands in one of the tag's attributes. */
+const plain = (value: string): string => value.replace(/["'<>&\p{C}]/gu, "").slice(0, MAX_META);
+
+function cut(text: string, rest: string): string {
+  if (text.length <= MAX_TEXT) return text;
+  // Not between the two halves of an emoji.
+  const end = /[\uD800-\uDBFF]/.test(text[MAX_TEXT - 1]!) ? MAX_TEXT - 1 : MAX_TEXT;
+  return `${text.slice(0, end)}\n\n[Cut here. ${rest}]`;
+}
+
+function toNote(event: TowerEvent): ChannelNote {
+  const offer = event.type === "task_offered";
+  const text = cut(
+    harmless(event.body),
+    offer
+      ? "accept_task returns the whole text."
+      : "Call fetch_messages with unreadOnly false to read the whole text.",
+  );
+  const files = event.files?.length ? `\n\nFiles: ${harmless(event.files.join(", "))}` : "";
+  const meta = {
+    event_id: event.key,
+    kind: event.type,
+    from: event.from,
+    task_id: event.taskId,
+    reply_to: event.messageId,
+    thread_id: event.threadId,
+    expects_reply: event.expectsReply === undefined ? undefined : String(event.expectsReply),
+  };
+  const known = Object.entries(meta).filter((e): e is [string, string] => e[1] !== undefined);
+  return {
+    content: text + files.slice(0, MAX_META),
+    meta: Object.fromEntries(known.map(([key, value]) => [key, plain(value)])),
+  };
+}
+
+export class Channel {
+  private readonly members: ReadonlySet<string> | undefined;
+  private readonly now: () => number;
+  /** Claude has answered something it can only know from here. */
+  private proven = false;
+  private hearing = true;
+  /** Delivered, and still unread as far as the server knows. */
+  private unread: string[] = [];
+  /** Everything Claude could prove itself with. */
+  private readonly brought = { tasks: new Set<string>(), messages: new Set<string>() };
+  /** Offers to this agent by name, and when they were made. */
+  private readonly unanswered = new Map<string, number>();
+
+  constructor(private readonly opts: ChannelOptions) {
+    this.now = opts.now ?? Date.now;
+    this.members = opts.members && new Set(opts.members.map(personOf));
+  }
+
+  private mayWake(from: string): boolean {
+    const person = personOf(from);
+    if (!this.members || ALWAYS.includes(person)) return true;
+    return this.members.has(person) || person === personOf(this.opts.self);
+  }
+
+  /** Throws when the notification can't be sent, so that the event isn't counted as seen. */
+  async deliver(event: TowerEvent): Promise<void> {
+    if (!this.mayWake(event.from)) {
+      this.opts.log(
+        `Tower: not shown to Claude, because ${event.from} isn't under "members:" in ` +
+          `.tower/policy.yaml. It is on the board.`,
+      );
+      return;
+    }
+    await this.opts.notify(toNote(event));
+    if (event.messageId) this.brought.messages.add(event.messageId);
+    if (event.taskId && event.type === "task_offered") {
+      this.brought.tasks.add(event.taskId);
+      if (event.to !== "*") this.unanswered.set(event.taskId, this.now());
+    }
+    const id = event.messageId ?? event.taskId; // a task has the id of its message
+    if (id) this.unread = [...this.unread, id];
+    if (this.proven) await this.markRead();
+  }
+
+  /** Claude is calling a tool. */
+  async called(tool: string, args: Record<string, unknown>): Promise<void> {
+    if (!this.proves(tool, args)) return;
+    this.proven = true;
+    this.hearing = true;
+    this.unanswered.clear();
+    await this.markRead();
+  }
+
+  private proves(tool: string, { taskId, replyTo }: Record<string, unknown>): boolean {
+    if (tool === "send_message") {
+      return typeof replyTo === "string" && this.brought.messages.has(replyTo);
+    }
+    if (tool !== "accept_task" || typeof taskId !== "string" || taskId === "") return false;
+    return [...this.brought.tasks].some((id) => id.startsWith(taskId)); // or its first 8
+  }
+
+  /** What to tell the server about this window. "Listening" gives it first call on tasks,
+   * so it is taken back when an offer meant for it goes unanswered. Events still come. */
+  mode(): "listening" | "interactive" {
+    const overdue = [...this.unanswered.values()].some((at) => this.now() - at > ANSWER_MS);
+    if (overdue && this.hearing) {
+      this.hearing = false;
+      this.opts.log(
+        `Tower: Claude hasn't reacted to a task sent to it, so this window may not be hearing ` +
+          `Tower. Was it opened with "tower start"?`,
+      );
+    }
+    return this.hearing ? "listening" : "interactive";
+  }
+
+  private async markRead(): Promise<void> {
+    const ids = this.unread;
+    if (ids.length === 0) return;
+    this.unread = [];
+    try {
+      await this.opts.markRead(ids);
+    } catch (err) {
+      this.unread = [...ids, ...this.unread]; // with the next one
+      this.opts.log(`Tower: could not mark messages as read — ${String(err)}`);
+    }
+  }
+}

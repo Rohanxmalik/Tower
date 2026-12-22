@@ -60,7 +60,18 @@ export function buildService(cwd: string, opts: BuildOptions = {}): TowerService
     return new TowerService({ store: new TowerStore(), policy });
   }
   mkdirSync(towerDir(cwd), { recursive: true });
-  return new TowerService({ store: new TowerStore({ path: dbPath(cwd) }), policy });
+  const sessionFirstMs = envMs(process.env.TOWER_SESSION_FIRST_MS);
+  const store = new TowerStore({
+    path: dbPath(cwd),
+    ...(sessionFirstMs !== undefined ? { sessionFirstMs } : {}),
+  });
+  return new TowerService({ store, policy });
+}
+
+/** A duration from the environment; anything that isn't one is ignored. */
+function envMs(value: string | undefined): number | undefined {
+  const ms = Number(value);
+  return value?.trim() && Number.isFinite(ms) && ms >= 0 ? ms : undefined;
 }
 
 export const EXAMPLE_POLICY = `# Tower policy — declare your modules so the sequencer can order agent work safely.

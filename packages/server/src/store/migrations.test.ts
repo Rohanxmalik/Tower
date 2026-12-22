@@ -157,6 +157,7 @@ describe("a real 0.12.1 database file upgrades in place", () => {
       `const { parentPort, workerData } = require("node:worker_threads");
        const { DatabaseSync } = require("node:sqlite");
        const db = new DatabaseSync(workerData);
+       db.exec("PRAGMA busy_timeout = 5000"); // as every Tower process has
        db.exec("BEGIN IMMEDIATE; ALTER TABLE tasks ADD COLUMN leaseUntil INTEGER");
        parentPort.postMessage("altered");
        setTimeout(() => { db.exec("COMMIT"); db.close(); }, 300);`,

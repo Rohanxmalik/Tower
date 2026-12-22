@@ -13,22 +13,21 @@ import type {
   ConflictKind,
   Severity,
   Decision,
-  ApprovalState,
   DelegatedTask,
   ListClaimsInput,
   GetDecisionsInput,
   Message,
   MessageKind,
   SymbolRef,
-  TaskStatus,
   Worker,
-  AcceptFailure,
 } from "@tower/shared";
 import { normalizeRepoUrl, resolveRepoKey } from "@tower/shared";
 import { releaseNotice, type ReleaseKind } from "../engine/notices.js";
 import { migrate } from "./migrations.js";
-import { repoFilter, type RepoScope } from "./scope.js";
+import { addressedTo, repoFilter, type RepoScope, type SqlValue } from "./scope.js";
 import { SessionStore } from "./sessions.js";
+import { TaskStore, type AcceptResult, type TaskOutcome } from "./tasks.js";
+import { transaction } from "./tx.js";
 
 export type { RepoScope } from "./scope.js";
 
@@ -48,6 +47,8 @@ export interface StoreOptions {
   now?: () => number;
   /** Claim TTL in ms. */
   ttlMs?: number;
+  /** How long a worker leaves a new task to the person's open session. */
+  sessionFirstMs?: number;
 }
 
 export interface NewClaim {
@@ -119,44 +120,6 @@ function rowToMessage(r: MessageRow): Message {
   };
 }
 
-interface TaskRow {
-  id: string;
-  repo: string;
-  fromAgentId: string;
-  toAgentId: string;
-  body: string;
-  status: string;
-  assigneeAgentId: string | null;
-  approval: string | null;
-  size: string | null;
-  commitSha: string | null;
-  prUrl: string | null;
-  result: string | null;
-  filesChanged: number | null;
-  createdAt: number;
-  updatedAt: number;
-}
-
-function rowToTask(r: TaskRow): DelegatedTask {
-  return {
-    id: r.id,
-    repo: r.repo,
-    fromAgentId: r.fromAgentId,
-    toAgentId: r.toAgentId,
-    body: r.body,
-    status: r.status as TaskStatus,
-    ...(r.assigneeAgentId != null ? { assigneeAgentId: r.assigneeAgentId } : {}),
-    ...(r.approval != null ? { approval: r.approval as ApprovalState } : {}),
-    ...(r.size != null ? { size: r.size as DelegatedTask["size"] } : {}),
-    ...(r.commitSha != null ? { commitSha: r.commitSha } : {}),
-    ...(r.prUrl != null ? { prUrl: r.prUrl } : {}),
-    ...(r.result != null ? { result: r.result } : {}),
-    ...(r.filesChanged != null ? { filesChanged: r.filesChanged } : {}),
-    createdAt: r.createdAt,
-    updatedAt: r.updatedAt,
-  };
-}
-
 interface DecisionRow {
   id: string;
   title: string;
@@ -208,6 +171,7 @@ function rowToDecision(r: DecisionRow): Decision {
 export class TowerStore {
   /** Who is running, and who belongs to each repo. */
   readonly sessions: SessionStore;
+  readonly tasks: TaskStore;
   private readonly db: DatabaseSyncType;
   private readonly now: () => number;
   private readonly ttlMs: number;
@@ -226,6 +190,7 @@ export class TowerStore {
     );
     migrate(this.db);
     this.sessions = new SessionStore(this.db, this.now);
+    this.tasks = new TaskStore(this.db, this.now, opts.sessionFirstMs);
   }
 
   // -- claims ---------------------------------------------------------------
@@ -550,10 +515,11 @@ export class TowerStore {
    */
   unreadCount(agentId: string, scope?: RepoScope, sessionId?: string): number {
     const repo = scope ? repoFilter(scope) : { sql: "1", params: [] };
+    const mine = addressedTo(agentId, "m.toAgentId");
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS n FROM messages m
-         WHERE m.fromAgentId != ? AND (m.toAgentId = ? OR m.toAgentId = '*')
+         WHERE m.fromAgentId != ? AND ${mine.sql}
            AND (m.toSessionId IS NULL OR ? IS NULL OR m.toSessionId = ?)
            AND NOT EXISTS (
              SELECT 1 FROM message_reads r WHERE r.messageId = m.id AND r.agentId = ?
@@ -562,7 +528,7 @@ export class TowerStore {
       )
       .get(
         agentId,
-        agentId,
+        ...mine.params,
         sessionId ?? null,
         sessionId ?? null,
         agentId,
@@ -586,8 +552,9 @@ export class TowerStore {
     sessionId?: string | undefined;
   }): Message[] {
     const unreadOnly = filter.unreadOnly ?? true;
-    const clauses = [`fromAgentId != ?`, `(toAgentId = ? OR toAgentId = '*')`];
-    const params: (string | number)[] = [filter.agentId, filter.agentId];
+    const mine = addressedTo(filter.agentId);
+    const clauses = ["fromAgentId != ?", mine.sql];
+    const params: SqlValue[] = [filter.agentId, ...mine.params];
     if (filter.sessionId) {
       clauses.push("(toSessionId IS NULL OR toSessionId = ?)");
       params.push(filter.sessionId);
@@ -630,199 +597,39 @@ export class TowerStore {
     return rows.map(rowToMessage);
   }
 
-  // -- delegated tasks (lifecycle: open → accepted → done | failed) ----------
+  // -- delegated tasks: the rules are in tasks.ts --------------------------------
 
-  createTask(input: {
-    id: string;
-    repo: string;
-    repoId?: string;
-    projectId?: string;
-    fromAgentId: string;
-    toAgentId: string;
-    body: string;
-    size?: DelegatedTask["size"];
-  }): DelegatedTask {
-    const now = this.now();
-    this.db
-      .prepare(
-        `INSERT INTO tasks (id,repo,repoKey,fromAgentId,toAgentId,body,status,assigneeAgentId,approval,size,commitSha,prUrl,result,createdAt,updatedAt)
-         VALUES (?,?,?,?,?,?,'open',NULL,NULL,?,NULL,NULL,NULL,?,?)`,
-      )
-      .run(
-        input.id,
-        input.repo,
-        resolveRepoKey(input.repoId, input.repo, input.projectId),
-        input.fromAgentId,
-        input.toAgentId,
-        input.body,
-        input.size ?? null,
-        now,
-        now,
-      );
-    return this.getTask(input.id)!;
-  }
-
-  /** The partition a task was filed under, so notices about it can be filed there too. */
-  taskRepoKey(id: string): string | undefined {
-    const row = this.db.prepare(`SELECT repoKey FROM tasks WHERE id = ?`).get(id) as unknown as
-      { repoKey: string | null } | undefined;
-    return row?.repoKey ?? undefined;
+  createTask(input: Parameters<TaskStore["create"]>[0]): DelegatedTask {
+    return this.tasks.create(input);
   }
 
   getTask(id: string): DelegatedTask | undefined {
-    const row = this.db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(id) as unknown as
-      TaskRow | undefined;
-    return row ? rowToTask(row) : undefined;
+    return this.tasks.get(id);
   }
 
-  /** First accept wins: only an `open` task can be accepted, atomically. A task that
-   * was parked for approval can only be accepted once approved — so a human's Reject
-   * (or a still-pending gate) holds even against `--auto` workers on the same inbox. */
-  /**
-   * Resolve a task id, accepting a unique **prefix** — the CLI and board both print ids
-   * truncated to 8 characters, so an agent copying what it sees should not get
-   * `not_found`. Ambiguous prefixes resolve to nothing rather than guessing.
-   */
-  resolveTaskId(idOrPrefix: string): string | undefined {
-    const exact = this.db
-      .prepare(`SELECT id FROM tasks WHERE id = ?`)
-      .get(idOrPrefix) as unknown as { id: string } | undefined;
-    if (exact) return exact.id;
-    // Not LIKE: `%` or `_` in a caller's id would match tasks it never named.
-    const matches = this.db
-      .prepare(`SELECT id FROM tasks WHERE substr(id, 1, length(?)) = ? LIMIT 2`)
-      .all(idOrPrefix, idOrPrefix) as unknown as { id: string }[];
-    return matches.length === 1 ? matches[0]!.id : undefined;
+  acceptTask(id: string, agentId: string): AcceptResult {
+    return this.tasks.accept(id, { agentId });
   }
 
-  /**
-   * First-accept-wins, atomically. Returns why it failed rather than a bare `false`:
-   * "already taken by someone else" is the *normal* outcome of a broadcast and must be
-   * distinguishable from a bad id (TWR-10).
-   */
-  acceptTask(id: string, agentId: string): { ok: boolean; reason?: AcceptFailure } {
-    const resolved = this.resolveTaskId(id);
-    if (!resolved) return { ok: false, reason: "not_found" };
-    const res = this.db
-      .prepare(
-        `UPDATE tasks SET status = 'accepted', assigneeAgentId = ?, updatedAt = ?
-         WHERE id = ? AND status = 'open' AND (approval IS NULL OR approval = 'approved')`,
-      )
-      .run(agentId, this.now(), resolved);
-    if (Number(res.changes) > 0) return { ok: true };
-
-    // The update matched nothing — say which of the three reasons it was.
-    const row = this.db
-      .prepare(`SELECT status, approval FROM tasks WHERE id = ?`)
-      .get(resolved) as unknown as { status: string; approval: string | null } | undefined;
-    if (!row) return { ok: false, reason: "not_found" };
-    if (row.approval === "pending") return { ok: false, reason: "awaiting_approval" };
-    if (row.approval === "rejected") return { ok: false, reason: "rejected" };
-    return { ok: false, reason: "already_accepted" };
-  }
-
-  /** Park an open task for human approval (remote-approve worker mode). Only an
-   * ungated task can be parked — re-parking must never reset a human's decision. */
   requestApproval(id: string, agentId: string): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE tasks SET approval = 'pending', assigneeAgentId = ?, updatedAt = ?
-         WHERE id = ? AND status = 'open' AND approval IS NULL`,
-      )
-      .run(agentId, this.now(), this.resolveTaskId(id) ?? id);
-    return Number(res.changes) > 0;
+    return this.tasks.requestApproval(id, { agentId });
   }
 
-  /** A human approves or rejects a pending task (from the board / mobile).
-   * Reject is terminal: the task is marked failed so no worker mode ever runs it
-   * and the 7-day pruner can age it out. */
   resolveApproval(id: string, approved: boolean): boolean {
-    const resolved = this.resolveTaskId(id) ?? id;
-    const res = approved
-      ? this.db
-          .prepare(
-            `UPDATE tasks SET approval = 'approved', updatedAt = ? WHERE id = ? AND approval = 'pending'`,
-          )
-          .run(this.now(), resolved)
-      : this.db
-          .prepare(
-            `UPDATE tasks SET approval = 'rejected', status = 'failed',
-               result = 'rejected by a human on the board', updatedAt = ?
-             WHERE id = ? AND approval = 'pending'`,
-          )
-          .run(this.now(), resolved);
-    return Number(res.changes) > 0;
+    return this.tasks.resolveApproval(id, approved);
   }
 
-  /** Only the assignee can finish its accepted task. */
-  completeTask(
-    id: string,
-    agentId: string,
-    outcome: {
-      success: boolean;
-      result: string;
-      commitSha?: string;
-      prUrl?: string;
-      filesChanged?: number;
-    },
-  ): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE tasks SET status = ?, result = ?, commitSha = ?, prUrl = ?, filesChanged = ?, updatedAt = ?
-         WHERE id = ? AND status = 'accepted' AND assigneeAgentId = ?`,
-      )
-      .run(
-        outcome.success ? "done" : "failed",
-        outcome.result,
-        outcome.commitSha ?? null,
-        outcome.prUrl ?? null,
-        outcome.filesChanged ?? null,
-        this.now(),
-        this.resolveTaskId(id) ?? id,
-        agentId,
-      );
-    return Number(res.changes) > 0;
+  completeTask(id: string, agentId: string, outcome: TaskOutcome): boolean {
+    return this.tasks.complete(id, agentId, outcome);
   }
 
-  listTasks(
-    filter: {
-      repo?: string;
-      repoId?: string;
-      projectId?: string;
-      status?: TaskStatus;
-      /** Tasks addressed to this agent, including "*" broadcasts. */
-      forAgentId?: string;
-      assigneeAgentId?: string;
-      /** Cap the result set (newest first) — the board uses this. */
-      limit?: number;
-    } = {},
-  ): DelegatedTask[] {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
-    if (filter.repo) {
-      const repo = repoFilter({ ...filter, repo: filter.repo });
-      clauses.push(repo.sql);
-      params.push(...repo.params);
-    }
-    if (filter.status) {
-      clauses.push("status = ?");
-      params.push(filter.status);
-    }
-    if (filter.forAgentId) {
-      clauses.push("(toAgentId = ? OR toAgentId = '*')");
-      params.push(filter.forAgentId);
-    }
-    if (filter.assigneeAgentId) {
-      clauses.push("assigneeAgentId = ?");
-      params.push(filter.assigneeAgentId);
-    }
-    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    const limitSql = filter.limit != null ? ` LIMIT ?` : "";
-    if (filter.limit != null) params.push(filter.limit);
-    const rows = this.db
-      .prepare(`SELECT * FROM tasks ${where} ORDER BY createdAt DESC${limitSql}`)
-      .all(...params) as unknown as TaskRow[];
-    return rows.map(rowToTask);
+  listTasks(filter: Parameters<TaskStore["list"]>[0] = {}): DelegatedTask[] {
+    return this.tasks.list(filter);
+  }
+
+  /** Several writes that must all happen, or none. */
+  transaction<T>(fn: () => T): T {
+    return transaction(this.db, fn);
   }
 
   // -- worker presence ------------------------------------------------------

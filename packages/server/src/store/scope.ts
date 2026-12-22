@@ -1,4 +1,12 @@
-import { normalizeRepoUrl, resolveRepoKey } from "@tower/shared";
+import { normalizeRepoUrl, parseAddress, resolveRepoKey } from "@tower/shared";
+
+export type SqlValue = string | number | null;
+
+/** A condition and the values for its placeholders, in order. */
+export interface SqlPart {
+  sql: string;
+  params: SqlValue[];
+}
 
 /** Identity every repo-scoped write carries, resolved through `resolveRepoKey`. */
 export interface RepoScope {
@@ -17,10 +25,23 @@ export interface RepoScope {
  * unless the caller has no identity and can only recognise a row by its label. Claims
  * are not read through this.
  */
-export function repoFilter(scope: RepoScope): { sql: string; params: string[] } {
+export function repoFilter(scope: RepoScope): SqlPart {
   const key = resolveRepoKey(scope.repoId, scope.repo, scope.projectId);
   const label = normalizeRepoUrl(scope.repo);
   return scope.repoId?.trim() || scope.projectId?.trim()
     ? { sql: "repoKey IN (?, ?)", params: [key, label] }
     : { sql: "(repoKey IN (?, ?) OR norm_repo(repo) = ?)", params: [key, label, label] };
+}
+
+/**
+ * Is this row meant for the agent? The same rule as `isAddressedTo`, as SQL: everyone, the
+ * agent itself, its person, or a name it used before 0.13. Free-form ids match exactly.
+ */
+export function addressedTo(agentId: string, column = "toAgentId"): SqlPart {
+  const address = parseAddress(agentId);
+  return {
+    sql: `(${column} = '*' OR ${column} = ? OR lower(${column}) IN (?, ?)
+           OR ${column} IN (SELECT legacyId FROM sessions WHERE agentId = ?))`,
+    params: [agentId, address && agentId.toLowerCase(), address && address.person, agentId],
+  };
 }

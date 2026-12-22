@@ -111,9 +111,9 @@ describe("short task ids", () => {
 describe("task id prefixes", () => {
   it("treats % and _ as ordinary characters", () => {
     const id = send();
-    expect(svc.store.resolveTaskId("%")).toBeUndefined();
-    expect(svc.store.resolveTaskId("_".repeat(8))).toBeUndefined();
-    expect(svc.store.resolveTaskId(id.slice(0, 8))).toBe(id);
+    expect(svc.store.tasks.resolveId("%")).toBeUndefined();
+    expect(svc.store.tasks.resolveId("_".repeat(8))).toBeUndefined();
+    expect(svc.store.tasks.resolveId(id.slice(0, 8))).toBe(id);
   });
 });
 
@@ -161,6 +161,7 @@ describe("two processes on one database", () => {
       `const { parentPort, workerData } = require("node:worker_threads");
        const { DatabaseSync } = require("node:sqlite");
        const db = new DatabaseSync(workerData);
+       db.exec("PRAGMA busy_timeout = 5000"); // as every Tower process has
        db.exec("BEGIN EXCLUSIVE");
        parentPort.postMessage("locked");
        setTimeout(() => { db.exec("COMMIT"); db.close(); }, 400);`,

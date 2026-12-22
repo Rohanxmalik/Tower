@@ -487,6 +487,8 @@ export type CreateTaskInput = z.infer<typeof CreateTaskInput>;
 export const RequestApprovalInput = z.object({
   taskId: z.string().min(1),
   agentId: z.string().min(1),
+  sessionId: actorFields.sessionId,
+  mode: SessionMode.optional(),
 });
 export type RequestApprovalInput = z.infer<typeof RequestApprovalInput>;
 

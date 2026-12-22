@@ -85,6 +85,9 @@ class AuthThrottle {
   }
 }
 
+/** How often the server looks for agents that went quiet. */
+const SWEEP_INTERVAL_MS = 5_000;
+
 /** Per-IP cap on authenticated writes (task/rule creation, push subscribe) — a token
  * holder can't flood the DB or spam workers by scripting the board endpoints. */
 const MAX_WRITES_PER_WINDOW = 30;
@@ -126,6 +129,8 @@ export interface HttpOptions {
   /** Optional bearer token; when set, requests must send `Authorization: Bearer <token>`. */
   token?: string;
   host?: string;
+  /** How often to look for agents that went quiet. Tests shorten it. */
+  sweepMs?: number;
 }
 
 /**
@@ -320,6 +325,18 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
       writes.sweep();
     }, 5 * 60_000);
     sweeper.unref();
-    httpServer.on("close", () => clearInterval(sweeper));
+    // A crashed editor tells nobody: its claims and tasks are found by looking.
+    const reclaim = setInterval(() => {
+      try {
+        service.sweep();
+      } catch (err) {
+        process.stderr.write(`Tower: could not reclaim lapsed work — ${String(err)}\n`);
+      }
+    }, opts.sweepMs ?? SWEEP_INTERVAL_MS);
+    reclaim.unref();
+    httpServer.on("close", () => {
+      clearInterval(sweeper);
+      clearInterval(reclaim);
+    });
   });
 }

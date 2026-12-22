@@ -264,10 +264,12 @@ describe("who is here", () => {
   it("forgets sessions after the retention window, and keeps members", () => {
     beat({});
     beat({ agentId: "claude-1111aaaa", sessionId: "old-hook" }); // one per editor start
+    beat({ agentId: "claude-frontend", sessionId: "named" }); // chosen by a person
     clock.t += 8 * DAY;
     svc.store.prune();
     expect(svc.store.sessions.list(30 * DAY)).toEqual([]);
     expect(svc.store.sessions.isMember(repo, "bob/claude")).toBe(true);
     expect(svc.store.sessions.isMember(repo, "claude-1111aaaa")).toBe(false);
+    expect(svc.store.sessions.isMember(repo, "claude-frontend")).toBe(true);
   });
 });

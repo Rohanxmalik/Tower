@@ -9,6 +9,13 @@
  *
  * Tests must never depend on, or reach, the machine's ambient configuration.
  */
-const AMBIENT = ["TOWER_URL", "TOWER_TOKEN", "TOWER_AGENT"] as const;
+const AMBIENT = [
+  "TOWER_URL",
+  "TOWER_PROXY_URL",
+  "TOWER_TOKEN",
+  "TOWER_AGENT",
+  "TOWER_USER",
+  "TOWER_SESSION_FIRST_MS",
+] as const;
 
 for (const key of AMBIENT) delete process.env[key];

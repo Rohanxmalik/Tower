@@ -132,6 +132,19 @@ export class SessionStore {
       .all(this.now() - windowMs) as unknown as Session[];
   }
 
+  /** Sessions on one repo seen within `windowMs`. */
+  on(scope: RepoScope, windowMs: number): Session[] {
+    const key = resolveRepoKey(scope.repoId, scope.repo, scope.projectId);
+    const label = normalizeRepoUrl(scope.repo);
+    return this.list(windowMs).filter(
+      (s) =>
+        s.repoKey === key ||
+        s.repoKey === label ||
+        // A caller that knows only the name recognises a session by its name.
+        (key === label && s.repoLabel === label),
+    );
+  }
+
   /** Running an agent on a repo is what makes its person known there. Known by the repo's
    * id and by its name, because a message may be filed under either. */
   join(scope: RepoScope, agentId: string): void {
@@ -160,7 +173,8 @@ export class SessionStore {
    * start each, and would otherwise pile up for ever. */
   prune(cutoff: number): void {
     this.db.prepare(`DELETE FROM sessions WHERE lastSeen < ?`).run(cutoff);
-    const hookName = "GLOB 'claude-????????'";
+    // Eight hex digits, so a name somebody chose, like claude-frontend, is left alone.
+    const hookName = `GLOB 'claude-${"[0-9a-f]".repeat(8)}'`;
     this.db.prepare(`DELETE FROM members WHERE person ${hookName} AND joinedAt < ?`).run(cutoff);
     this.db.prepare(`DELETE FROM workers WHERE agentId ${hookName} AND lastSeen < ?`).run(cutoff);
   }

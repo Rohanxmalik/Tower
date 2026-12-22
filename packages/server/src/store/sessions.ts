@@ -132,17 +132,27 @@ export class SessionStore {
       .all(this.now() - windowMs) as unknown as Session[];
   }
 
-  /** Sessions on one repo seen within `windowMs`. */
-  on(scope: RepoScope, windowMs: number): Session[] {
-    const key = resolveRepoKey(scope.repoId, scope.repo, scope.projectId);
-    const label = normalizeRepoUrl(scope.repo);
+  /** Sessions seen within `windowMs` on the repo a row is filed under: by its key, or by
+   * its name when one side knows no more than that. Same rule as SAME_REPO in tasks.ts. */
+  near(repoKey: string, repo: string, windowMs: number): Session[] {
+    const label = normalizeRepoUrl(repo);
     return this.list(windowMs).filter(
-      (s) =>
-        s.repoKey === key ||
-        s.repoKey === label ||
-        // A caller that knows only the name recognises a session by its name.
-        (key === label && s.repoLabel === label),
+      (s) => s.repoKey === repoKey || s.repoLabel === repoKey || s.repoKey === label,
     );
+  }
+
+  /** Has anyone by this name ever been here? For catching a typo, so it errs on yes. */
+  anyoneCalled(to: string, scope: RepoScope): boolean {
+    const name = to.toLowerCase();
+    const key = resolveRepoKey(scope.repoId, scope.repo, scope.projectId);
+    const found = this.db
+      .prepare(
+        `SELECT 1 FROM members WHERE lower(person) = ? AND repoKey IN (?, ?)
+         UNION ALL SELECT 1 FROM sessions WHERE lower(agentId) = ? OR lower(legacyId) = ?
+         UNION ALL SELECT 1 FROM workers WHERE lower(agentId) = ? LIMIT 1`,
+      )
+      .get(name, key, normalizeRepoUrl(scope.repo), name, name, name);
+    return found !== undefined;
   }
 
   /** Running an agent on a repo is what makes its person known there. Known by the repo's

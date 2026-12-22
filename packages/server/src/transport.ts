@@ -17,6 +17,7 @@ import { createStreamHub, type StreamOptions } from "./stream.js";
 import { BOARD_HTML, BOARD_SW_JS } from "./board.js";
 import { ensureVapidKeys, sendApprovalPush, sendTaskDonePush } from "./push.js";
 import { TowerService } from "./service.js";
+import { startUpkeep } from "./upkeep.js";
 
 /** Constant-time string comparison; length mismatch still compares a full buffer. */
 function safeEqual(a: string, b: string): boolean {
@@ -86,11 +87,6 @@ class AuthThrottle {
   }
 }
 
-/** How often the server looks for agents that went quiet. */
-const SWEEP_INTERVAL_MS = 5_000;
-/** How often to look for events written by another process: a CLI beside a local server. */
-const WATCH_INTERVAL_MS = 1_000;
-
 /** Per-IP cap on authenticated writes (task/rule creation, push subscribe) — a token
  * holder can't flood the DB or spam workers by scripting the board endpoints. */
 const MAX_WRITES_PER_WINDOW = 30;
@@ -119,6 +115,7 @@ class WriteLimiter {
 /** Connect a Tower MCP server to stdio (local single-machine use). */
 export async function startStdio(service: TowerService): Promise<void> {
   await connectStdio(buildMcpServer(service));
+  startUpkeep(service); // until the editor closes this process
 }
 
 /** Connect an already-built MCP server to stdio — used by the remote proxy. */
@@ -333,26 +330,12 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
       writes.sweep();
     }, 5 * 60_000);
     sweeper.unref();
-    // A crashed editor tells nobody: its claims and tasks are found by looking.
-    const reclaim = setInterval(() => {
-      try {
-        service.sweep();
-      } catch (err) {
-        process.stderr.write(`Tower: could not reclaim lapsed work — ${String(err)}\n`);
-      }
-    }, opts.sweepMs ?? SWEEP_INTERVAL_MS);
-    reclaim.unref();
-    const watch = setInterval(() => {
-      service.store.events.announce();
-    }, opts.sweepMs ?? WATCH_INTERVAL_MS);
-    watch.unref();
-    httpServer.on("close", () => {
-      for (const timer of [sweeper, reclaim, watch]) clearInterval(timer);
-    });
+    const stopUpkeep = startUpkeep(service, opts.sweepMs);
+    httpServer.on("close", () => clearInterval(sweeper));
     // close() waits for every connection to end, and a stream only ends when told to.
     const close = httpServer.close.bind(httpServer);
     httpServer.close = (done) => {
-      for (const timer of [reclaim, watch]) clearInterval(timer);
+      stopUpkeep();
       streams.closeAll();
       return close(done);
     };

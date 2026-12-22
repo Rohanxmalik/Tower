@@ -72,8 +72,7 @@ export const RECENT_INTENT_MS = 6 * 60 * 60 * 1000;
  * how the code currently hangs together. */
 export const DEPENDENCY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 import { TowerStore } from "./store/sqlite.js";
-import { SESSION_LIVE_MS, type Lapse, type TaskOutcome } from "./store/tasks.js";
-import { worsePlaced } from "./engine/routing.js";
+import { Delegation } from "./delegation.js";
 import {
   claimRepoKey,
   detectCollisions,
@@ -120,10 +119,15 @@ export interface TowerServiceOptions {
 export class TowerService {
   readonly store: TowerStore;
   private policy: Policy;
+  private readonly delegation: Delegation;
 
   constructor(opts: TowerServiceOptions = {}) {
     this.store = opts.store ?? new TowerStore();
     this.policy = opts.policy ?? EMPTY_POLICY;
+    this.delegation = new Delegation(this.store, {
+      finished: (task) => this.onTaskCompleted?.(task),
+      needsApproval: (task) => this.onApprovalRequested?.(task),
+    });
   }
 
   setPolicy(policy: Policy): void {
@@ -139,6 +143,7 @@ export class TowerService {
    * recorded so the board can show who did.
    */
   claimIntent(input: ClaimIntentInput): ClaimIntentOutput {
+    this.heardFrom(input.sessionId);
     const repoKey = resolveRepoKey(input.repoId, input.repo, input.projectId);
     const active = this.store.activeClaims(repoKey);
     const scope = {
@@ -281,6 +286,7 @@ export class TowerService {
    * ever fires. One call per task, at the moment the agent decides what to do.
    */
   proposeIntent(input: ProposeIntentInput): ProposeIntentOutput {
+    this.heardFrom(input.sessionId);
     const repoKey = resolveRepoKey(input.repoId, input.repo, input.projectId);
     const cutoff = Date.now() - RECENT_INTENT_MS;
     const candidates = this.store
@@ -329,6 +335,7 @@ export class TowerService {
   }
 
   checkCollision(input: CheckCollisionInput): CheckCollisionOutput {
+    this.heardFrom(input.sessionId);
     const active = this.store.activeClaims(
       resolveRepoKey(input.repoId, input.repo, input.projectId),
     );
@@ -356,6 +363,7 @@ export class TowerService {
   /** Record what an agent read, so its next claim carries a read set it never had to
    * remember. Fed by the PostToolUse hook watching Read. */
   recordReads(input: RecordReadsInput): RecordReadsOutput {
+    this.heardFrom(input.sessionId);
     const repoKey = resolveRepoKey(input.repoId, input.repo, input.projectId);
     const named = input.reads.filter((r) => r.symbol !== "");
     this.store.recordReads(input, repoKey, named);
@@ -390,6 +398,7 @@ export class TowerService {
   heartbeat(input: HeartbeatInput): HeartbeatOutput {
     const beat = { ...this.store.heartbeat(input.claimId), invalidations: [] as Conflict[] };
     const claim = this.store.getClaim(input.claimId);
+    this.heardFrom(claim?.sessionId);
     if (!beat.ok || !claim || !claim.reads?.length) return beat;
 
     const repoKey = claimRepoKey(claim);
@@ -413,6 +422,7 @@ export class TowerService {
 
   completeClaim(input: CompleteClaimInput): CompleteClaimOutput {
     const before = this.store.getClaim(input.claimId);
+    this.heardFrom(before?.sessionId);
     const ok = this.store.completeClaim(input.claimId, input.commitSha);
     if (!ok || !before || !input.symbols?.length) return { ok, notified: 0 };
     return { ok, notified: this.announceLanded(before, input.symbols) };
@@ -464,6 +474,7 @@ export class TowerService {
   }
 
   releaseClaim(input: ReleaseClaimInput): OkOutput {
+    this.heardFrom(this.store.getClaim(input.claimId)?.sessionId);
     return { ok: this.store.releaseClaim(input.claimId) };
   }
 
@@ -505,7 +516,7 @@ export class TowerService {
     // A live heartbeat is proof the owner is alive, so its claims should not lapse
     // underneath it (TWR-11).
     this.store.touchClaimsFor(input.agentId, sessionId);
-    if (sessionId) this.store.tasks.renewLeases(sessionId);
+    this.heardFrom(sessionId);
     return { ok: true, ...(warning ? { warning } : {}) };
   }
 
@@ -517,45 +528,25 @@ export class TowerService {
     if (actor.sessionId) {
       this.store.forgetReads(actor.sessionId);
       this.store.sessions.end(actor.sessionId);
-      this.store.tasks.expireLeases(actor.sessionId);
-      this.reclaimLapsed({ tellHolder: false }); // it closed on purpose, nobody is there
+      this.delegation.sessionClosed(actor.sessionId);
     }
     return mine.length;
   }
 
   sendMessage(input: SendMessageInput): SendMessageOutput {
-    return this.store.transaction(() => {
-      const { id } = this.store.sendMessage(input);
-      // A task message is also a lifecycle object (same id) the worker can accept/complete.
-      if (input.kind === "task") {
-        this.store.createTask({ ...input, id });
-        if (input.toAgentId === "*" && input.files?.length) {
-          this.preferWellPlaced(id, input, input.files);
-        }
-        this.store.offerTask(id, { fromSessionId: input.sessionId });
-      }
-      return { id };
-    });
-  }
-
-  /** Give agents who could start on these files at once a head start on the others. */
-  private preferWellPlaced(taskId: string, input: SendMessageInput, files: string[]): void {
-    const around = this.store.sessions
-      .on(input, SESSION_LIVE_MS)
-      .filter((s) => s.agentId !== input.fromAgentId);
-    const active = this.store.activeClaims(
-      resolveRepoKey(input.repoId, input.repo, input.projectId),
-    );
-    this.store.tasks.hold(taskId, worsePlaced(files, around, active));
+    this.heardFrom(input.sessionId);
+    return this.delegation.send(input);
   }
 
   fetchMessages(input: FetchMessagesInput): FetchMessagesOutput {
+    this.heardFrom(input.sessionId);
     return { messages: this.store.fetchMessages(input) };
   }
 
   /** Read-only count of what's waiting for an agent: unread messages + open tasks
    * addressed to it (or "*"). Marks nothing read — this is the interactive nudge. */
   pending(input: PendingInput): PendingOutput {
+    this.heardFrom(input.sessionId);
     const { repo } = input;
     const unreadMessages = this.store.unreadCount(
       input.agentId,
@@ -572,79 +563,20 @@ export class TowerService {
     return { unreadMessages, openTasks };
   }
 
-  acceptTask({ taskId, ...caller }: AcceptTaskInput): AcceptTaskOutput {
-    const { ok, reason, retryAfterMs } = this.store.tasks.accept(taskId, caller);
-    if (!ok) {
-      return {
-        ok,
-        task: null,
-        ...(reason ? { reason } : {}),
-        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-      };
-    }
-    const id = this.store.tasks.resolveId(taskId) ?? taskId;
-    return { ok, task: this.store.getTask(id) ?? null };
+  acceptTask(input: AcceptTaskInput): AcceptTaskOutput {
+    this.heardFrom(input.sessionId);
+    return this.delegation.accept(input);
   }
 
-  /**
-   * Take back what silent agents were holding. Nothing calls Tower when an editor
-   * crashes, so this has to run on a timer: the server does it every few seconds.
-   */
+  /** Expire what has run out and give back what silent agents were holding. */
   sweep(): void {
     this.store.sweepExpired();
-    this.reclaimLapsed({ tellHolder: true });
-    if (!this.store.tasks.hasHoldsToRelease()) return;
-    // They were not even offered it while someone better placed had first call.
-    this.store.transaction(() => {
-      for (const { taskId, agentId } of this.store.tasks.releaseHolds()) {
-        this.store.offerTask(taskId, { toAgentId: agentId });
-      }
-    });
+    this.delegation.sweep();
   }
 
-  private reclaimLapsed({ tellHolder }: { tellHolder: boolean }): void {
-    if (!this.store.tasks.hasLapsed()) return;
-    const lapses = this.store.transaction(() => {
-      const taken = this.store.tasks.reclaimLapsed();
-      for (const lapse of taken) this.announceLapse(lapse, tellHolder);
-      return taken;
-    });
-    for (const { task } of lapses) if (task.status === "failed") this.onTaskCompleted?.(task);
-  }
-
-  private announceLapse({ task, repoKey, agentId, sessionId }: Lapse, tellHolder: boolean): void {
-    const about = {
-      fromAgentId: "tower",
-      repo: task.repo,
-      ...(repoKey ? { repoKey } : {}),
-      replyTo: task.id,
-    };
-    const title = task.body.slice(0, 120);
-    this.store.sendMessage({
-      ...about,
-      toAgentId: task.fromAgentId,
-      kind: "task_update",
-      body:
-        task.status === "failed"
-          ? `[FAILED] ${task.result} — ${title}`
-          : `[REOPENED] ${agentId} stopped responding, so this is open again — ${title}`,
-    });
-    if (task.status === "open") this.store.offerTask(task.id);
-    if (!tellHolder) return;
-    // A laptop that slept wakes up still believing the task is its own.
-    this.store.sendMessage({
-      ...about,
-      toAgentId: agentId,
-      toSessionId: sessionId,
-      kind: "message",
-      body:
-        `Tower didn't hear from you for a while, so this task was given back and someone ` +
-        `else may be on it. Stop working on it — ${title}`,
-    });
-  }
-
-  /** Any call from a session proves it is alive, so it keeps what it holds. */
-  touchSession(sessionId: string): void {
+  /** Any call from a session proves it is alive, so it keeps the tasks it holds. */
+  private heardFrom(sessionId: string | undefined): void {
+    if (!sessionId) return;
     this.store.sessions.touch(sessionId);
     this.store.tasks.renewLeases(sessionId);
   }
@@ -654,62 +586,8 @@ export class TowerService {
   onTaskCompleted?: (task: DelegatedTask) => void;
 
   completeTask(input: CompleteTaskInput): OkOutput {
-    const outcome: TaskOutcome = {
-      success: input.success,
-      result: input.result,
-      ...(input.commitSha ? { commitSha: input.commitSha } : {}),
-      ...(input.prUrl ? { prUrl: input.prUrl } : {}),
-      ...(input.filesChanged != null ? { filesChanged: input.filesChanged } : {}),
-    };
-    const done = this.store.transaction(() => {
-      if (!this.store.tasks.complete(input.taskId, input.agentId, outcome, input.sessionId)) {
-        return undefined;
-      }
-      const id = this.store.tasks.resolveId(input.taskId)!;
-      const task = this.store.getTask(id)!;
-      this.announceResult(task, input);
-      this.offerNext(task, input);
-      return task;
-    });
-    if (done) this.onTaskCompleted?.(done);
-    return { ok: done !== undefined };
-  }
-
-  /** Close the loop on the COMMS channel so the delegator hears the outcome. */
-  private announceResult(task: DelegatedTask, input: CompleteTaskInput): void {
-    const repoKey = this.store.tasks.repoKey(task.id);
-    // A "done" run that changed nothing isn't really a success — call it out so the
-    // delegator doesn't read a green update as "work landed".
-    const verdict = !input.success
-      ? "FAILED"
-      : input.filesChanged === 0
-        ? "done · no changes"
-        : "done";
-    const refs = [input.commitSha, input.prUrl].filter(Boolean).join(" · ");
-    const files =
-      input.filesChanged != null && input.filesChanged > 0
-        ? ` · ${input.filesChanged} file${input.filesChanged === 1 ? "" : "s"} changed`
-        : "";
-    this.store.sendMessage({
-      fromAgentId: input.agentId,
-      sessionId: input.sessionId,
-      toAgentId: task.fromAgentId,
-      repo: task.repo,
-      ...(repoKey ? { repoKey } : {}),
-      kind: "task_update",
-      body: `[${verdict}] ${input.result || task.body}${refs ? ` (${refs})` : ""}${files}`,
-      replyTo: task.id,
-    });
-  }
-
-  /** This agent has room again. It was not woken for broadcasts while it was busy, so
-   * offer it the one that has waited longest. */
-  private offerNext(finished: DelegatedTask, { agentId, sessionId }: CompleteTaskInput): void {
-    if (!sessionId) return;
-    const next = this.store.tasks
-      .openTo({ agentId, sessionId }, { repo: finished.repo })
-      .find((offer) => offer.to === "*");
-    if (next?.taskId) this.store.offerTask(next.taskId, { toAgentId: agentId });
+    this.heardFrom(input.sessionId);
+    return { ok: this.delegation.complete(input) };
   }
 
   listTasks(input: ListTasksInput): ListTasksOutput {
@@ -733,36 +611,13 @@ export class TowerService {
    * transport wires web push here so a phone buzzes without the board being open. */
   onApprovalRequested?: (task: DelegatedTask) => void;
 
-  requestApproval({ taskId, ...caller }: RequestApprovalInput): OkOutput {
-    const ok = this.store.tasks.requestApproval(taskId, caller);
-    if (ok) this.onApprovalRequested?.(this.store.getTask(this.store.tasks.resolveId(taskId)!)!);
-    return { ok };
+  requestApproval(input: RequestApprovalInput): OkOutput {
+    this.heardFrom(input.sessionId);
+    return { ok: this.delegation.requestApproval(input) };
   }
 
   resolveApproval(input: ResolveApprovalInput): OkOutput {
-    return this.store.transaction(() => {
-      const ok = this.store.resolveApproval(input.taskId, input.approved);
-      if (!ok) return { ok };
-      const id = this.store.tasks.resolveId(input.taskId)!;
-      if (input.approved) {
-        this.store.offerTask(id);
-        return { ok };
-      }
-      // Rejection is terminal (the store marks the task failed) — tell the delegator
-      // instead of leaving them waiting on a task that will never run.
-      const task = this.store.getTask(id)!;
-      const repoKey = this.store.tasks.repoKey(id);
-      this.store.sendMessage({
-        fromAgentId: task.assigneeAgentId ?? "board",
-        toAgentId: task.fromAgentId,
-        repo: task.repo,
-        ...(repoKey ? { repoKey } : {}),
-        kind: "task_update",
-        body: `[FAILED] rejected by a human on the board — ${task.body.slice(0, 120)}`,
-        replyTo: task.id,
-      });
-      return { ok };
-    });
+    return { ok: this.delegation.resolveApproval(input) };
   }
 
   nextTask(input: NextTaskInput): NextTaskOutput {

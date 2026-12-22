@@ -9,16 +9,21 @@ import { TowerStore } from "./store/sqlite.js";
 const repo = "github.com/acme/app";
 const repoId = "a".repeat(40);
 const SECOND = 1000;
+/** Long enough for a lease to run out and be noticed. */
+const LEASE_PLUS = 95 * SECOND;
 
 let clock: { t: number };
 let svc: TowerService;
+let known: Set<string>;
 beforeEach(() => {
   clock = { t: 1_000_000_000 };
+  known = new Set();
   svc = new TowerService({ store: new TowerStore({ now: () => clock.t }) });
 });
 
 /** An agent that is running: its session has been heard from. */
 function live(agentId: string, sessionId: string, mode: SessionMode, extra = {}): void {
+  known.add(sessionId);
   svc.heartbeatWorker({
     agentId,
     sessionId,
@@ -42,13 +47,26 @@ const send = (toAgentId: string, extra: Partial<SendMessageInput> = {}): string 
     ...extra,
   }).id;
 
-const accept = (taskId: string, agentId: string, sessionId?: string, mode?: SessionMode) =>
-  svc.acceptTask({
+/** Take a task. A session that hasn't been heard from introduces itself first, as every
+ * 0.13 client does; one without a session is a 0.12 client. */
+const accept = (taskId: string, agentId: string, sessionId?: string, mode?: SessionMode) => {
+  if (sessionId && !known.has(sessionId)) live(agentId, sessionId, mode ?? "interactive");
+  return svc.acceptTask({
     taskId,
     agentId,
     ...(sessionId ? { sessionId } : {}),
     ...(mode ? { mode } : {}),
   });
+};
+
+/** Time passes with Tower running: it looks for silent agents every five seconds. */
+function elapse(ms: number): void {
+  svc.sweep();
+  for (let left = ms; left > 0; left -= 5 * SECOND) {
+    clock.t += Math.min(left, 5 * SECOND);
+    svc.sweep();
+  }
+}
 
 const task = (id: string) => svc.store.getTask(id)!;
 const inbox = (agentId: string) => svc.fetchMessages({ agentId, unreadOnly: true }).messages;
@@ -126,13 +144,13 @@ describe("one winner", () => {
         kind: "task",
         body: `n${i}`,
       });
-      const tries = [
-        a!.acceptTask({ taskId: id, agentId: `bob${i}/claude`, sessionId: `b${i}` }),
-        b!.acceptTask({ taskId: id, agentId: `carol${i}/claude`, sessionId: `c${i}` }),
+      const asks = [
+        () => a!.acceptTask({ taskId: id, agentId: `bob${i}/claude` }),
+        () => b!.acceptTask({ taskId: id, agentId: `carol${i}/claude` }),
       ];
-      const ordered = i % 2 ? tries : [...tries].reverse();
-      expect(ordered.filter((r) => r.ok)).toHaveLength(1);
-      expect(ordered.find((r) => !r.ok)?.reason).toBe("already_accepted");
+      const [first, second] = i % 2 ? asks : [...asks].reverse();
+      expect(first!().ok).toBe(true);
+      expect(second!()).toMatchObject({ ok: false, reason: "already_accepted" });
     }
     a!.store.close();
     b!.store.close();
@@ -142,6 +160,8 @@ describe("one winner", () => {
     expect(accept(send("*"), "bob/claude", "b1").ok).toBe(true);
     const second = send("*");
     expect(accept(second, "bob/claude", "b1").reason).toBe("at_capacity");
+    // One agent, one cap: another window of it is no way round.
+    expect(accept(second, "bob/claude", "b2").reason).toBe("at_capacity");
     expect(accept(send("bob"), "bob/claude", "b1").ok).toBe(true);
     expect(
       svc.acceptTask({ taskId: second, agentId: "bob/claude", sessionId: "b1", maxConcurrent: 3 })
@@ -232,8 +252,7 @@ describe("leases", () => {
     const id = send("bob");
     accept(id, "bob/claude", "b1");
     expect(task(id)).toMatchObject({ leaseUntil: clock.t + LEASE, attempts: 1 });
-    clock.t += LEASE + 1;
-    svc.sweep();
+    elapse(LEASE + 5 * SECOND);
     svc.sweep();
     expect(task(id)).toMatchObject({ status: "open", attempts: 1 });
     expect(task(id).assigneeAgentId).toBeUndefined();
@@ -250,8 +269,7 @@ describe("leases", () => {
     const id = send("bob");
     for (let i = 0; i < 3; i++) {
       expect(accept(id, "bob/claude", `b${i}`).ok).toBe(true);
-      clock.t += LEASE + 1;
-      svc.sweep();
+      elapse(LEASE + 5 * SECOND);
     }
     expect(task(id).status).toBe("failed");
     expect(inbox("alice/claude").map((m) => m.body.slice(0, 8))).toEqual([
@@ -265,8 +283,7 @@ describe("leases", () => {
     const id = send("bob");
     accept(id, "bob");
     expect(task(id).leaseUntil).toBeUndefined();
-    clock.t += 24 * 60 * 60 * SECOND;
-    svc.sweep();
+    elapse(10 * 60 * SECOND);
     expect(task(id).status).toBe("accepted");
   });
 
@@ -275,12 +292,11 @@ describe("leases", () => {
     const theirs = send("bob");
     accept(mine, "bob/claude", "b1");
     accept(theirs, "bob/claude", "b2");
-    clock.t += 60 * SECOND;
+    elapse(60 * SECOND);
     live("bob/claude", "b1", "listening");
-    clock.t += 60 * SECOND;
-    svc.touchSession("b1");
-    clock.t += 60 * SECOND;
-    svc.sweep();
+    elapse(60 * SECOND);
+    svc.pending({ agentId: "bob/claude", sessionId: "b1" });
+    elapse(60 * SECOND);
     expect(task(mine).status).toBe("accepted");
     expect(task(theirs).status).toBe("open");
   });
@@ -288,8 +304,7 @@ describe("leases", () => {
   it("a session that lost its lease can't complete the task over the new holder", () => {
     const id = send("bob");
     accept(id, "bob/claude", "b1");
-    clock.t += LEASE + 1;
-    svc.sweep();
+    elapse(LEASE + 5 * SECOND);
     accept(id, "bob/claude", "b2");
     const done = (sessionId: string, result: string) =>
       svc.completeTask({ taskId: id, agentId: "bob/claude", sessionId, success: true, result }).ok;
@@ -302,8 +317,7 @@ describe("leases", () => {
     const id = send("bob");
     accept(id, "bob/claude", "b1");
     inbox("bob/claude"); // the task itself
-    clock.t += LEASE + 1;
-    svc.sweep();
+    elapse(LEASE + 5 * SECOND);
     const mail = (sessionId: string) =>
       svc.fetchMessages({ agentId: "bob/claude", sessionId, unreadOnly: true }).messages;
     expect(mail("b2")).toEqual([]);
@@ -313,7 +327,8 @@ describe("leases", () => {
   it("if telling alice fails, the task isn't quietly reopened either", () => {
     const id = send("bob");
     accept(id, "bob/claude", "b1");
-    clock.t += LEASE + 1;
+    elapse(LEASE);
+    clock.t += SECOND;
     const broken = vi.spyOn(svc.store, "sendMessage").mockImplementationOnce(() => {
       throw new Error("disk full");
     });
@@ -343,8 +358,7 @@ describe("leases", () => {
       success: true,
       result: "ok",
     });
-    clock.t += LEASE + 1;
-    svc.sweep();
+    elapse(LEASE + 5 * SECOND);
     expect(task(id).status).toBe("done");
     expect(task(id).leaseUntil).toBeUndefined();
   });
@@ -352,8 +366,7 @@ describe("leases", () => {
   it("files the news where a delegator with a projectId looks", () => {
     const id = send("bob", { projectId: "nimbus" });
     accept(id, "bob/claude", "b1");
-    clock.t += LEASE + 1;
-    svc.sweep();
+    elapse(LEASE + 5 * SECOND);
     const got = svc.fetchMessages({
       agentId: "alice/claude",
       repo,
@@ -408,5 +421,217 @@ describe("a broadcast that names files", () => {
 
   it("remembers the files on the task", () => {
     expect(task(send("*", { files })).files).toEqual(files);
+  });
+});
+
+describe("when Tower itself was away", () => {
+  const LEASE = 90 * SECOND;
+
+  it("someone still working keeps the task across a server outage", () => {
+    const id = send("bob");
+    accept(id, "bob/claude", "b1");
+    elapse(10 * SECOND);
+    clock.t += 5 * 60 * SECOND; // redeployed, or the laptop running it slept
+    svc.sweep();
+    expect(task(id).status).toBe("accepted");
+    elapse(20 * SECOND);
+    live("bob/claude", "b1", "listening"); // bob reconnects
+    elapse(LEASE);
+    expect(task(id).status).toBe("accepted");
+    expect(
+      svc.completeTask({
+        taskId: id,
+        agentId: "bob/claude",
+        sessionId: "b1",
+        success: true,
+        result: "",
+      }).ok,
+    ).toBe(true);
+  });
+
+  it("someone who vanished during the outage is still found out afterwards", () => {
+    const id = send("bob");
+    accept(id, "bob/claude", "b1");
+    elapse(10 * SECOND);
+    clock.t += 5 * 60 * SECOND;
+    elapse(LEASE + 5 * SECOND);
+    expect(task(id).status).toBe("open");
+    expect(task(id).attempts).toBe(1);
+  });
+});
+
+describe("closing an editor", () => {
+  const close = (sessionId: string) => svc.endSession({ agentId: "bob/claude", sessionId });
+
+  it("doesn't silence the news for somebody else whose lease ran out", () => {
+    const carols = send("carol");
+    accept(carols, "carol/claude", "c1");
+    inbox("carol/claude");
+    live("bob/claude", "b1", "listening");
+    elapse(LEASE_PLUS);
+    const mail = svc.fetchMessages({ agentId: "carol/claude", sessionId: "c1", unreadOnly: true });
+    expect(mail.messages[0]?.fromAgentId).toBe("tower");
+  });
+
+  it("tells the others even when the close is what finds them", () => {
+    const carols = send("carol");
+    accept(carols, "carol/claude", "c1");
+    inbox("carol/claude");
+    accept(send("bob"), "bob/claude", "b1");
+    elapse(85 * SECOND);
+    live("bob/claude", "b1", "listening");
+    clock.t += 6 * SECOND; // carol's lease is over, and nothing has looked yet
+    close("b1");
+    const mail = svc.fetchMessages({ agentId: "carol/claude", sessionId: "c1", unreadOnly: true });
+    expect(mail.messages).toHaveLength(1);
+  });
+
+  it("isn't a strike against the task, and says what happened", () => {
+    const id = send("bob");
+    for (let i = 0; i < 4; i++) {
+      expect(accept(id, "bob/claude", `b${i}`).ok).toBe(true);
+      close(`b${i}`);
+    }
+    expect(task(id).status).toBe("open");
+    const told = inbox("alice/claude");
+    expect(told).toHaveLength(4);
+    expect(told[0]!.body).toContain("closed");
+  });
+});
+
+describe("who counts as able to take a task", () => {
+  const files = ["src/auth.ts"];
+  const hold = (agentId: string, sessionId: string, where = { repo, repoId }): void => {
+    svc.claimIntent({
+      agentId,
+      sessionId,
+      ...where,
+      branch: "main",
+      files,
+      symbols: [],
+      purpose: "",
+    });
+  };
+
+  it("a worker doesn't wait for a session that is itself told to wait", () => {
+    live("bob/claude", "w1", "worker");
+    live("carol/claude", "c1", "listening");
+    hold("bob/claude", "w1");
+    const id = send("*", { files });
+    expect(accept(id, "carol/claude", "c1").reason).toBe("held_for_session");
+    expect(accept(id, "bob/claude", "w1", "worker").ok).toBe(true);
+  });
+
+  it("a worker doesn't wait for an idle window of an agent that is already full", () => {
+    live("carol/claude", "c1", "listening");
+    live("carol/claude", "c2", "listening");
+    expect(accept(send("*"), "carol/claude", "c1").ok).toBe(true);
+    expect(accept(send("*"), "bob/claude", "w1", "worker").ok).toBe(true);
+  });
+
+  it("sees claims filed under the repo's id when the board names only the repo", () => {
+    live("bob/claude", "b1", "listening");
+    live("carol/claude", "c1", "listening");
+    hold("bob/claude", "b1");
+    const { id } = svc.createTask({ repo, body: "x", fromAgentId: "board", toAgentId: "*", files });
+    expect(accept(id, "carol/claude", "c1").reason).toBe("held_for_session");
+  });
+
+  it("prefers well-placed agents again when a task comes back or is approved", () => {
+    live("bob/claude", "b1", "listening");
+    live("carol/claude", "c1", "listening");
+    const id = send("*", { files });
+    accept(id, "carol/claude", "c1");
+    hold("bob/claude", "b1");
+    svc.endSession({ agentId: "carol/claude", sessionId: "c1" });
+    known.delete("c1");
+    live("dana/claude", "d1", "listening");
+    svc.requestApproval({ taskId: id, agentId: "bob/claude", sessionId: "b1" });
+    svc.resolveApproval({ taskId: id, approved: true });
+    expect(accept(id, "dana/claude", "d1").reason).toBe("held_for_session");
+    expect(accept(id, "bob/claude", "b1").ok).toBe(true);
+  });
+
+  it("a 0.12 client is never told to wait", () => {
+    live("carol/claude", "c1", "listening");
+    live("bob/claude", "b1", "listening");
+    hold("bob/claude", "b1");
+    expect(accept(send("*", { files }), "carol/claude").ok).toBe(true);
+  });
+
+  it("everyone means everyone on this repo", () => {
+    live("mallory/claude", "m1", "listening", {
+      repo: "github.com/other/app",
+      repoId: "b".repeat(40),
+    });
+    expect(accept(send("*"), "mallory/claude", "m1").reason).toBe("not_addressed");
+  });
+});
+
+describe("leases need someone who renews them", () => {
+  it("a session Tower has never heard from gets no lease, as before 0.13", () => {
+    const id = send("bob");
+    svc.acceptTask({ taskId: id, agentId: "bob/claude", sessionId: "never-registered" });
+    expect(task(id).leaseUntil).toBeUndefined();
+  });
+
+  it("the ordinary claim heartbeat is a sign of life", () => {
+    live("bob/claude", "b1", "interactive");
+    const id = send("bob");
+    accept(id, "bob/claude", "b1");
+    const { claimId } = svc.claimIntent({
+      agentId: "bob/claude",
+      sessionId: "b1",
+      repo,
+      repoId,
+      branch: "main",
+      files: ["a.ts"],
+      symbols: [],
+      purpose: "",
+    });
+    for (let i = 0; i < 5; i++) {
+      elapse(60 * SECOND);
+      svc.heartbeat({ claimId: claimId! });
+    }
+    expect(task(id).status).toBe("accepted");
+  });
+
+  it("a lease that ran out doesn't use up the agent's room", () => {
+    accept(send("*"), "bob/claude", "b1");
+    clock.t += 95 * SECOND; // nothing has swept yet
+    expect(accept(send("*"), "bob/claude", "b2").ok).toBe(true);
+  });
+});
+
+describe("answers that must not mislead", () => {
+  it("accepting twice from the same session is fine: the first reply may have been lost", () => {
+    const id = send("bob");
+    expect(accept(id, "bob/claude", "b1").ok).toBe(true);
+    expect(accept(id, "bob/claude", "b1")).toMatchObject({ ok: true, task: { id } });
+    expect(task(id).attempts).toBe(1);
+    expect(accept(id, "bob/claude", "b2").reason).toBe("already_accepted");
+  });
+
+  it("the last holder is told the task failed, not that somebody else has it", () => {
+    const id = send("bob");
+    for (let i = 0; i < 3; i++) {
+      accept(id, "bob/claude", `b${i}`);
+      elapse(LEASE_PLUS);
+    }
+    const mail = svc.fetchMessages({ agentId: "bob/claude", sessionId: "b2", unreadOnly: true });
+    const news = mail.messages.filter((m) => m.fromAgentId === "tower");
+    expect(news).toHaveLength(1);
+    expect(news[0]!.body).toContain("failed");
+    expect(news[0]!.body).not.toContain("someone else");
+  });
+
+  it("warns when nobody by that name has been here", () => {
+    live("bob/claude", "b1", "listening");
+    const warn = (toAgentId: string): string | undefined =>
+      svc.sendMessage({ fromAgentId: "alice", toAgentId, repo, repoId, kind: "task", body: "x" })
+        .warning;
+    expect(warn("bbo")).toContain('"bbo"');
+    expect(warn("bob/claud")).toContain("bob/claud");
+    for (const ok of ["bob", "Bob/Claude", "*"]) expect(warn(ok)).toBeUndefined();
   });
 });

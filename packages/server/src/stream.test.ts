@@ -112,6 +112,15 @@ async function connect(
   };
 }
 
+/** Time passes with Tower running, so a silent agent is noticed. */
+function elapse(ms: number): void {
+  service.sweep();
+  for (let left = ms; left > 0; left -= 5000) {
+    clock.t += Math.min(left, 5000);
+    service.sweep();
+  }
+}
+
 /** Long enough for something wrong to arrive. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 80));
 
@@ -251,7 +260,7 @@ describe("GET /api/stream — what arrives", () => {
     service.claimIntent({ ...claim, agentId: "alice/claude", sessionId: "a1" });
     service.claimIntent({ ...claim, agentId: "bob/claude", sessionId: "b1" });
     const bob = await connect("bob/claude", "b1");
-    clock.t += 16 * 60_000;
+    clock.t += 16 * 60_000; // no sweep from here: the server's own timer has to do it
     await bob.waitFor(1);
     expect(bob.events()[0]!.type).toBe("claim_freed");
   });
@@ -401,8 +410,9 @@ describe("GET /api/stream — offers", () => {
     const bob = await connect("bob/claude", "b1");
     const id = send("bob", "x", { kind: "task" });
     await bob.waitFor(1);
+    beat("bob/codex", "gone", { mode: "worker" });
     accept(id, "bob/codex", "gone");
-    clock.t += 91_000;
+    elapse(95_000);
     await bob.waitFor(2);
     service.requestApproval({ taskId: id, agentId: "bob/claude" });
     clock.t += 1;

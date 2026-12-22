@@ -24,9 +24,13 @@ describe("the server reclaims lapsed work by itself", () => {
       kind: "task",
       body: "x",
     });
-    service.acceptTask({ taskId: id, agentId: "bob/claude", sessionId: "b1" });
-    clock.t += 91_000;
-    await vi.waitFor(() => expect(service.store.getTask(id)?.status).toBe("open"));
+    const bob = { agentId: "bob/claude", sessionId: "b1" };
+    service.heartbeatWorker({ ...bob, repo, runner: "", status: "ok", mode: "listening" });
+    service.acceptTask({ taskId: id, ...bob });
+    await vi.waitFor(() => {
+      clock.t += 10_000;
+      expect(service.store.getTask(id)?.status).toBe("open");
+    });
   });
 
   it("says so and keeps going when a sweep fails", async () => {

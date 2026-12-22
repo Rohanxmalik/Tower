@@ -16,6 +16,10 @@ export const SESSION_FIRST_MS = 10_000;
 export const SESSION_LIVE_MS = 45_000;
 /** How long a task stays with a session that has gone quiet. */
 export const LEASE_MS = 90_000;
+/** With no sweep for this long, Tower itself was away and nobody could renew anything. */
+const OUTAGE_MS = 30_000;
+/** How often to note that Tower is running, while there are leases for it to matter to. */
+const WATCH_NOTE_MS = 15_000;
 /** After this many agents have taken a task and vanished, the task is the problem. */
 export const MAX_ATTEMPTS = 3;
 
@@ -108,29 +112,47 @@ export interface TaskOutcome {
 /** A task whose holder went quiet. `task` is how it stands now. */
 export interface Lapse {
   task: DelegatedTask;
-  repoKey: string | undefined;
   agentId: string;
   sessionId: string;
+  /** It closed, rather than going quiet. */
+  closed: boolean;
+}
+
+/** A caller, and whether its session has introduced itself. One that has not will not
+ * renew a lease or come back when told to wait, so it is treated like a 0.12 client. */
+interface KnownCaller extends TaskCaller {
+  registered: boolean;
 }
 
 /**
- * True while an open session could take this task itself, so a worker should wait.
- * One `?`: the oldest `lastSeen` that still counts as being there.
- *
- * A repository's rows sit under its root commit or under its bare remote name, depending
- * on what the sender knew, so the two sides are compared by either.
+ * Session `s` works on the repository this task is filed under. Rows sit under the root
+ * commit or under the bare remote name, depending on what the sender knew.
  */
-const SESSION_COULD_TAKE_IT = `EXISTS (
-  SELECT 1 FROM sessions s
-  WHERE s.mode = 'listening' AND s.status = 'ok' AND s.lastSeen >= ?
-    AND (s.repoKey = tasks.repoKey OR s.repoLabel = tasks.repoKey
-         OR s.repoKey = norm_repo(tasks.repo))
-    AND ((tasks.toAgentId = '*' AND s.agentId <> tasks.fromAgentId)
-         OR tasks.toAgentId = s.agentId OR tasks.toAgentId = s.legacyId
-         OR (s.person IS NOT NULL AND lower(tasks.toAgentId) IN (lower(s.agentId), s.person)))
-    AND (SELECT COUNT(*) FROM tasks held
-         WHERE held.status = 'accepted' AND held.assigneeSessionId = s.sessionId) < s.maxConcurrent
-)`;
+const SAME_REPO = `(s.repoKey = tasks.repoKey OR s.repoLabel = tasks.repoKey
+  OR s.repoKey = norm_repo(tasks.repo))`;
+
+/** Another agent's tasks that still count: a lease that ran out is as good as gone. */
+const HELD = "held.status = 'accepted' AND held.leaseUntil >= ?";
+
+/** True while an open session could take this task itself, so a worker should wait. Not
+ * for one that would be refused: then both would wait, and for nothing. */
+function sessionCouldTakeIt(now: number): SqlPart {
+  return {
+    sql: `EXISTS (
+      SELECT 1 FROM sessions s
+      WHERE s.mode = 'listening' AND s.status = 'ok' AND s.lastSeen >= ? AND ${SAME_REPO}
+        AND ((tasks.toAgentId = '*' AND s.agentId <> tasks.fromAgentId)
+             OR tasks.toAgentId = s.agentId OR tasks.toAgentId = s.legacyId
+             OR (s.person IS NOT NULL AND lower(tasks.toAgentId) IN (lower(s.agentId), s.person)))
+        AND NOT EXISTS (SELECT 1 FROM task_holds h
+          WHERE h.taskId = tasks.id AND h.agentId = s.agentId AND h.until > ?)
+        AND (SELECT COUNT(*) FROM tasks held WHERE ${HELD}
+          AND (held.assigneeSessionId = s.sessionId
+               OR (tasks.toAgentId = '*' AND held.assigneeAgentId = s.agentId))) < s.maxConcurrent
+    )`,
+    params: [now - SESSION_LIVE_MS, now, now],
+  };
+}
 
 /** Delegated tasks: open → accepted → done | failed, and back to open if the holder vanishes. */
 export class TaskStore {
@@ -201,28 +223,41 @@ export class TaskStore {
     return matches.length === 1 ? matches[0]!.id : undefined;
   }
 
-  /** The task is meant for this caller, and nobody else has first call on it right now. */
-  private availableTo(caller: TaskCaller): SqlPart {
-    const now = this.now();
-    const mine = addressedTo(caller.agentId);
-    const held = this.notHeld(caller.agentId);
-    const worker = caller.mode === "worker";
+  private known(caller: TaskCaller): KnownCaller {
+    const { sessionId } = caller;
+    const row =
+      sessionId && this.db.prepare(`SELECT 1 FROM sessions WHERE sessionId = ?`).get(sessionId);
+    return { ...caller, registered: Boolean(row) };
+  }
+
+  /** Meant for this caller. "Everyone" is everyone on the repo, when we know where it is. */
+  private meantFor({ agentId, sessionId, registered }: KnownCaller): SqlPart {
+    const mine = addressedTo(agentId);
+    if (!registered) return mine;
     return {
-      sql:
-        `${mine.sql} AND ${held.sql}` +
-        (worker
-          ? ` AND (COALESCE(offeredAt, createdAt) <= ? OR NOT ${SESSION_COULD_TAKE_IT})`
-          : ""),
-      params: [
-        ...mine.params,
-        ...held.params,
-        ...(worker ? [now - this.sessionFirstMs, now - SESSION_LIVE_MS] : []),
-      ],
+      sql: `(${mine.sql} AND (toAgentId <> '*' OR EXISTS (
+        SELECT 1 FROM sessions s WHERE s.sessionId = ? AND ${SAME_REPO})))`,
+      params: [...mine.params, sessionId ?? null],
     };
   }
 
+  /** Meant for this caller, and nobody else has first call on it right now. */
+  private availableTo(caller: KnownCaller): SqlPart {
+    const now = this.now();
+    const parts = [this.meantFor(caller), this.notHeld(caller)];
+    if (caller.mode === "worker") {
+      const session = sessionCouldTakeIt(now);
+      parts.push({
+        sql: `(COALESCE(offeredAt, createdAt) <= ? OR NOT ${session.sql})`,
+        params: [now - this.sessionFirstMs, ...session.params],
+      });
+    }
+    return { sql: parts.map((p) => p.sql).join(" AND "), params: parts.flatMap((p) => p.params) };
+  }
+
   /** Nobody better placed has first call on it. */
-  private notHeld(agentId: string): SqlPart {
+  private notHeld({ agentId, registered }: KnownCaller): SqlPart {
+    if (!registered) return { sql: "1", params: [] };
     return {
       sql: `NOT EXISTS (
         SELECT 1 FROM task_holds h WHERE h.taskId = tasks.id AND h.agentId = ? AND h.until > ?)`,
@@ -230,21 +265,19 @@ export class TaskStore {
     };
   }
 
-  /** How many broadcasts an agent may have on the go. Only for clients that give tasks
-   * back when they vanish: a 0.12 one that never finished a task would be shut out. */
-  private withinCap(caller: TaskCaller): SqlPart {
-    if (!caller.sessionId) return { sql: "1", params: [] };
+  /** How many broadcasts an agent may have on the go, across all its windows. */
+  private withinCap(caller: KnownCaller): SqlPart {
+    if (!caller.registered) return { sql: "1", params: [] };
     return {
       sql: `(toAgentId <> '*' OR (
-          SELECT COUNT(*) FROM tasks held WHERE held.status = 'accepted'
-            AND held.assigneeAgentId = ? AND held.leaseUntil IS NOT NULL
+          SELECT COUNT(*) FROM tasks held WHERE ${HELD} AND held.assigneeAgentId = ?
         ) < COALESCE(?, (SELECT MAX(maxConcurrent) FROM sessions WHERE sessionId = ?), 1))`,
-      params: [caller.agentId, caller.maxConcurrent ?? null, caller.sessionId],
+      params: [this.now(), caller.agentId, caller.maxConcurrent ?? null, caller.sessionId ?? null],
     };
   }
 
   /**
-   * Take a task. Everything that decides who gets it is in the one UPDATE, so two agents
+   * Take a task. Everything that decides who gets it is in one UPDATE, so two agents
    * asking at the same moment, on any connection, can never both succeed.
    *
    * A task parked for approval can only be accepted once approved, so a human's Reject
@@ -253,6 +286,16 @@ export class TaskStore {
   accept(idOrPrefix: string, caller: TaskCaller): AcceptResult {
     const id = this.resolveId(idOrPrefix);
     if (!id) return { ok: false, reason: "not_found" };
+    const who = this.known(caller);
+    if (this.tryAccept(id, who)) return { ok: true };
+    const refusal = this.whyRefused(id, who);
+    if (refusal) return refusal;
+    // Whatever stood in the way was gone by the time we looked: a wait just ended.
+    if (this.tryAccept(id, who)) return { ok: true };
+    return this.whyRefused(id, who) ?? { ok: false, reason: "held_for_session", retryAfterMs: 0 };
+  }
+
+  private tryAccept(id: string, caller: KnownCaller): boolean {
     const now = this.now();
     const available = this.availableTo(caller);
     const cap = this.withinCap(caller);
@@ -266,36 +309,42 @@ export class TaskStore {
       .run(
         caller.agentId,
         caller.sessionId ?? null,
-        // Only a client that renews can hold a lease; 0.12 would lose its work mid-task.
-        caller.sessionId ? now + LEASE_MS : null,
+        // Only someone who renews can hold a lease; anyone else would lose work half done.
+        caller.registered ? now + LEASE_MS : null,
         now,
         id,
         ...available.params,
         ...cap.params,
       );
-    return Number(res.changes) > 0 ? { ok: true } : this.whyRefused(id, caller);
+    return Number(res.changes) > 0;
   }
 
-  /** The update matched nothing. "Someone else has it" is the normal end of a broadcast
-   * and must not look like a bad id, or like being told to wait. */
-  private whyRefused(id: string, caller: TaskCaller): AcceptResult {
+  /** Why the update matched nothing, or `undefined` when there is no longer a reason.
+   * "Someone else has it" is the normal end of a broadcast and must not look like a bad
+   * id, or like being told to wait. */
+  private whyRefused(id: string, caller: KnownCaller): AcceptResult | undefined {
     const now = this.now();
-    const mine = addressedTo(caller.agentId);
+    const mine = this.meantFor(caller);
+    const session = sessionCouldTakeIt(now);
+    const cap = this.withinCap(caller);
     const row = this.db
       .prepare(
-        `SELECT status, approval, toAgentId, COALESCE(offeredAt, createdAt) AS offered,
-           ${mine.sql} AS mine, ${SESSION_COULD_TAKE_IT} AS sessionFirst,
+        `SELECT status, approval, assigneeAgentId, assigneeSessionId,
+           COALESCE(offeredAt, createdAt) AS offered,
+           ${mine.sql} AS mine, ${session.sql} AS sessionFirst, ${cap.sql} AS hasRoom,
            (SELECT until FROM task_holds h WHERE h.taskId = tasks.id AND h.agentId = ?) AS heldUntil
          FROM tasks WHERE id = ?`,
       )
-      .get(...mine.params, now - SESSION_LIVE_MS, caller.agentId, id) as unknown as
+      .get(...mine.params, ...session.params, ...cap.params, caller.agentId, id) as unknown as
       | {
           status: string;
           approval: string | null;
-          toAgentId: string;
+          assigneeAgentId: string | null;
+          assigneeSessionId: string | null;
           offered: number;
           mine: number | null;
           sessionFirst: number;
+          hasRoom: number;
           heldUntil: number | null;
         }
       | undefined;
@@ -303,16 +352,21 @@ export class TaskStore {
     if (!row.mine) return { ok: false, reason: "not_addressed" };
     if (row.approval === "pending") return { ok: false, reason: "awaiting_approval" };
     if (row.approval === "rejected") return { ok: false, reason: "rejected" };
-    if (row.status !== "open") return { ok: false, reason: "already_accepted" };
+    if (row.status !== "open") {
+      // Its own already: the reply to the first accept got lost on the way.
+      const again =
+        row.status === "accepted" &&
+        caller.registered &&
+        row.assigneeSessionId === caller.sessionId &&
+        row.assigneeAgentId === caller.agentId;
+      return again ? { ok: true } : { ok: false, reason: "already_accepted" };
+    }
     const until = Math.max(
-      row.heldUntil ?? 0,
+      caller.registered ? (row.heldUntil ?? 0) : 0,
       caller.mode === "worker" && row.sessionFirst ? row.offered + this.sessionFirstMs : 0,
     );
-    if (until > now) {
-      return { ok: false, reason: "held_for_session", retryAfterMs: until - now };
-    }
-    // Open, ours and not held: over the cap, or it was taken and handed back just now.
-    return { ok: false, reason: row.toAgentId === "*" ? "at_capacity" : "already_accepted" };
+    if (until > now) return { ok: false, reason: "held_for_session", retryAfterMs: until - now };
+    return row.hasRoom ? undefined : { ok: false, reason: "at_capacity" };
   }
 
   /** Make these agents wait, because somebody else is better placed to take the task. */
@@ -357,8 +411,9 @@ export class TaskStore {
    * up, and it is sent an offer of its own when the time comes.
    */
   stillOffered(id: string, key: string, caller: TaskCaller): boolean {
-    const held = this.notHeld(caller.agentId);
-    const cap = this.withinCap(caller);
+    const who = this.known(caller);
+    const held = this.notHeld(who);
+    const cap = this.withinCap(who);
     const row = this.db
       .prepare(
         `SELECT * FROM tasks WHERE id = ? AND status = 'open'
@@ -391,10 +446,9 @@ export class TaskStore {
     const row = this.db
       .prepare(
         `SELECT COALESCE(?, (SELECT MAX(maxConcurrent) FROM sessions WHERE sessionId = ?), 1) - (
-           SELECT COUNT(*) FROM tasks WHERE status = 'accepted' AND assigneeAgentId = ?
-             AND leaseUntil IS NOT NULL) AS room`,
+           SELECT COUNT(*) FROM tasks held WHERE ${HELD} AND held.assigneeAgentId = ?) AS room`,
       )
-      .get(maxConcurrent ?? null, sessionId ?? null, agentId);
+      .get(maxConcurrent ?? null, sessionId ?? null, this.now(), agentId);
     return Number(row!.room);
   }
 
@@ -402,7 +456,7 @@ export class TaskStore {
    * ungated task can be parked — re-parking must never reset a human's decision. Parking
    * keeps everyone else off a task, so it follows the same rules as taking it. */
   requestApproval(id: string, caller: TaskCaller): boolean {
-    const available = this.availableTo(caller);
+    const available = this.availableTo(this.known(caller));
     const res = this.db
       .prepare(
         `UPDATE tasks SET approval = 'pending', assigneeAgentId = ?, updatedAt = ?
@@ -471,14 +525,38 @@ export class TaskStore {
       .run(this.now() + LEASE_MS, sessionId);
   }
 
-  /** The session closed: its leases are over now, not in 90 seconds. */
-  expireLeases(sessionId: string): void {
+  /** The session closed: its leases are over now, not in 90 seconds. Closing an editor is
+   * no sign that something is wrong with the task, so this try doesn't count. */
+  endLeases(sessionId: string): void {
     this.db
       .prepare(
-        `UPDATE tasks SET leaseUntil = 0
+        `UPDATE tasks SET leaseUntil = 0, attempts = MAX(attempts - 1, 0)
          WHERE status = 'accepted' AND assigneeSessionId = ? AND leaseUntil IS NOT NULL`,
       )
       .run(sessionId);
+  }
+
+  /**
+   * Nobody can renew a lease while Tower itself is down or asleep, so after a gap everyone
+   * gets a full lease to come back in. Without this a redeploy would take every task from
+   * the people working on it. Those who really left are found out one lease later.
+   */
+  allowForOutage(): void {
+    const leases = this.db
+      .prepare(`SELECT 1 FROM tasks WHERE status = 'accepted' AND leaseUntil > 0 LIMIT 1`)
+      .get();
+    if (!leases) return;
+    const now = this.now();
+    const row = this.db.prepare(`SELECT v FROM kv WHERE k = 'sweep.at'`).get();
+    const since = row ? Math.abs(now - Number(row.v)) : Infinity;
+    if (since > OUTAGE_MS) {
+      this.db
+        .prepare(`UPDATE tasks SET leaseUntil = ? WHERE status = 'accepted' AND leaseUntil > 0`)
+        .run(now + LEASE_MS);
+    }
+    if (since >= WATCH_NOTE_MS) {
+      this.db.prepare(`INSERT OR REPLACE INTO kv (k, v) VALUES ('sweep.at', ?)`).run(String(now));
+    }
   }
 
   private lapsedRows(): (TaskRow & { assigneeSessionId: string })[] {
@@ -497,7 +575,8 @@ export class TaskStore {
   reclaimLapsed(): Lapse[] {
     const now = this.now();
     return this.lapsedRows().map((row) => {
-      if (row.attempts >= MAX_ATTEMPTS) {
+      const closed = row.leaseUntil === 0;
+      if (!closed && row.attempts >= MAX_ATTEMPTS) {
         this.db
           .prepare(
             `UPDATE tasks SET status = 'failed', leaseUntil = NULL, updatedAt = ?, result = ?
@@ -514,9 +593,9 @@ export class TaskStore {
       }
       return {
         task: this.get(row.id)!,
-        repoKey: row.repoKey ?? undefined,
         agentId: row.assigneeAgentId!,
         sessionId: row.assigneeSessionId,
+        closed,
       };
     });
   }

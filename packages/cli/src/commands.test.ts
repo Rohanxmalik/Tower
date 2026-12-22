@@ -187,6 +187,35 @@ describe("cmdServe", () => {
       await new Promise<void>((r) => server!.close(() => r()));
     }
   });
+
+  it("holds each person in TOWER_MEMBERS to their own token", async () => {
+    const [alice, bob] = ["alice-token-0123456789", "bob-token-0123456789ab"];
+    const { out, lines } = collect();
+    const env = { TOWER_MEMBERS: `alice:${alice},bob:${bob}` };
+    const server = await cmdServe(dir, { http: true, port: 0 }, out, { env });
+    try {
+      const { port } = server!.address() as AddressInfo;
+      const send = async (token?: string) => {
+        const res = await fetch(`http://127.0.0.1:${port}/api/task`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(token ? { authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ repo: "acme/app", body: "x", fromAgentId: "bob" }),
+        });
+        return res.status;
+      };
+      expect([await send(), await send(alice), await send(bob)]).toEqual([401, 403, 200]);
+      const said = lines.join("\n");
+      expect(said).toContain("2 people");
+      expect(said).not.toContain(alice);
+    } finally {
+      await new Promise<void>((r) => server!.close(() => r()));
+    }
+    const broken = { env: { TOWER_MEMBERS: `alice:${alice};bob:${bob}` } };
+    await expect(cmdServe(dir, { http: true, port: 0 }, out, broken)).rejects.toThrow("entry 1");
+  });
 });
 
 describe("cmdWatch", () => {

@@ -9,6 +9,7 @@ import {
   PushSubscriptionInput,
   ResolveApprovalInput,
   TOWER_VERSION,
+  type ListClaimsOutput,
 } from "@tower/shared";
 import { Access } from "./access.js";
 import {
@@ -117,7 +118,11 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
 
   const authorize = createAuthorizer(opts, throttle);
   const listed = new Set(opts.members?.map((m) => m.person));
+  if (listed.size > 0) service.store.sessions.ignoreOldNames();
   const accessFor = (caller: Caller): Access => new Access(service, caller, listed);
+  /** Signed in with your own token, the board speaks as you rather than as "board". */
+  const signedBy = (caller: Caller, name: string): string =>
+    caller.person && name === "board" ? caller.person : name;
   const forbid = (res: express.Response, why: string): void => {
     res.status(403).json({ error: why });
   };
@@ -144,15 +149,19 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
   });
 
   app.get("/api/board", (req, res) => {
-    if (!authorize(req, res)) return;
-    res.json(service.boardSnapshot());
+    const caller = authorize(req, res);
+    if (!caller) return;
+    const board = service.boardSnapshot();
+    res.json({ ...board, claims: accessFor(caller).claims(board.claims) });
   });
 
   const streams = createStreamHub(service, opts);
   app.get("/api/stream", (req, res) => {
     const caller = authorize(req, res);
     if (!caller) return;
-    const refused = accessFor(caller).speakAs(String(req.query.agent ?? ""));
+    // Anything but text (`agent[x]=y` parses to an object) is for the hub to turn down.
+    const { agent } = req.query;
+    const refused = typeof agent === "string" ? accessFor(caller).speakAs(agent) : undefined;
     if (refused) forbid(res, refused);
     else streams.handle(req, res);
   });
@@ -167,9 +176,7 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
       res.status(400).json({ error: "repo and body are required" });
       return;
     }
-    // Signed in with your own token, the board sends as you rather than as "board".
-    const from = parsed.data.fromAgentId;
-    const fromAgentId = caller.person && from === "board" ? caller.person : from;
+    const fromAgentId = signedBy(caller, parsed.data.fromAgentId);
     const refused = accessFor(caller).speakAs(fromAgentId);
     if (refused) return forbid(res, refused);
     res.json(service.createTask({ ...parsed.data, fromAgentId }));
@@ -178,14 +185,18 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
   // Pin a team rule (or any decision) from the board — tagged "rule" entries are
   // prepended to every delegated task prompt by the workers.
   app.post("/api/decision", (req, res) => {
-    if (!authorize(req, res)) return;
+    const caller = authorize(req, res);
+    if (!caller) return;
     if (!limitWrites(req, res)) return;
     const parsed = LogDecisionInput.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: "title and author are required" });
       return;
     }
-    res.json(service.logDecision(parsed.data));
+    const author = signedBy(caller, parsed.data.author);
+    const refused = accessFor(caller).speakAs(author);
+    if (refused) return forbid(res, refused);
+    res.json(service.logDecision({ ...parsed.data, author }));
   });
 
   // Web push opt-in: the board fetches the public key, subscribes, and posts the
@@ -228,6 +239,10 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
     const access = accessFor(caller);
     const server = buildMcpServer(service, {
       refuse: (tool, args) => access.useTool(tool, args),
+      redact: (tool, result) =>
+        tool === "list_claims"
+          ? { claims: access.claims((result as ListClaimsOutput).claims) }
+          : result,
       legacyOutput: (tool, result) => compatOutput(tool, result, version),
     });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });

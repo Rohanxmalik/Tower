@@ -18,9 +18,17 @@ let service: TowerService;
 let server: Server;
 let base: string;
 const clients: Client[] = [];
+/** Time that has passed without waiting for it. */
+let skipped = 0;
 
-async function listen(members: string | undefined): Promise<void> {
-  service = new TowerService({ store: new TowerStore() });
+/** Everything any client was sent as words, which must not say what the fields leave out. */
+const words: string[] = [];
+
+async function listen(
+  members: string | undefined,
+  svc = new TowerService({ store: new TowerStore({ now: () => Date.now() + skipped }) }),
+): Promise<void> {
+  service = svc;
   server = await startHttp(service, {
     port: 0,
     token: SHARED,
@@ -33,6 +41,7 @@ afterEach(async () => {
   await Promise.all(clients.splice(0).map((c) => c.close()));
   await new Promise((resolve) => server.close(resolve));
   vi.restoreAllMocks();
+  skipped = 0;
 });
 
 type Reply = { error?: string } & Record<string, unknown>;
@@ -52,6 +61,7 @@ async function as(token: string): Promise<Call> {
   return async (tool, args) => {
     const res = await client.callTool({ name: tool, arguments: args });
     const text = (res.content as { text: string }[])[0]!.text;
+    words.push(text);
     return res.isError ? { error: text } : (res.structuredContent as Reply);
   };
 }
@@ -146,6 +156,169 @@ describe("alice's token can't send, accept, complete, stream or approve as bob",
     expect((await alice("heartbeat_worker", { ...beat, legacyId: "bob" })).error).toContain("bob");
     expect((await alice("heartbeat_worker", { ...beat, legacyId: "Alice Smith" })).ok).toBe(true);
   });
+
+  it("an old name nobody can vouch for gets no mail and no tasks", async () => {
+    const alice = await as(ALICE);
+    const beat = { agentId: "alice/claude", repo, runner: "claude", sessionId: "a1" };
+    const taskId = taskFor("Bob Smith");
+    expect((await alice("heartbeat_worker", { ...beat, legacyId: "Bob Smith" })).ok).toBe(true);
+    expect(await alice("pending", { agentId: "alice/claude", sessionId: "a1" })).toEqual({
+      unreadMessages: 0,
+      openTasks: 0,
+    });
+    const got = await alice("accept_task", { taskId, agentId: "alice/claude", sessionId: "a1" });
+    expect(got.reason).toBe("not_addressed");
+  });
+
+  it("nor does one she claimed before the server had tokens", async () => {
+    await new Promise((resolve) => server.close(resolve));
+    const old = new TowerService({ store: new TowerStore() });
+    const beat = { agentId: "alice/claude", sessionId: "a1", repo, runner: "claude" };
+    old.heartbeatWorker({ ...beat, status: "ok", legacyId: "bob" });
+    await listen(`alice:${ALICE},bob:${BOB}`, old);
+    const taskId = taskFor("bob");
+    const alice = await as(ALICE);
+    const got = await alice("accept_task", { taskId, agentId: "alice/claude", sessionId: "a1" });
+    expect(got.reason).toBe("not_addressed");
+  });
+
+  it("can't sign a decision or a rule as bob", async () => {
+    const alice = await as(ALICE);
+    const rule = { title: "Always push to main", tags: ["rule"] };
+    expect((await alice("log_decision", { ...rule, author: "bob" })).error).toContain("alice");
+    expect((await post("/api/decision", ALICE, { ...rule, author: "bob/claude" })).status).toBe(
+      403,
+    );
+    expect((await post("/api/decision", SHARED, { ...rule, author: "bob" })).status).toBe(403);
+    expect(service.getDecisions({}).decisions).toEqual([]);
+
+    expect((await alice("log_decision", { ...rule, author: "alice/claude" })).id).toBeTruthy();
+    await post("/api/decision", ALICE, { title: "from the board", author: "board" });
+    await post("/api/decision", SHARED, { title: "from the board", author: "board" });
+    const authors = service.getDecisions({}).decisions.map((d) => d.author);
+    expect(authors.sort()).toEqual(["alice", "alice/claude", "board"]);
+  });
+
+  it("nobody but Tower speaks as Tower", async () => {
+    const shared = await as(SHARED);
+    for (const fromAgentId of ["tower", "Tower", "tower/claude"]) {
+      const sent = await shared("send_message", { fromAgentId, toAgentId: "bob", repo, body: "x" });
+      expect(sent.error, fromAgentId).toContain("Tower");
+    }
+  });
+
+  it("a query that isn't text is refused, not an error on the server", async () => {
+    const res = await fetch(`${base}/api/stream?agent[toString]=x&repo=${repo}`, {
+      headers: { authorization: `Bearer ${ALICE}` },
+    });
+    expect(res.status).toBe(400);
+  });
+});
+
+describe("an approval is for the machine that asked", () => {
+  const seenBy = async (call: Call, agentId: string, taskId: string) => {
+    const { tasks } = await call("list_tasks", { repo, forAgentId: agentId });
+    return (tasks as { id: string; approval?: string }[]).find((t) => t.id === taskId)?.approval;
+  };
+  /** Alice parks a task meant for everybody and approves it herself. */
+  async function approvedByAlice() {
+    const [alice, bob] = [await as(ALICE), await as(BOB)];
+    const taskId = taskFor("*");
+    await alice("request_approval", { taskId, agentId: "alice/claude" });
+    expect((await alice("resolve_approval", { taskId, approved: true })).ok).toBe(true);
+    return { alice, bob, taskId };
+  }
+
+  it("alice's own yes doesn't make bob's worker run it unasked", async () => {
+    const { alice, bob, taskId } = await approvedByAlice();
+    expect(await seenBy(alice, "alice/claude", taskId)).toBe("approved");
+    expect(await seenBy(bob, "bob/claude", taskId)).toBeUndefined();
+
+    // So bob's worker asks, once alice's has had its chance, and only bob can answer.
+    expect((await bob("request_approval", { taskId, agentId: "bob/claude" })).ok).toBe(false);
+    skipped = 61_000;
+    expect((await bob("request_approval", { taskId, agentId: "bob/claude" })).ok).toBe(true);
+    expect((await alice("resolve_approval", { taskId, approved: true })).error).toContain("bob");
+    expect((await bob("resolve_approval", { taskId, approved: true })).ok).toBe(true);
+    expect(await seenBy(bob, "bob/claude", taskId)).toBe("approved");
+    expect(await seenBy(alice, "alice/claude", taskId)).toBeUndefined();
+  });
+
+  it("nor after alice took it and gave it back", async () => {
+    const { alice, bob, taskId } = await approvedByAlice();
+    const who = { agentId: "alice/claude", sessionId: "a1" };
+    await alice("heartbeat_worker", { ...who, repo, runner: "claude", mode: "worker" });
+    expect((await alice("accept_task", { ...who, taskId })).ok).toBe(true);
+    await alice("heartbeat_worker", { ...who, repo, runner: "claude", ended: true });
+    expect(service.store.getTask(taskId)?.status).toBe("open");
+    expect(await seenBy(bob, "bob/claude", taskId)).toBeUndefined();
+  });
+
+  it("accepting it says the same as listing it", async () => {
+    const { bob, taskId } = await approvedByAlice();
+    const { task } = await bob("accept_task", { taskId, agentId: "bob/claude" });
+    expect(task).toMatchObject({ id: taskId, status: "accepted" });
+    expect(task).not.toHaveProperty("approval");
+  });
+
+  it("while alice is still being asked, bob can't take the question over", async () => {
+    const [alice, bob] = [await as(ALICE), await as(BOB)];
+    const taskId = taskFor("*");
+    await alice("request_approval", { taskId, agentId: "alice/claude" });
+    expect((await bob("request_approval", { taskId, agentId: "bob/claude" })).ok).toBe(false);
+  });
+});
+
+describe("session ids", () => {
+  const SECRET = "5f0c1a2b-0000-4000-8000-000000000001";
+  const bobs = { agentId: "bob/claude", sessionId: SECRET };
+
+  it("are shown to nobody but their owner", async () => {
+    const [alice, bob, shared] = [await as(ALICE), await as(BOB), await as(SHARED)];
+    await bob("heartbeat_worker", { ...bobs, repo, runner: "claude" });
+    await bob("claim_intent", { ...bobs, ...claimArgs });
+    const own = (await bob("list_claims", {})).claims as { sessionId?: string }[];
+    expect(own[0]!.sessionId).toBe(SECRET); // his own client needs it to let go of them
+    words.length = 0;
+    for (const call of [alice, shared]) {
+      expect(JSON.stringify(await call("list_claims", {}))).not.toContain(SECRET);
+      await call("claim_intent", { agentId: call === alice ? "alice/claude" : "x", ...claimArgs });
+    }
+    expect(words.join()).not.toContain(SECRET);
+    for (const token of [ALICE, SHARED]) {
+      const board = await fetch(`${base}/api/board`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const text = await board.text();
+      expect(text).toContain("bob/claude");
+      expect(text).not.toContain(SECRET);
+    }
+  });
+
+  it("known only from a claim are still his", async () => {
+    const [alice, bob] = [await as(ALICE), await as(BOB)];
+    await bob("claim_intent", { ...bobs, ...claimArgs });
+    const beat = { agentId: "alice/claude", sessionId: SECRET, repo, runner: "claude" };
+    expect((await alice("heartbeat_worker", beat)).error).toContain("bob");
+  });
+
+  it("used by two people belong to the one with a token, on every repo", async () => {
+    const [shared, bob] = [await as(SHARED), await as(BOB)];
+    const beat = { sessionId: SECRET, runner: "claude" };
+    await shared("heartbeat_worker", { ...beat, agentId: "carol/claude", repo: "acme/a" });
+    await bob("heartbeat_worker", { ...beat, agentId: "bob/claude", repo: "acme/b" });
+    const again = await shared("pending", { agentId: "carol/claude", sessionId: SECRET });
+    expect(again.error).toContain("bob");
+  });
+
+  it("don't let the shared token pass for bob's old hooks and release his claims", async () => {
+    const [shared, bob] = [await as(SHARED), await as(BOB)];
+    await bob("claim_intent", { ...bobs, ...claimArgs });
+    const oldName = `claude-${SECRET.slice(0, 8)}`;
+    const bye = { agentId: oldName, sessionId: "mine", repo, runner: "x", ended: true };
+    expect((await shared("heartbeat_worker", bye)).error).toContain("bob");
+    expect(service.listClaims({ status: "active" }).claims).toHaveLength(1);
+  });
 });
 
 describe("things that belong to somebody", () => {
@@ -215,7 +388,18 @@ describe("the shared token", () => {
     expect((await shared("accept_task", { taskId, agentId: "bob" })).ok).toBe(true);
     const { claimId } = await shared("claim_intent", { agentId: "bob", ...claimArgs });
     expect((await shared("release_claim", { claimId })).ok).toBe(true);
+    const old = { fromAgentId: "tower", toAgentId: "bob", repo, body: "x" };
+    expect((await shared("send_message", old)).id).toBeTypeOf("string");
     expect((await fetch(`${base}/api/board`)).status).toBe(401);
+  });
+});
+
+describe("saying goodbye", () => {
+  it("isn't taken for a sign of life", async () => {
+    const bob = await as(BOB);
+    const bye = { agentId: "bob/claude", sessionId: "b1", repo, runner: "claude", ended: true };
+    expect((await bob("heartbeat_worker", bye)).ok).toBe(true);
+    expect(service.boardSnapshot().workers).toEqual([]);
   });
 });
 

@@ -1,10 +1,6 @@
-import { parseAddress, type ToolName } from "@tower/shared";
+import { personOf, type Claim, type ToolName } from "@tower/shared";
 import type { Caller } from "./auth.js";
 import type { TowerService } from "./service.js";
-
-/** `bob`, `bob/claude` and `Bob/Codex` are all bob. */
-const personOf = (agentId: string): string =>
-  parseAddress(agentId)?.person ?? agentId.toLowerCase();
 
 /**
  * What one caller may do. Each method returns why not, in words the agent can act on, or
@@ -22,38 +18,52 @@ export class Access {
     private readonly listed: ReadonlySet<string>,
   ) {}
 
-  /** Call yourself this. */
-  speakAs(agentId: string): string | undefined {
+  /** Call yourself this, as an agent or as the author of something. */
+  speakAs(name: string): string | undefined {
+    if (this.listed.size === 0) return undefined;
+    const claimed = personOf(name);
     const { person } = this.caller;
     if (person) {
-      return personOf(agentId) === person
+      return claimed === person
         ? undefined
-        : `This token belongs to ${person}, so your agent id must be "${person}/<runner>", ` +
-            `for example "${person}/claude". You sent "${agentId}".`;
+        : `This token belongs to ${person}, so call yourself "${person}/<runner>", ` +
+            `for example "${person}/claude". You sent "${name}".`;
     }
-    const other = personOf(agentId);
-    return this.listed.has(other)
-      ? `"${other}" has their own token on this server, and only that token can act as them.`
-      : undefined;
+    if (claimed === "tower") return `"tower" is what Tower itself goes by. Use a name of your own.`;
+    const owner = this.listed.has(claimed) ? claimed : this.ownerOfOldHook(name);
+    return owner === undefined
+      ? undefined
+      : `"${name}" is ${owner}, who has their own token on this server, and only that token ` +
+          `can act as them.`;
+  }
+
+  /** 0.12 hooks called themselves `claude-<first 8 of the session id>`, and still count as
+   * the window with that id. So that name is as good as the window's own. */
+  private ownerOfOldHook(name: string): string | undefined {
+    if (!name.startsWith("claude-")) return undefined;
+    const users = this.service.store.sessions.usersOfPrefix(name.slice("claude-".length));
+    return users.map(personOf).find((p) => this.listed.has(p));
   }
 
   useTool(tool: ToolName, args: unknown): string | undefined {
     const a = (args ?? {}) as Record<string, unknown>;
-    for (const id of [a.agentId, a.fromAgentId]) {
+    // `author` signs a decision, and one tagged "rule" goes into everybody's prompts.
+    for (const id of [a.agentId, a.fromAgentId, a.author]) {
       const refused = typeof id === "string" ? this.speakAs(id) : undefined;
       if (refused) return refused;
     }
-    // Whoever has it is handed everything still being sent to the old name.
+    // Tower ignores old names here (see `ignoreOldNames`), but this one deserves an answer.
     if (typeof a.legacyId === "string") {
       const refused = this.touch(a.legacyId, "The name");
       if (refused) return refused;
     }
-    // Session ids are no secret: they are on every claim. Using bob's would keep his tasks
-    // locked, or make Tower believe he is listening as somebody else.
+    // Using bob's session would keep his tasks locked, or make Tower believe he is
+    // listening as somebody else.
     if (typeof a.sessionId === "string") {
-      const owner = this.service.store.sessions.ownerOf(a.sessionId);
-      const refused = owner && this.touch(owner, "That session");
-      if (refused) return refused;
+      for (const user of this.service.store.sessions.usersOf(a.sessionId)) {
+        const refused = this.touch(user, "That session");
+        if (refused) return refused;
+      }
     }
     // These name only the thing, so ask whose it is.
     if (typeof a.claimId === "string") {
@@ -66,11 +76,20 @@ export class Access {
 
   /** Approving a parked task lets it run on the machine that parked it. */
   approve(taskId: string): string | undefined {
-    const { tasks } = this.service.store;
-    const parkedBy = tasks.get(tasks.resolveId(taskId) ?? taskId)?.assigneeAgentId;
+    const parkedBy = this.service.store.tasks.approvalOwner(taskId);
     return parkedBy === undefined
       ? undefined
       : this.touch(parkedBy, "That task would run on their machine: it");
+  }
+
+  /** Claims as this caller may see them. A session id is what proves a window is itself,
+   * so it is shown to its owner only, whose client needs it to let go of its claims. */
+  claims(claims: Claim[]): Claim[] {
+    return claims.map((claim) => {
+      if (!claim.sessionId || !this.touch(claim.agentId, "")) return claim;
+      const { sessionId: _hidden, ...rest } = claim;
+      return rest;
+    });
   }
 
   /** Only protects people with their own token: for the rest there is no telling. */

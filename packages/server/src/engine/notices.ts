@@ -11,12 +11,15 @@ export type ReleaseKind = "completed" | "released" | "expired";
 
 /** How many symbols a notice names before summarising the rest. */
 const NAMED = 3;
+/** They are the holder's text in Tower's message, so only as much as a name needs. */
+const NAME_LENGTH = 80;
+const plain = (name: string): string => name.replace(/[\p{C}`]/gu, "").slice(0, NAME_LENGTH);
 
 function scopeOf(claim: Claim): string {
-  const named = claim.symbols.filter((s) => s.symbol !== "").map((s) => `${s.symbol}()`);
+  const named = claim.symbols.filter((s) => s.symbol !== "").map((s) => `${plain(s.symbol)}()`);
   const items = named.length
     ? named
-    : [...new Set([...claim.files, ...claim.symbols.map((s) => s.file)])];
+    : [...new Set([...claim.files, ...claim.symbols.map((s) => s.file)].map(plain))];
   if (items.length <= NAMED) return items.join(", ");
   return `${items.slice(0, NAMED).join(", ")} and ${items.length - NAMED} more`;
 }

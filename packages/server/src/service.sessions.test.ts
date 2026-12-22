@@ -273,3 +273,29 @@ describe("who is here", () => {
     expect(svc.store.sessions.isMember(repo, "claude-frontend")).toBe(true);
   });
 });
+
+describe("a window that listens and has hooks", () => {
+  const mode = () => svc.store.sessions.list(DAY).find((s) => s.sessionId === "s1")?.mode;
+
+  it("still listens after its hooks have reported in", () => {
+    beat({ mode: "listening" });
+    clock.t += 10_000;
+    beat({ mode: "interactive" }); // after every tool call
+    expect(mode()).toBe("listening");
+  });
+
+  it("no longer does once the listening part has gone quiet", () => {
+    beat({ mode: "listening" });
+    for (let i = 0; i < 5; i++) {
+      clock.t += 10_000;
+      beat({ mode: "interactive" });
+    }
+    expect(mode()).toBe("interactive");
+  });
+
+  it("a worker is a worker, whatever that session did before", () => {
+    beat({ mode: "listening" });
+    beat({ mode: "worker" });
+    expect(mode()).toBe("worker");
+  });
+});

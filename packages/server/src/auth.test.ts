@@ -3,6 +3,8 @@ import { authenticate, parseMembers } from "./auth.js";
 
 const A = "alice-token-0123456789";
 const B = "bob-token-0123456789ab";
+/** As `tower token` makes them. */
+const MADE = "Zk3vQ9".repeat(5) + "aB";
 
 describe("parseMembers", () => {
   it("reads one token per person", () => {
@@ -26,6 +28,11 @@ describe("parseMembers", () => {
     ["a name Tower uses itself", `board:${A}`],
     ["no name", `:${A}`],
     ["a space inside the token", "alice:0123456789 0123456789"],
+    ["name and token the wrong way round", `${MADE}:alice-the-first-of-many`],
+    ["a name as long as a token", `${"0123456789".repeat(4)}:${A}`],
+    ["people separated by a semicolon", `alice:${A};bob:${B}`],
+    ["people separated by a bar", `alice:${A}|bob:${B}`],
+    ["quotes left around the token", `alice:"${A}"`],
   ])("refuses %s, and doesn't print the token", (_what, value) => {
     let message = "";
     try {
@@ -34,11 +41,12 @@ describe("parseMembers", () => {
       message = String(err);
     }
     expect(message).toContain("TOWER_MEMBERS");
-    for (const secret of [A, "short-token", "0123456789"]) expect(message).not.toContain(secret);
+    for (const secret of [A, B, MADE.toLowerCase(), MADE, "short-token", "0123456789"])
+      expect(message).not.toContain(secret);
   });
 
   it("refuses the shared token as a person's own", () => {
-    expect(() => parseMembers(`alice:${A}`, A)).toThrow(/alice.*TOWER_TOKEN/);
+    expect(() => parseMembers(`alice:${A}`, A)).toThrow(/entry 1.*TOWER_TOKEN/);
   });
 });
 

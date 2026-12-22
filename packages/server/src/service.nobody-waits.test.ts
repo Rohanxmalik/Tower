@@ -189,6 +189,8 @@ describe("completing a claim reports a contract that landed", () => {
     const [notice] = inbox(svc, "alice");
     expect(notice?.body).toContain("opts: Opts");
     expect(notice?.body).toMatch(/as declared/i);
+    // The signature is bob's text. In Tower's name it would carry more weight than it has.
+    expect(notice?.fromAgentId).toBe("bob");
   });
 
   it("flags a signature that landed differently from the declaration", () => {

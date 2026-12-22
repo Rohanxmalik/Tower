@@ -108,4 +108,24 @@ describe("the worker by address", { timeout: 30_000 }, () => {
       { legacyId: null, personKey: null },
     ]);
   });
+
+  it("runs what was approved for it, which its old git name was not", async () => {
+    const id = seedTask(dir, "alice", "*", "do it");
+    const svc = buildService(dir);
+    svc.requestApproval({ taskId: id, agentId: "bob/cmd" });
+    svc.resolveApproval({ taskId: id, approved: true });
+    svc.store.close();
+    await cmdWork(dir, { ...opts, auto: false, remoteApprove: true }, collect().out);
+    expect(taskById(dir, id)?.status).toBe("done");
+  });
+
+  it("asks its own human about a task approved for somebody else", async () => {
+    const id = seedTask(dir, "alice", "*", "do it");
+    const svc = buildService(dir);
+    svc.requestApproval({ taskId: id, agentId: "carol/claude" });
+    svc.resolveApproval({ taskId: id, approved: true });
+    svc.store.close();
+    await cmdWork(dir, { ...opts, auto: false, remoteApprove: true }, collect().out);
+    expect(taskById(dir, id)?.status).toBe("open");
+  });
 });

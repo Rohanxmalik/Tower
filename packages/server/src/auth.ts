@@ -20,13 +20,19 @@ export interface Caller {
 }
 
 const MIN_TOKEN_LENGTH = 16;
+/** Shorter than the tokens Tower makes, so one written where the name goes is noticed. */
+const MAX_NAME_LENGTH = 30;
+/** What a bearer token may hold. A separator that isn't a comma is not in here: it would
+ * otherwise turn everyone after the first into part of one long token. */
+const TOKEN = /^[A-Za-z0-9._~+/=-]+$/;
 /** Names Tower speaks under itself. */
 const RESERVED = ["board", "tower"];
 
 /**
  * Read `TOWER_MEMBERS`: `alice:<token>,bob:<token>`. Throws on anything doubtful, because
  * an entry skipped in silence is a person who believes nobody else can act as them.
- * Errors say which entry is wrong and never repeat it: they end up in a host's log.
+ * Errors say which entry is wrong by its number and repeat no part of it. They end up in a
+ * host's log, and what stands where the name should be may be the token.
  */
 export function parseMembers(value: string | undefined, sharedToken?: string): Member[] {
   const members: Member[] = [];
@@ -35,20 +41,25 @@ export function parseMembers(value: string | undefined, sharedToken?: string): M
     const colon = entry.indexOf(":");
     const person = entry.slice(0, Math.max(colon, 0)).trim().toLowerCase();
     const token = entry.slice(colon + 1).trim();
-    const valid = colon > 0 && /^[a-z0-9._-]+$/.test(person);
     const fail = (problem: string): never => {
-      const which = valid ? `the entry for "${person}"` : `entry ${i + 1}`;
       throw new Error(
-        `TOWER_MEMBERS: ${which} ${problem}. ` +
+        `TOWER_MEMBERS: entry ${i + 1} ${problem}. ` +
           `It should look like alice:<token>,bob:<token>. "tower token alice bob" makes one.`,
       );
     };
-    if (!valid) fail(`needs a name without spaces, a colon, then a token`);
+    if (colon < 1 || !/^[a-z0-9._-]+$/.test(person)) {
+      fail(`needs a name without spaces, a colon, then a token`);
+    }
+    if (person.length > MAX_NAME_LENGTH) {
+      fail(`has a name over ${MAX_NAME_LENGTH} characters. Is the token in its place`);
+    }
     if (RESERVED.includes(person)) fail(`uses a name that Tower keeps for itself`);
     if (token.length < MIN_TOKEN_LENGTH) {
       fail(`has a token shorter than ${MIN_TOKEN_LENGTH} characters`);
     }
-    if (!/^[\x21-\x7e]+$/.test(token)) fail(`has a token with a space or an odd character in it`);
+    if (!TOKEN.test(token)) {
+      fail(`has a token with a character that can't be in one. Separate people with commas`);
+    }
     if (token === sharedToken) fail(`has the same token as TOWER_TOKEN`);
     if (members.some((m) => m.token === token)) fail(`has the same token as another entry`);
     members.push({ person, token });

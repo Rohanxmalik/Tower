@@ -174,6 +174,7 @@ export function buildProxyMcpServer(
 function touchPresence(service: TowerService, args: unknown): void {
   if (typeof args !== "object" || args === null) return;
   const a = args as Record<string, unknown>;
+  if (a.ended) return; // a goodbye
   const agentId = typeof a.agentId === "string" ? a.agentId : (a.fromAgentId as string | undefined);
   const repo = typeof a.repo === "string" ? a.repo : undefined;
   if (typeof agentId !== "string" || !repo) return;
@@ -189,6 +190,8 @@ function touchPresence(service: TowerService, args: unknown): void {
 export interface McpContext {
   /** Why this caller may not make this call, or `undefined` when it may. */
   refuse?: (tool: ToolName, args: unknown) => string | undefined;
+  /** Leaves out what this caller shouldn't see. */
+  redact?: (tool: ToolName, result: unknown) => unknown;
   /** Cuts a reply down for a client that may be too old to take all of it. */
   legacyOutput?: (tool: ToolName, result: unknown) => unknown;
 }
@@ -235,8 +238,9 @@ export function buildMcpServer(service: TowerService, ctx: McpContext = {}): Mcp
         const refused = ctx.refuse?.(name, args);
         if (refused) return { isError: true, content: [{ type: "text", text: refused }] };
         touchPresence(service, args);
-        const result = handlers[name](args);
-        // The words come from the full reply, so a stripped one still says what happened.
+        const full = handlers[name](args);
+        const result = ctx.redact ? ctx.redact(name, full) : full;
+        // The words come before that cut, so a stripped one still says what happened.
         const text = summarize(name, result);
         const structured = ctx.legacyOutput ? ctx.legacyOutput(name, result) : result;
         return {

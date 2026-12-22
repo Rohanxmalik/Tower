@@ -104,7 +104,7 @@ export class Delegation {
     }
     this.store.tasks.forgetOffersIfFull(caller);
     const id = this.store.tasks.resolveId(taskId) ?? taskId;
-    return { ok, task: this.store.getTask(id) ?? null };
+    return { ok, task: this.store.getTask(id, caller.agentId) ?? null };
   }
 
   complete(input: CompleteTaskInput): boolean {

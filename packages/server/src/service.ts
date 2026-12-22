@@ -458,8 +458,10 @@ export class TowerService {
           (r) => r.file === final.file && r.symbol === final.symbol,
         );
         if (!read) continue;
+        // From the holder: the signature is their text, and Tower doesn't vouch for it.
         this.store.sendMessage({
-          fromAgentId: "tower",
+          fromAgentId: claim.agentId,
+          ...(claim.sessionId ? { sessionId: claim.sessionId } : {}),
           toAgentId: reader.agentId,
           ...(reader.sessionId ? { toSessionId: reader.sessionId } : {}),
           repo: reader.repo,

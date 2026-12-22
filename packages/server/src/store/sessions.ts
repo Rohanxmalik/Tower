@@ -7,6 +7,7 @@ import {
   type WorkerStatus,
 } from "@tower/shared";
 import type { RepoScope } from "./scope.js";
+import { SESSION_LIVE_MS } from "./tasks.js";
 
 /** Two people sharing an address are worth a warning only while both are around. */
 const SAME_ADDRESS_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -51,23 +52,41 @@ const personOf = (agentId: string): string => parseAddress(agentId)?.person ?? a
  * claims, leases and who gets a task, is keyed on the session as well.
  */
 export class SessionStore {
+  private oldNames = true;
+
   constructor(
     private readonly db: DatabaseSync,
     private readonly now: () => number,
   ) {}
+
+  /**
+   * Stop honouring the names people went by before 0.13, and forget those already here.
+   * For a server that knows who its people are: anyone can say they used to be "Bob Smith",
+   * nothing can confirm it, and whoever says so is handed his mail and his tasks.
+   */
+  ignoreOldNames(): void {
+    this.oldNames = false;
+    this.db.prepare(`UPDATE sessions SET legacyId = NULL WHERE legacyId IS NOT NULL`).run();
+  }
 
   /** Record that a session is alive. Returns a warning when its address isn't its own. */
   beat(input: SessionBeat): string | undefined {
     const now = this.now();
     const repoKey = resolveRepoKey(input.repoId, input.repo, input.projectId);
     const person = parseAddress(input.agentId)?.person ?? null;
+    // Two things report for one window: the MCP server, which listens, and the hooks, which
+    // can't know that. A hook's "interactive" doesn't undo a "listening" from moments ago.
     this.db
       .prepare(
-        `INSERT INTO sessions (sessionId,repoKey,repoLabel,agentId,person,legacyId,personKey,mode,runner,status,maxConcurrent,startedAt,lastSeen)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+        `INSERT INTO sessions (sessionId,repoKey,repoLabel,agentId,person,legacyId,personKey,mode,runner,status,maxConcurrent,startedAt,lastSeen,listeningAt)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(sessionId,repoKey) DO UPDATE SET repoLabel=excluded.repoLabel, agentId=excluded.agentId,
            person=excluded.person, legacyId=excluded.legacyId, personKey=excluded.personKey,
-           mode=excluded.mode, runner=excluded.runner, status=excluded.status,
+           mode=CASE WHEN excluded.mode = 'interactive' AND listeningAt >= ?
+             THEN 'listening' ELSE excluded.mode END,
+           listeningAt=CASE excluded.mode WHEN 'interactive' THEN listeningAt
+             ELSE excluded.listeningAt END,
+           runner=excluded.runner, status=excluded.status,
            maxConcurrent=excluded.maxConcurrent, lastSeen=excluded.lastSeen`,
       )
       .run(
@@ -76,7 +95,7 @@ export class SessionStore {
         normalizeRepoUrl(input.repo),
         input.agentId,
         person,
-        input.legacyId ?? null,
+        this.oldNames ? (input.legacyId ?? null) : null,
         input.personKey ?? null,
         input.mode,
         input.runner,
@@ -84,6 +103,8 @@ export class SessionStore {
         input.maxConcurrent ?? 1,
         now,
         now,
+        input.mode === "listening" ? now : null,
+        now - SESSION_LIVE_MS,
       );
     return person && input.personKey
       ? this.sharedAddressWarning(repoKey, person, input.personKey)
@@ -117,10 +138,29 @@ export class SessionStore {
       .run(this.now(), this.now(), sessionId);
   }
 
-  /** The agent a session introduced itself as. */
-  ownerOf(sessionId: string): string | undefined {
-    const row = this.db.prepare(`SELECT agentId FROM sessions WHERE sessionId = ?`).get(sessionId);
-    return row && String(row.agentId);
+  /** Every agent that uses this session id. What it holds counts as well: a client may
+   * claim or accept something without ever introducing itself. */
+  usersOf(sessionId: string): string[] {
+    return this.users("= ?", sessionId);
+  }
+
+  /** The same for an id cut down to its first eight characters. */
+  usersOfPrefix(prefix: string): string[] {
+    return this.users("IS NOT NULL AND substr(sessionId, 1, 8) = ?", prefix);
+  }
+
+  private users(matches: string, value: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT agentId FROM sessions WHERE sessionId ${matches}
+         UNION SELECT agentId FROM claims WHERE status = 'active' AND sessionId ${matches}
+         UNION SELECT agentId FROM (
+           SELECT assigneeAgentId AS agentId, assigneeSessionId AS sessionId
+           FROM tasks WHERE status = 'accepted')
+         WHERE sessionId ${matches}`,
+      )
+      .all(value, value, value);
+    return rows.map((r) => String(r.agentId));
   }
 
   end(sessionId: string): void {

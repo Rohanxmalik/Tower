@@ -152,3 +152,16 @@ describe("sameActor", () => {
     expect(sameActor({ agentId: "bob/claude" }, { agentId: "bob/codex" })).toBe(false);
   });
 });
+
+describe("a commit", () => {
+  const git = { agentId: "bob/git" };
+  it("is the work of whichever of that person's agents made the edit", () => {
+    expect(sameActor(git, { agentId: "bob/claude", sessionId: "s1" })).toBe(true);
+    expect(sameActor({ agentId: "Bob/codex", sessionId: "s2" }, git)).toBe(true);
+  });
+  it("is nobody else's, and doesn't make two agents one", () => {
+    expect(sameActor(git, { agentId: "carol/claude" })).toBe(false);
+    expect(sameActor({ agentId: "git" }, { agentId: "bob/claude" })).toBe(false);
+    expect(sameActor({ agentId: "bob/claude" }, { agentId: "bob/codex" })).toBe(false);
+  });
+});

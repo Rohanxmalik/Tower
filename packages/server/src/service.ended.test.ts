@@ -25,12 +25,12 @@ describe("heartbeat_worker with ended", () => {
       });
     }
     expect(svc.heartbeatWorker({ ...beat, sessionId: "s1", ended: true })).toEqual({ ok: true });
-    expect(svc.store.sessions.ownerOf("s1")).toBeUndefined();
-    expect(svc.store.sessions.ownerOf("s2")).toBe("bob/claude");
+    expect(svc.store.sessions.usersOf("s1")).toEqual([]);
+    expect(svc.store.sessions.usersOf("s2")).toEqual(["bob/claude"]);
     expect(svc.listClaims({ status: "active" }).claims.map((c) => c.sessionId)).toEqual(["s2"]);
 
     svc.heartbeatWorker({ ...beat, agentId: "carol/claude", sessionId: "s3", ended: true });
-    expect(svc.store.sessions.ownerOf("s3")).toBeUndefined();
+    expect(svc.store.sessions.usersOf("s3")).toEqual([]);
     expect(svc.boardSnapshot().workers.map((w) => w.agentId)).not.toContain("carol/claude");
   });
 

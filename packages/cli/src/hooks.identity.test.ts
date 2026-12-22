@@ -242,7 +242,7 @@ describe.skipIf(!built)("the hooks against a real HTTP server", { timeout: 60_00
     expect(res).toMatchObject({ status: 0, stderr: "" });
     expect(held(service)).toEqual(["w2"]);
     expect(service.listTasks({}).tasks.find((t) => t.id === id)?.status).toBe("open");
-    expect(service.store.sessions.ownerOf("w1")).toBeUndefined();
-    expect(service.store.sessions.ownerOf("w2")).toBe("bob/claude");
+    expect(service.store.sessions.usersOf("w1")).toEqual([]);
+    expect(service.store.sessions.usersOf("w2")).toEqual(["bob/claude"]);
   });
 });

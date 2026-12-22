@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   legacyId TEXT, personKey TEXT, mode TEXT NOT NULL, runner TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'ok', maxConcurrent INTEGER NOT NULL DEFAULT 1,
   startedAt INTEGER NOT NULL, lastSeen INTEGER NOT NULL, lastToolAt INTEGER,
+  listeningAt INTEGER,
   PRIMARY KEY (sessionId, repoKey)
 );
 -- Who has joined a repo by running an agent on it. Sending a message does not add you:
@@ -192,6 +193,7 @@ function addMissingColumns(db: DatabaseSync): void {
   add("tasks", "offeredAt", "INTEGER");
   add("tasks", "attempts", "INTEGER NOT NULL DEFAULT 0");
   add("tasks", "files");
+  add("tasks", "approvalFor");
   add("messages", "threadId");
   add("messages", "origin");
   add("messages", "expectsReply", "INTEGER");
@@ -199,6 +201,7 @@ function addMissingColumns(db: DatabaseSync): void {
   add("messages", "toSessionId");
   add("messages", "fromSessionId");
   add("sessions", "repoLabel");
+  add("sessions", "listeningAt", "INTEGER");
   add("events", "repo");
   add("events", "eventKey");
 }

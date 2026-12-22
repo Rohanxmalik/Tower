@@ -232,9 +232,9 @@ function taskApi(cwd: string, opts: WorkerOptions, build?: BuildOptions): TaskAp
   // A 0.12 server only matches ids exactly, so the old name is asked for as well.
   const names = [opts.agentId, ...(legacyId ? [legacyId] : [])];
   const queries = names.map((forAgentId) => ({ status: "open" as const, forAgentId, ...scope }));
-  const merged = (lists: DelegatedTask[][]): DelegatedTask[] => [
-    ...new Map(lists.flat().map((t) => [t.id, t] as const)).values(),
-  ];
+  // The first list wins: a task approved for this worker is not approved for its old name.
+  const merged = (lists: DelegatedTask[][]): DelegatedTask[] =>
+    lists.flat().filter((t, i, all) => all.findIndex((other) => other.id === t.id) === i);
   if (remote) {
     const send = async <T>(tool: string, args: Record<string, unknown>): Promise<T> =>
       (await withRemote(remote, (call) => call(tool, args))) as T;

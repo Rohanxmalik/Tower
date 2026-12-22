@@ -26,6 +26,12 @@ export function parseAddress(id: string): Address | null {
   return { person: match[1]!.toLowerCase(), runner: match[2]!.toLowerCase() };
 }
 
+/** Whose agent this is: `bob`, `bob/claude` and `Bob/Codex` are all bob. A free-form id
+ * stands for itself. */
+export function personOf(agentId: string): string {
+  return parseAddress(agentId)?.person ?? agentId.toLowerCase();
+}
+
 /** One side of an address. A result with no letter or digit (a name in another script
  * turns into all dashes) is `null`, so different people can't collapse into one. */
 function slug(value: string): string | null {
@@ -90,8 +96,15 @@ function isOldHookOf(hook: Actor, other: Actor): boolean {
   return !!other.sessionId && hook.agentId === `claude-${other.sessionId.slice(0, 8)}`;
 }
 
+/** The git hooks commit for a person, whichever of their agents made the edit. */
+function commitsFor(git: Actor, other: Actor): boolean {
+  const committer = parseAddress(git.agentId);
+  return committer?.runner === "git" && committer.person === parseAddress(other.agentId)?.person;
+}
+
 export function sameActor(a: Actor, b: Actor): boolean {
   if (isOldHookOf(a, b) || isOldHookOf(b, a)) return true;
+  if (commitsFor(a, b) || commitsFor(b, a)) return true;
   return (
     sameAgent(a.agentId, b.agentId) &&
     compatible(a.sessionId, b.sessionId) &&

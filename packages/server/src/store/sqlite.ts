@@ -662,8 +662,8 @@ export class TowerStore {
     return this.tasks.create(input);
   }
 
-  getTask(id: string): DelegatedTask | undefined {
-    return this.tasks.get(id);
+  getTask(id: string, agentId?: string): DelegatedTask | undefined {
+    return this.tasks.get(id, agentId);
   }
 
   acceptTask(id: string, agentId: string): AcceptResult {

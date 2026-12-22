@@ -1,5 +1,6 @@
 import { type DatabaseSync } from "node:sqlite";
 import {
+  personOf,
   resolveRepoKey,
   type AcceptFailure,
   type ApprovalState,
@@ -18,6 +19,8 @@ export const SESSION_LIVE_MS = 45_000;
 export const LEASE_MS = 90_000;
 /** How long an agent gets to think about one broadcast before the next is put to it. */
 const OFFER_GAP_MS = 60_000;
+/** How long an approved task is left to the machine it was approved for. */
+const APPROVED_FIRST_MS = 60_000;
 /** With no sweep for this long, Tower itself was away and nobody could renew anything. */
 const OUTAGE_MS = 30_000;
 /** How often to note that Tower is running, while there are leases for it to matter to. */
@@ -35,6 +38,8 @@ interface TaskRow {
   status: string;
   assigneeAgentId: string | null;
   approval: string | null;
+  /** The person whose machine asked. NULL when 0.12 did, which only noted the agent. */
+  approvalFor: string | null;
   size: string | null;
   commitSha: string | null;
   prUrl: string | null;
@@ -48,7 +53,21 @@ interface TaskRow {
   files: string | null;
 }
 
-function rowToTask(r: TaskRow): DelegatedTask {
+const askedFor = (r: TaskRow): string | null =>
+  r.approvalFor ?? (r.assigneeAgentId === null ? null : personOf(r.assigneeAgentId));
+
+/**
+ * A yes is for one person's machine. A worker runs what it sees as approved without asking
+ * again, so to an agent of anybody else the task looks as if nobody had been asked.
+ */
+function approvalFor(r: TaskRow, agentId: string | undefined): string | null {
+  const foreign = agentId !== undefined && askedFor(r) !== personOf(agentId);
+  return r.approval === "approved" && foreign ? null : r.approval;
+}
+
+/** `agentId` is who will act on it. Without one the task is shown as the board shows it. */
+function rowToTask(r: TaskRow, agentId?: string): DelegatedTask {
+  const approval = approvalFor(r, agentId);
   return {
     id: r.id,
     repo: r.repo,
@@ -57,7 +76,7 @@ function rowToTask(r: TaskRow): DelegatedTask {
     body: r.body,
     status: r.status as TaskStatus,
     ...(r.assigneeAgentId != null ? { assigneeAgentId: r.assigneeAgentId } : {}),
-    ...(r.approval != null ? { approval: r.approval as ApprovalState } : {}),
+    ...(approval != null ? { approval: approval as ApprovalState } : {}),
     ...(r.size != null ? { size: r.size as DelegatedTask["size"] } : {}),
     ...(r.commitSha != null ? { commitSha: r.commitSha } : {}),
     ...(r.prUrl != null ? { prUrl: r.prUrl } : {}),
@@ -201,9 +220,15 @@ export class TaskStore {
       TaskRow | undefined;
   }
 
-  get(id: string): DelegatedTask | undefined {
+  get(id: string, agentId?: string): DelegatedTask | undefined {
     const row = this.row(id);
-    return row ? rowToTask(row) : undefined;
+    return row ? rowToTask(row, agentId) : undefined;
+  }
+
+  /** Whose machine a task was parked for, so who may answer. */
+  approvalOwner(idOrPrefix: string): string | undefined {
+    const row = this.row(this.resolveId(idOrPrefix) ?? idOrPrefix);
+    return row?.approval == null ? undefined : (askedFor(row) ?? undefined);
   }
 
   /** The partition a task was filed under, so notices about it can be filed there too. */
@@ -531,17 +556,30 @@ export class TaskStore {
     return Number(row!.room);
   }
 
-  /** Park an open task for human approval (remote-approve worker mode). Only an
-   * ungated task can be parked — re-parking must never reset a human's decision. Parking
-   * keeps everyone else off a task, so it follows the same rules as taking it. */
+  /** Park an open task for human approval (remote-approve worker mode), and keep everyone
+   * else off it, so this follows the same rules as taking it. Asking again must never undo
+   * a human's answer. The one exception is a yes for somebody else's machine that has gone
+   * unused: it counts for nothing here, and would leave the task approved for nobody. */
   requestApproval(id: string, caller: TaskCaller): boolean {
     const available = this.availableTo(this.known(caller));
+    const person = personOf(caller.agentId);
+    const now = this.now();
     const res = this.db
       .prepare(
-        `UPDATE tasks SET approval = 'pending', assigneeAgentId = ?, updatedAt = ?
-         WHERE id = ? AND status = 'open' AND approval IS NULL AND ${available.sql}`,
+        `UPDATE tasks SET approval = 'pending', approvalFor = ?, assigneeAgentId = ?, updatedAt = ?
+         WHERE id = ? AND status = 'open' AND ${available.sql}
+           AND (approval IS NULL
+             OR (approval = 'approved' AND approvalFor IS NOT ? AND offeredAt <= ?))`,
       )
-      .run(caller.agentId, this.now(), this.resolveId(id) ?? id, ...available.params);
+      .run(
+        person,
+        caller.agentId,
+        now,
+        this.resolveId(id) ?? id,
+        ...available.params,
+        person,
+        now - APPROVED_FIRST_MS,
+      );
     return Number(res.changes) > 0;
   }
 
@@ -717,6 +755,6 @@ export class TaskStore {
         ...parts.flatMap((p) => p.params),
         ...(filter.limit != null ? [filter.limit] : []),
       ) as unknown as TaskRow[];
-    return rows.map(rowToTask);
+    return rows.map((r) => rowToTask(r, filter.forAgentId));
   }
 }

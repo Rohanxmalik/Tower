@@ -276,6 +276,25 @@ function taskApi(cwd: string, opts: WorkerOptions, build?: BuildOptions): TaskAp
   };
 }
 
+const DIRTY = "working tree dirty";
+
+/** Also true when `git status` itself fails: a tree we cannot read is not safe to run in. */
+async function isDirty(exec: Exec, cwd: string): Promise<boolean> {
+  return (await exec("git", ["status", "--porcelain"], { cwd })).out.trim() !== "";
+}
+
+/** A retried task must not collide with the branch its earlier run left behind. */
+async function freeBranch(exec: Exec, cwd: string, base: string): Promise<string> {
+  // Bounded so a git that answers "exists" to everything cannot spin the worker forever;
+  // the checkout that follows then reports the real problem.
+  for (let attempt = 1; attempt < 100; attempt++) {
+    const name = attempt === 1 ? base : `${base}-${attempt}`;
+    const ref = ["rev-parse", "--verify", "--quiet", `refs/heads/${name}`];
+    if ((await exec("git", ref, { cwd })).code !== 0) return name;
+  }
+  return base;
+}
+
 /** One accepted task, end to end: branch → run agent → commit → push/PR → complete. */
 async function runTask(
   cwd: string,
@@ -288,18 +307,20 @@ async function runTask(
   const exec = opts.exec ?? defaultExec;
   const git = (...args: string[]) => exec("git", args, { cwd });
   const id8 = task.id.slice(0, 8);
-  const branch = `${opts.branchPrefix ?? "tower/task-"}${id8}`;
   const fail = async (result: string): Promise<void> => {
     await api.complete({ taskId: task.id, success: false, result });
     out(`❌ task ${id8} failed — ${result}`);
   };
 
-  const status = await git("status", "--porcelain");
-  if (status.out.trim() !== "") {
-    return fail("working tree dirty — refusing to run (commit or stash first)");
+  // Checked before accepting too; this catches an edit made in between.
+  if (await isDirty(exec, cwd)) {
+    return fail(`${DIRTY} — refusing to run (commit or stash first)`);
   }
   const orig = (await git("rev-parse", "--abbrev-ref", "HEAD")).out.trim() || "main";
-  await git("checkout", "-b", branch);
+  const branch = await freeBranch(exec, cwd, `${opts.branchPrefix ?? "tower/task-"}${id8}`);
+  const checkout = await git("checkout", "-b", branch);
+  // Carrying on would commit the run onto whatever branch the operator has checked out.
+  if (checkout.code !== 0) return fail(`could not create branch ${branch} — ${tail(checkout.out)}`);
   const restore = () => git("checkout", orig);
 
   // Pinned team rules ride every prompt — phone-editable guardrails, no git commit.
@@ -465,6 +486,17 @@ export async function cmdWork(
     );
   };
   let wasLow = false;
+  // Asked before accepting: a task accepted into a dirty tree can only fail, while a
+  // task left open can still be run here later or by another worker.
+  let wasDirty = false;
+  const blockedByDirtyTree = async (taskId: string): Promise<boolean> => {
+    const dirty = await isDirty(opts.exec ?? defaultExec, cwd);
+    if (dirty && !wasDirty) {
+      out(`⏸ ${DIRTY} — leaving task ${taskId.slice(0, 8)} open (commit or stash first)`);
+    }
+    wasDirty = dirty;
+    return dirty;
+  };
 
   // Presence must not flap while a long task runs (runTask can hold the loop for
   // minutes; the online window is 30s) — heartbeat on a timer, independent of ticks.
@@ -502,6 +534,7 @@ export async function cmdWork(
         if (opts.remoteApprove) {
           const approved = candidates.find((t) => t.approval === "approved");
           if (approved) {
+            if (await blockedByDirtyTree(approved.id)) continue;
             if (await api.accept(approved.id)) {
               startedAt.push(now());
               await runTask(cwd, opts, api, approved, out, noteRunFailure);
@@ -519,6 +552,7 @@ export async function cmdWork(
 
         const task = candidates[0];
         if (!task) continue;
+        if (await blockedByDirtyTree(task.id)) continue;
 
         if (!opts.auto && ask) {
           const answer = await ask(

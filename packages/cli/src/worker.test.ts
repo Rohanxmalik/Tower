@@ -158,18 +158,84 @@ describe("cmdWork (worker daemon)", () => {
     expect(git(["branch", "--list", "tower/task-*"])).toBe("");
   });
 
-  it("refuses to run on a dirty working tree and fails the task with a clear result", async () => {
+  it("worker leaves a task open when the tree is dirty", async () => {
     initRepo();
     const id = seedTask("alice", "bob", "do the thing");
     writeFileSync(join(dir, "stray.txt"), "uncommitted");
     const { out, lines } = collect();
-    await cmdWork(dir, baseOpts, out);
+    await cmdWork(dir, { ...baseOpts, ticks: 3 }, out);
     const task = taskById(id);
-    expect(task?.status).toBe("failed");
-    expect(task?.result).toContain("dirty");
-    expect(lines.join("\n")).toContain("❌");
+    expect(task?.status).toBe("open");
+    expect(task?.assigneeAgentId).toBeUndefined();
+    // said once, not on every poll
+    expect(lines.filter((l) => l.includes("dirty"))).toHaveLength(1);
+    expect(git(["branch", "--list", "tower/task-*"])).toBe("");
+  });
+
+  it("says so again if the tree is cleaned and then dirtied", async () => {
+    initRepo();
+    seedTask("alice", "bob", "first");
+    seedTask("alice", "bob", "second");
+    const stray = join(dir, "stray.txt");
+    let polls = 0;
+    const exec: Exec = (cmd, args, o) => {
+      if (cmd === "git" && args[0] === "status") {
+        polls += 1;
+        // poll 1 dirty, poll 2 clean (the first task runs), then dirty again
+        if (polls === 1 || polls > 3) writeFileSync(stray, "x");
+        else rmSync(stray, { force: true });
+      }
+      return defaultExec(cmd, args, o);
+    };
+    const { out, lines } = collect();
+    await cmdWork(dir, { ...baseOpts, cmdTemplate: "node noop.cjs", ticks: 4, exec }, out);
+    expect(lines.filter((l) => l.includes("dirty"))).toHaveLength(2);
+  });
+
+  it("does not run if the tree turns dirty between accepting and running", async () => {
+    initRepo();
+    const id = seedTask("alice", "bob", "do the thing");
+    let polls = 0;
+    const exec: Exec = (cmd, args, o) => {
+      if (cmd === "git" && args[0] === "status" && ++polls === 2) {
+        writeFileSync(join(dir, "stray.txt"), "x");
+      }
+      return defaultExec(cmd, args, o);
+    };
+    await cmdWork(dir, { ...baseOpts, exec }, collect().out);
+    expect(taskById(id)?.status).toBe("failed");
+    expect(taskById(id)?.result).toContain("dirty");
+  });
+
+  it("worker fails the task if the branch can't be created, and never commits to the current branch", async () => {
+    initRepo();
+    const id = seedTask("alice", "bob", "write out.txt");
+    git(["branch", "tower"]); // a ref named "tower" makes every tower/* branch impossible
+    const head = git(["rev-parse", "HEAD"]);
+    let ran = false;
+    const exec: Exec = (cmd, args, o) => {
+      if (cmd === "git") return defaultExec(cmd, args, o);
+      ran = true;
+      return Promise.resolve({ code: 0, out: "" });
+    };
+    await cmdWork(dir, { ...baseOpts, exec, push: true }, collect().out);
+    expect(taskById(id)?.status).toBe("failed");
+    expect(taskById(id)?.result).toContain("cannot lock ref");
+    expect(ran).toBe(false);
+    expect(git(["rev-parse", "HEAD"])).toBe(head);
     expect(git(["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
   });
+
+  it("repeat runs use tower/task-<id8>-<attempt>", async () => {
+    initRepo();
+    const id = seedTask("alice", "bob", "write out.txt again");
+    const id8 = id.slice(0, 8);
+    git(["branch", `tower/task-${id8}`]);
+    git(["branch", `tower/task-${id8}-2`]);
+    await cmdWork(dir, baseOpts, collect().out);
+    expect(taskById(id)?.commitSha).toBe(git(["rev-parse", `tower/task-${id8}-3`]));
+    expect(git(["rev-parse", `tower/task-${id8}`])).toBe(git(["rev-parse", "main"]));
+  }, 20_000);
 
   it("marks the task failed when the runner exits non-zero", async () => {
     initRepo();
@@ -346,6 +412,20 @@ describe("cmdWork --approve remote", () => {
     const { out } = collect();
     await cmdWork(dir, { ...baseOpts, remoteApprove: true }, out);
     expect(taskById(id)?.status).toBe("done");
+  });
+
+  it("leaves an approved task open while the tree is dirty", async () => {
+    initRepo();
+    const id = seedTask("alice", "bob", "approved but the tree is dirty");
+    const svc = buildService(dir);
+    svc.requestApproval({ taskId: id, agentId: "bob" });
+    svc.resolveApproval({ taskId: id, approved: true });
+    svc.store.close();
+    writeFileSync(join(dir, "stray.txt"), "uncommitted");
+    const { out, lines } = collect();
+    await cmdWork(dir, { ...baseOpts, remoteApprove: true, ticks: 3 }, out);
+    expect(taskById(id)?.status).toBe("open");
+    expect(lines.filter((l) => l.includes("dirty"))).toHaveLength(1);
   });
 
   it("never runs a rejected task", async () => {

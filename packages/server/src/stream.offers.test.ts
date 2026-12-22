@@ -1,17 +1,28 @@
 import { describe, expect, it, vi } from "vitest";
+import { createRequire } from "node:module";
+import { join } from "node:path";
 import type { SendMessageInput, TowerEvent } from "@tower/shared";
 import {
   beat,
   clock,
   connect,
+  dir,
   elapse,
+  listen,
+  newService,
+  query,
   repo,
   repoId,
   send,
   service,
   settle,
+  stop,
   useServer,
 } from "./stream.test-helpers.js";
+
+const { DatabaseSync } = createRequire(import.meta.url)(
+  "node:sqlite",
+) as typeof import("node:sqlite");
 
 useServer();
 
@@ -284,5 +295,136 @@ describe("GET /api/stream — nobody is forgotten", () => {
       ["message", "plain"],
       ["task_offered", "work"],
     ]);
+  });
+
+  const minutes = (n: number, ...windows: [string, string][]): void => {
+    for (let i = 0; i < n * 12; i++) {
+      elapse(5_000);
+      for (const [agent, session] of windows) beat(agent, session);
+    }
+  };
+
+  it("an agent that was full when its wait ended hears once it has room", async () => {
+    beat("bob/claude", "b1");
+    beat("carol/claude", "c1");
+    const carol = await connect("carol/claude", "c1");
+    const claim = { repo, repoId, branch: "main", symbols: [], purpose: "" };
+    service.claimIntent({ ...claim, agentId: "bob/claude", sessionId: "b1", files: ["a.ts"] });
+    const own = send("carol", "her own", { kind: "task" });
+    take(own, "carol/claude", "c1");
+    const x = broadcast("x", { files: ["a.ts"] }); // bob goes first: he is in that file already
+    minutes(1, ["bob/claude", "b1"], ["carol/claude", "c1"]);
+    await settle();
+    expect(offersOf(carol, x)).toHaveLength(0);
+    finish(own, "carol/claude", "c1");
+    await vi.waitFor(() => expect(offersOf(carol, x)).toHaveLength(1));
+    expect(take(x, "carol/claude", "c1").ok).toBe(true);
+  });
+
+  it("what a closed window was offered, today's window is offered again", async () => {
+    beat("bob/claude", "b1");
+    const yesterday = await connect("bob/claude", "b1");
+    const [w, x] = [broadcast("w"), broadcast("x")];
+    await yesterday.waitFor(2);
+    yesterday.close();
+    service.endSession({ agentId: "bob/claude", sessionId: "b1" });
+    beat("bob/claude", "b2");
+    const today = await connect("bob/claude", "b2");
+    expect(offersOf(today, w)).toHaveLength(1);
+    minutes(2, ["bob/claude", "b2"]);
+    await vi.waitFor(() => expect(offersOf(today, x)).toHaveLength(1));
+  });
+
+  it("offers it once ignored don't come back every time it does something else", async () => {
+    beat("bob/claude", "b1");
+    const bob = await connect("bob/claude", "b1");
+    const unwanted = [1, 2, 3, 4, 5].map((n) => broadcast(`unwanted ${n}`));
+    await bob.waitFor(5);
+    minutes(2, ["bob/claude", "b1"]);
+    for (let i = 0; i < 10; i++) {
+      const id = send("bob", `ordinary ${i}`, { kind: "task" });
+      take(id, "bob/claude", "b1");
+      minutes(1, ["bob/claude", "b1"]);
+      finish(id, "bob/claude", "b1");
+    }
+    await settle();
+    expect(bob.events().filter((e) => unwanted.includes(e.taskId!))).toHaveLength(5);
+  });
+
+  it("nor much more often when it is always busy", async () => {
+    beat("bob/claude", "b1");
+    const bob = await connect("bob/claude", "b1");
+    const unwanted = broadcast("unwanted");
+    await bob.waitFor(1);
+    for (let i = 0; i < 30; i++) {
+      const id = send("bob", `ordinary ${i}`, { kind: "task" });
+      take(id, "bob/claude", "b1");
+      elapse(20_000);
+      beat("bob/claude", "b1");
+      finish(id, "bob/claude", "b1");
+    }
+    await settle(); // ten minutes of work
+    expect(offersOf(bob, unwanted).length).toBeLessThanOrEqual(4);
+    minutes(30, ["bob/claude", "b1"]);
+    await settle(); // and it isn't given up on either, now that he has time
+    expect(offersOf(bob, unwanted).length).toBeLessThanOrEqual(6);
+  });
+
+  it("one offer reaches a client once, however late it looks", async () => {
+    beat("bob/claude", "b1");
+    const live = await connect("bob/claude", "b1");
+    const lastEventId = live.lastId();
+    live.close();
+    await vi.waitFor(() => expect(live.ended()).toBe(true));
+    const x = broadcast("x");
+    minutes(1, ["bob/claude", "b1"]); // long enough for a second, personal offer
+    const page = await fetch(query("bob/claude", "b1", { poll: "1" }), {
+      headers: { "last-event-id": lastEventId },
+    });
+    const { events } = (await page.json()) as { events: TowerEvent[] };
+    expect(events.filter((e) => e.taskId === x)).toHaveLength(1);
+    const bob = await connect("bob/claude", "b1", { lastEventId });
+    await settle();
+    expect(offersOf(bob, x)).toHaveLength(1);
+  });
+
+  it("two servers on one file don't both offer it", async () => {
+    beat("bob/claude", "b1");
+    const bob = await connect("bob/claude", "b1");
+    const second = newService();
+    const x = second.sendMessage({
+      fromAgentId: "alice/claude",
+      toAgentId: "*",
+      repo,
+      repoId,
+      kind: "task",
+      body: "x",
+    }).id;
+    second.sweep();
+    second.store.close();
+    await bob.waitFor(1);
+    await settle();
+    expect(offersOf(bob, x)).toHaveLength(1);
+  });
+
+  it("pushes what a 0.12 process wrote while the server was down", async () => {
+    beat("bob/claude", "b1");
+    const before = await connect("bob/claude", "b1");
+    send("bob", "seen");
+    await before.waitFor(1);
+    await settle();
+    const lastEventId = before.lastId();
+    before.close();
+    await stop();
+    const old = new DatabaseSync(join(dir, "tower.db"));
+    old.exec(`INSERT INTO messages (id,repo,repoKey,fromAgentId,toAgentId,kind,body,replyTo,createdAt)
+              VALUES ('m-old','${repo}','${repo}','alice','bob','message','missed',NULL,${clock.t});
+              INSERT INTO tasks (id,repo,repoKey,fromAgentId,toAgentId,body,status,createdAt,updatedAt)
+              VALUES ('t-old','${repo}','${repo}','alice','bob','missed work','open',${clock.t},${clock.t});`);
+    old.close();
+    await listen(newService());
+    const bob = await connect("bob/claude", "b1", { lastEventId });
+    await bob.waitFor(2);
+    expect(bob.bodies()).toEqual(["missed", "missed work"]);
   });
 });

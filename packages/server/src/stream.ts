@@ -87,10 +87,12 @@ export function createStreamHub(service: TowerService, opts: StreamOptions = {})
       write("sync", waiting, events.id(seq));
     }
 
-    let unsent: StoredEvent[] = []; // read already, for when the client is ready again
+    // Read already, for when the client is ready again, and whether there was more to read.
+    // Both outlive a call: the socket may fill up at any point in between.
+    let unsent: StoredEvent[] = [];
+    let more = false;
     const pump = (): void => {
       if (closed || full) return;
-      let more = false;
       if (unsent.length === 0) {
         const batch = service.store.eventsAfter(seq, to);
         unsent = batch.events;

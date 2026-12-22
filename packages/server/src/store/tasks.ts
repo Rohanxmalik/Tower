@@ -17,8 +17,6 @@ export const SESSION_FIRST_MS = 10_000;
 export const SESSION_LIVE_MS = 45_000;
 /** How long a task stays with a session that has gone quiet. */
 export const LEASE_MS = 90_000;
-/** How long an agent gets to think about one broadcast before the next is put to it. */
-const OFFER_GAP_MS = 60_000;
 /** How long an approved task is left to the machine it was approved for. */
 const APPROVED_FIRST_MS = 60_000;
 /** With no sweep for this long, Tower itself was away and nobody could renew anything. */
@@ -149,11 +147,11 @@ interface KnownCaller extends TaskCaller {
  * Session `s` works on the repository this task is filed under. Rows sit under the root
  * commit or under the bare remote name, depending on what the sender knew.
  */
-const SAME_REPO = `(s.repoKey = tasks.repoKey OR s.repoLabel = tasks.repoKey
+export const SAME_REPO = `(s.repoKey = tasks.repoKey OR s.repoLabel = tasks.repoKey
   OR s.repoKey = norm_repo(tasks.repo))`;
 
 /** Another agent's tasks that still count: a lease that ran out is as good as gone. */
-const HELD = "held.status = 'accepted' AND held.leaseUntil >= ?";
+export const HELD = "held.status = 'accepted' AND held.leaseUntil >= ?";
 
 /** True while an open session could take this task itself, so a worker should wait. Not
  * for one that would be refused: then both would wait, and for nothing. */
@@ -436,84 +434,12 @@ export class TaskStore {
     };
   }
 
-  /** This agent has been offered the task as it stands, and had room for it. */
-  noteOffered(id: string, agentId: string): void {
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO task_offers (taskId, agentId, offeredAt, at)
-         SELECT id, ?, COALESCE(offeredAt, createdAt), ? FROM tasks WHERE id = ?`,
-      )
-      .run(agentId, this.now(), id);
-  }
-
-  /** It has just filled up, so whatever else it was offered it cannot take now. Ask again
-   * when it has room, whether or not it gets round to saying so. */
-  forgetOffersIfFull(caller: TaskCaller): void {
-    if (this.room(caller) > 0) return;
-    this.db
-      .prepare(
-        `DELETE FROM task_offers
-         WHERE agentId = ? AND taskId IN (SELECT id FROM tasks WHERE status = 'open')`,
-      )
-      .run(caller.agentId);
-  }
-
-  /**
-   * The broadcast to put to this agent next: the one that has waited longest among those
-   * it could take now and has not been offered yet, on any repo it is working on.
-   */
-  nextFor(agentId: string): string | undefined {
-    const now = this.now();
-    const live = [agentId, now - SESSION_LIVE_MS];
-    const here = `s.agentId = ? AND s.lastSeen >= ? AND s.status = 'ok'
-      AND s.mode IN ('listening', 'worker')`;
-    const row = this.db
-      .prepare(
-        `SELECT id FROM tasks
-         WHERE status = 'open' AND toAgentId = '*' AND fromAgentId <> ?
-           AND (approval IS NULL OR approval = 'approved')
-           AND EXISTS (SELECT 1 FROM sessions s WHERE ${here} AND ${SAME_REPO})
-           AND NOT EXISTS (SELECT 1 FROM task_holds h
-             WHERE h.taskId = tasks.id AND h.agentId = ? AND h.until > ?)
-           AND NOT EXISTS (SELECT 1 FROM task_offers o
-             WHERE o.taskId = tasks.id AND o.agentId = ?
-               AND o.offeredAt = COALESCE(tasks.offeredAt, tasks.createdAt))
-           AND (SELECT COUNT(*) FROM tasks held WHERE ${HELD} AND held.assigneeAgentId = ?)
-             < (SELECT MAX(s.maxConcurrent) FROM sessions s WHERE ${here})
-         ORDER BY createdAt, rowid LIMIT 1`,
-      )
-      .get(agentId, ...live, agentId, now, agentId, now, agentId, ...live);
-    return row && String(row.id);
-  }
-
-  /** Agents to look for work for: there is some, they are here, and they have had time to
-   * think about the last thing they were offered. */
-  waitingForWork(): string[] {
-    const now = this.now();
-    const rows = this.db
-      .prepare(
-        `SELECT DISTINCT agentId FROM sessions s
-         WHERE lastSeen >= ? AND status = 'ok' AND mode IN ('listening', 'worker')
-           AND EXISTS (SELECT 1 FROM tasks WHERE status = 'open' AND toAgentId = '*')
-           AND NOT EXISTS (SELECT 1 FROM task_offers o WHERE o.agentId = s.agentId AND o.at > ?)`,
-      )
-      .all(now - SESSION_LIVE_MS, now - OFFER_GAP_MS);
-    return rows.map((r) => String(r.agentId));
-  }
-
-  /** Offers for tasks that are no longer open have served their purpose. */
-  pruneOffers(): void {
-    this.db.exec(
-      `DELETE FROM task_offers WHERE taskId NOT IN (SELECT id FROM tasks WHERE status = 'open')`,
-    );
-  }
-
   /**
    * Is this offer still worth waking the agent for? Not if the task is gone or has been
    * offered again since, and not if the agent would only be told to wait: it would give
    * up, and it is sent an offer of its own when the time comes.
    */
-  stillOffered(id: string, key: string, caller: TaskCaller): boolean {
+  stillOffered(id: string, key: string, caller: TaskCaller): number | undefined {
     const who = this.known(caller);
     const held = this.notHeld(who);
     const cap = this.withinCap(who);
@@ -524,7 +450,8 @@ export class TaskStore {
       )
       .get(id, ...held.params, ...cap.params) as unknown as TaskRow | undefined;
     // The key of a repeated offer starts with the first one's.
-    return row !== undefined && `${key}:`.startsWith(`${offerKey(row)}:`);
+    if (!row || !`${key}:`.startsWith(`${offerKey(row)}:`)) return undefined;
+    return row.offeredAt ?? row.createdAt;
   }
 
   /** What an agent that just arrived should be offered, oldest first. All that is sent to
@@ -541,12 +468,12 @@ export class TaskStore {
     let room = this.room(caller);
     return rows
       .filter((r) => !(r.toAgentId === "*" && r.fromAgentId === caller.agentId))
-      .filter((r) => this.stillOffered(r.id, offerKey(r), caller))
+      .filter((r) => this.stillOffered(r.id, offerKey(r), caller) !== undefined)
       .filter((r) => r.toAgentId !== "*" || room-- > 0)
       .map(offerOf);
   }
 
-  private room({ agentId, sessionId, maxConcurrent }: TaskCaller): number {
+  room({ agentId, sessionId, maxConcurrent }: TaskCaller): number {
     const row = this.db
       .prepare(
         `SELECT COALESCE(?, (SELECT MAX(maxConcurrent) FROM sessions WHERE sessionId = ?), 1) - (

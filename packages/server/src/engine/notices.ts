@@ -11,9 +11,11 @@ export type ReleaseKind = "completed" | "released" | "expired";
 
 /** How many symbols a notice names before summarising the rest. */
 const NAMED = 3;
-/** They are the holder's text in Tower's message, so only as much as a name needs. */
+/** They are the holder's text in Tower's message, so only as much as a name needs: no
+ * spaces to write a sentence with. */
 const NAME_LENGTH = 80;
-const plain = (name: string): string => name.replace(/[\p{C}`]/gu, "").slice(0, NAME_LENGTH);
+const plain = (name: string): string =>
+  name.replace(/[^\p{L}\p{N}_$./\\@#()<>[\]-]+/gu, "_").slice(0, NAME_LENGTH);
 
 function scopeOf(claim: Claim): string {
   const named = claim.symbols.filter((s) => s.symbol !== "").map((s) => `${plain(s.symbol)}()`);
@@ -28,8 +30,8 @@ function scopeOf(claim: Claim): string {
 export function releaseNotice(claim: Claim, how: ReleaseKind, commitSha?: string): string {
   const ended =
     how === "expired"
-      ? `${claim.agentId}'s claim expired`
-      : `${claim.agentId} ${how} their claim${commitSha ? ` (commit ${commitSha.slice(0, 7)})` : ""}`;
+      ? `${plain(claim.agentId)}'s claim expired`
+      : `${plain(claim.agentId)} ${how} their claim${commitSha ? ` (commit ${commitSha.slice(0, 7)})` : ""}`;
   return `${scopeOf(claim)} ${ended} and is free again. Claim it to carry on.`;
 }
 

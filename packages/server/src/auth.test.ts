@@ -29,6 +29,7 @@ describe("parseMembers", () => {
     ["no name", `:${A}`],
     ["a space inside the token", "alice:0123456789 0123456789"],
     ["name and token the wrong way round", `${MADE}:alice-the-first-of-many`],
+    ["a short token the wrong way round", `${A}:alice-from-sales`],
     ["a name as long as a token", `${"0123456789".repeat(4)}:${A}`],
     ["people separated by a semicolon", `alice:${A};bob:${B}`],
     ["people separated by a bar", `alice:${A}|bob:${B}`],

@@ -57,6 +57,7 @@ export function parseMembers(value: string | undefined, sharedToken?: string): M
     if (token.length < MIN_TOKEN_LENGTH) {
       fail(`has a token shorter than ${MIN_TOKEN_LENGTH} characters`);
     }
+    if (person.length > token.length) fail(`has a name longer than its token. Are they swapped`);
     if (!TOKEN.test(token)) {
       fail(`has a token with a character that can't be in one. Separate people with commas`);
     }

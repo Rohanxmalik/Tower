@@ -34,9 +34,9 @@ describe("heartbeat_worker with ended", () => {
     expect(svc.boardSnapshot().workers.map((w) => w.agentId)).not.toContain("carol/claude");
   });
 
-  it("is an ordinary heartbeat without a session", () => {
+  it("does nothing without a session: there is no telling which one is over", () => {
     const svc = new TowerService({ store: new TowerStore() });
-    svc.heartbeatWorker({ ...beat, ended: true });
-    expect(svc.boardSnapshot().workers.map((w) => w.agentId)).toEqual(["bob/claude"]);
+    expect(svc.heartbeatWorker({ ...beat, ended: true })).toEqual({ ok: true });
+    expect(svc.boardSnapshot().workers).toEqual([]);
   });
 });

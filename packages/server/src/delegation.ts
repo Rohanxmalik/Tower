@@ -62,13 +62,15 @@ export class Delegation {
   }
 
   /**
-   * Put the next broadcast to an agent that could do with one. Agents are not woken for
-   * work they have no room for, so somebody has to come back to them: when they finish,
-   * when they lose a race, and every few seconds for everything else (see `sweep`).
+   * Put the next broadcast to an agent that could do with one, in one of its windows. Nobody
+   * is woken for work they have no room for, so somebody has to come back to them: when they
+   * finish, when they lose a race, and every few seconds for everything else (see `sweep`).
    */
-  private offerNext(agentId: string): void {
-    const next = this.store.tasks.nextFor(agentId);
-    if (next) this.store.offerTask(next, { toAgentId: agentId });
+  private offerNext(agentId: string, sessionId?: string): void {
+    for (const window of this.store.offers.windowsOf(agentId, sessionId)) {
+      const next = this.store.offers.nextFor(window);
+      if (next) return this.store.offerTask(next, { to: window });
+    }
   }
 
   /** Give agents who could start on a broadcast's files at once a head start on the rest. */
@@ -92,9 +94,9 @@ export class Delegation {
   private tryAccept({ taskId, ...caller }: AcceptTaskInput): AcceptTaskOutput {
     const { ok, reason, retryAfterMs } = this.store.tasks.accept(taskId, caller);
     if (!ok) {
-      if (reason === "at_capacity") this.store.tasks.forgetOffersIfFull(caller);
+      if (reason === "at_capacity") this.filledUp(caller);
       // Someone else got there first, so there may be something else for this one.
-      if (reason === "already_accepted") this.offerNext(caller.agentId);
+      if (reason === "already_accepted") this.offerNext(caller.agentId, caller.sessionId);
       return {
         ok,
         task: null,
@@ -102,9 +104,13 @@ export class Delegation {
         ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       };
     }
-    this.store.tasks.forgetOffersIfFull(caller);
+    this.filledUp(caller);
     const id = this.store.tasks.resolveId(taskId) ?? taskId;
     return { ok, task: this.store.getTask(id, caller.agentId) ?? null };
+  }
+
+  private filledUp(caller: Omit<AcceptTaskInput, "taskId">): void {
+    if (this.store.tasks.room(caller) <= 0) this.store.offers.filledUp(caller.agentId);
   }
 
   complete(input: CompleteTaskInput): boolean {
@@ -121,7 +127,7 @@ export class Delegation {
       }
       const task = this.store.getTask(this.store.tasks.resolveId(input.taskId)!)!;
       this.announceResult(task, input);
-      this.offerNext(input.agentId);
+      this.offerNext(input.agentId, input.sessionId);
       return task;
     });
     if (done) this.hooks.finished(done);
@@ -181,13 +187,16 @@ export class Delegation {
       // They were not even offered it while someone better placed had first call.
       this.store.transaction(() => {
         for (const { taskId, agentId } of this.store.tasks.releaseHolds()) {
-          this.store.offerTask(taskId, { toAgentId: agentId });
+          for (const window of this.store.offers.windowsOf(agentId)) {
+            this.store.offerTask(taskId, { to: window });
+          }
         }
       });
     }
-    const idle = this.store.tasks.waitingForWork();
-    if (idle.length === 0) return;
-    this.store.transaction(() => idle.forEach((agentId) => this.offerNext(agentId)));
+    for (const window of this.store.offers.idle()) {
+      const next = this.store.offers.nextFor(window, { settled: true });
+      if (next) this.store.offerTask(next, { to: window });
+    }
   }
 
   /** The editor closed. No need to wait for its leases to run out. */

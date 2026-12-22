@@ -3,7 +3,7 @@ import { normalizeRepoUrl, parseAddress } from "@tower/shared";
 import { transaction } from "./tx.js";
 
 /** Raise this with every change to the DDL or the steps below, or existing files skip it. */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS claims (
@@ -104,11 +104,13 @@ CREATE TABLE IF NOT EXISTS threads (
 CREATE TABLE IF NOT EXISTS settings (
   repoKey TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (repoKey, key)
 );
--- Which open broadcasts an agent has been offered while it had room for one. It is offered
--- each only once, unless it turned out to be too busy to take it.
-CREATE TABLE IF NOT EXISTS task_offers (
-  taskId TEXT NOT NULL, agentId TEXT NOT NULL, offeredAt INTEGER NOT NULL, at INTEGER NOT NULL,
-  PRIMARY KEY (taskId, agentId)
+-- Which broadcasts each window has been told about while it had room for one. It is told
+-- once, unless it filled up straight after and never got to answer ("again").
+CREATE TABLE IF NOT EXISTS window_offers (
+  taskId TEXT NOT NULL, agentId TEXT NOT NULL, sessionId TEXT NOT NULL,
+  offeredAt INTEGER NOT NULL, at INTEGER NOT NULL,
+  times INTEGER NOT NULL DEFAULT 1, again INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (taskId, agentId, sessionId)
 );
 -- Agents that should let someone better placed take a task first, until a moment passes.
 CREATE TABLE IF NOT EXISTS task_holds (

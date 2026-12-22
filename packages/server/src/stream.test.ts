@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { join } from "node:path";
+import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { get } from "node:http";
 import type { TowerEvent } from "@tower/shared";
@@ -7,6 +9,7 @@ import {
   beat,
   clock,
   connect,
+  dir,
   listen,
   newService,
   query,
@@ -19,6 +22,10 @@ import {
   stop,
   useServer,
 } from "./stream.test-helpers.js";
+
+const { DatabaseSync } = createRequire(import.meta.url)(
+  "node:sqlite",
+) as typeof import("node:sqlite");
 
 useServer();
 
@@ -294,6 +301,36 @@ describe("GET /api/stream — one client can't hurt the others", () => {
     clearInterval(pulse);
     expect(longest).toBeLessThan(700);
   }, 30_000);
+
+  it("catching up doesn't stop at the end of a batch, however the socket fills", async () => {
+    for (const [round, size] of [200, 1_000, 5_000].entries()) {
+      const early = await connect("bob/claude", "b1");
+      const lastEventId = early.lastId();
+      early.close();
+      service.store.transaction(() => {
+        for (let i = 0; i < 250; i++) send("bob", `${round}-${i} ${"x".repeat(size)}`);
+      });
+      const bob = await connect("bob/claude", "b1", { lastEventId });
+      await vi.waitFor(() => expect(bob.events().length).toBe(250), { timeout: 5_000 });
+      bob.close();
+    }
+  }, 30_000);
+
+  it("reading offers writes nothing, so a busy disk doesn't hold the server up", () => {
+    beat("bob/claude", "b1");
+    for (let i = 0; i < 20; i++) send("bob", `t${i}`, { kind: "task" });
+    const to = { agentId: "bob/claude", sessionId: "b1", repo, repoId };
+    const other = new DatabaseSync(join(dir, "tower.db"));
+    other.exec("BEGIN IMMEDIATE");
+    const started = performance.now();
+    const caughtUp = service.store.eventsAfter(0, to).events;
+    const synced = service.store.waitingFor(to);
+    const took = performance.now() - started;
+    other.exec("ROLLBACK");
+    other.close();
+    expect([caughtUp.length, synced.length]).toEqual([20, 20]);
+    expect(took).toBeLessThan(1_000);
+  });
 
   it("a quiet stream doesn't re-read everything that was for somebody else", () => {
     for (let i = 0; i < 5; i++) send("carol", `n${i}`);

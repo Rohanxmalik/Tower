@@ -295,6 +295,13 @@ describe("session ids", () => {
     }
   });
 
+  it("of people without a token are kept from the ones who have one", async () => {
+    const [alice, shared] = [await as(ALICE), await as(SHARED)];
+    await shared("claim_intent", { agentId: "carol/claude", sessionId: SECRET, ...claimArgs });
+    expect(JSON.stringify(await alice("list_claims", {}))).not.toContain(SECRET);
+    expect(JSON.stringify(await shared("list_claims", {}))).toContain(SECRET);
+  });
+
   it("known only from a claim are still his", async () => {
     const [alice, bob] = [await as(ALICE), await as(BOB)];
     await bob("claim_intent", { ...bobs, ...claimArgs });
@@ -399,6 +406,8 @@ describe("saying goodbye", () => {
     const bob = await as(BOB);
     const bye = { agentId: "bob/claude", sessionId: "b1", repo, runner: "claude", ended: true };
     expect((await bob("heartbeat_worker", bye)).ok).toBe(true);
+    const { sessionId: _none, ...anonymous } = bye;
+    expect((await bob("heartbeat_worker", anonymous)).ok).toBe(true);
     expect(service.boardSnapshot().workers).toEqual([]);
   });
 });

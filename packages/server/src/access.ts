@@ -82,11 +82,15 @@ export class Access {
       : this.touch(parkedBy, "That task would run on their machine: it");
   }
 
-  /** Claims as this caller may see them. A session id is what proves a window is itself,
-   * so it is shown to its owner only, whose client needs it to let go of its claims. */
+  /** Claims as this caller may see them. A session id is what proves a window is itself, so
+   * it is shown to its owner only, whose client needs it to let go of its claims. Behind the
+   * shared token there is no telling who is asking: they see those of people without one. */
   claims(claims: Claim[]): Claim[] {
+    if (this.listed.size === 0) return claims;
     return claims.map((claim) => {
-      if (!claim.sessionId || !this.touch(claim.agentId, "")) return claim;
+      const owner = personOf(claim.agentId);
+      const shown = this.caller.person ? owner === this.caller.person : !this.listed.has(owner);
+      if (shown || !claim.sessionId) return claim;
       const { sessionId: _hidden, ...rest } = claim;
       return rest;
     });

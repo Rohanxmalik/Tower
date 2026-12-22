@@ -29,6 +29,8 @@ export interface StoredEvent {
   key: string;
   refId: string;
   payload: string;
+  /** 1 when it was meant for this one window. */
+  byName: number;
 }
 
 export interface Batch {
@@ -128,8 +130,10 @@ export class EventStore {
       .prepare(
         // The last condition: what this window did itself is no news to it. When it isn't
         // known which window did it, it counts as this one, except for an offer by name:
-        // that is work somebody handed to their own agent.
-        `SELECT seq, type, eventKey AS key, refId, payload FROM events
+        // that is work somebody handed to their own agent. And of several offers of one
+        // task only the newest: a client can't tell that they are the same.
+        `SELECT seq, type, eventKey AS key, refId, payload, toSessionId IS NOT NULL AS byName
+         FROM events
          WHERE seq > ? AND ${repo.sql} AND ${mine.sql}
            AND (toSessionId IS NULL OR ? IS NULL OR toSessionId = ?)
            AND (type = 'task_offered' OR NOT EXISTS (
@@ -137,6 +141,11 @@ export class EventStore {
            AND NOT (fromAgentId = ? AND CASE
              WHEN fromSessionId IS NOT NULL THEN ? IS NULL OR fromSessionId = ?
              ELSE type <> 'task_offered' OR toAgentId = '*' END)
+           AND NOT (type = 'task_offered' AND EXISTS (
+             SELECT 1 FROM events later
+             WHERE later.refId = events.refId AND later.type = 'task_offered'
+               AND later.seq > events.seq AND later.toAgentId IN (events.toAgentId, ?)
+               AND (later.toSessionId IS NULL OR later.toSessionId = ?)))
          ORDER BY seq LIMIT ?`,
       )
       .all(
@@ -149,11 +158,15 @@ export class EventStore {
         to.agentId,
         session,
         session,
+        to.agentId,
+        session,
         BATCH,
       ) as unknown as StoredEvent[];
     const more = events.length === BATCH;
     // Past everything that was for others too, or it would be read again every time.
-    return { events, more, seq: more ? events.at(-1)!.seq : Math.max(seq, latest) };
+    // Another process may have added some since `latest`, and they are in here as well.
+    const last = events.at(-1)?.seq ?? seq;
+    return { events, more, seq: more ? last : Math.max(last, latest) };
   }
 
   /** Forget old events, always from the start: a hole further on could not be noticed by

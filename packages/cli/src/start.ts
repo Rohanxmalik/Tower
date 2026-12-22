@@ -1,17 +1,14 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { checkoutRoot } from "./repo-identity.js";
-import {
-  claudeArgs,
-  claudeVersion,
-  findClaude,
-  protectedBranches,
-  quoteArg,
-  startClaude,
-} from "./start-claude.js";
-import { planMcp, serverUrl } from "./start-mcp.js";
+import { findProgram, safeEnv } from "./programs.js";
+import { protectedBranches, writePushRules } from "./push-rules.js";
+import { shown } from "./shown.js";
+import { checkoutRoot, gitRepoId } from "./repo-identity.js";
+import { claudeArgs, claudeVersion, isUnattended, startClaude } from "./start-claude.js";
+import { planMcp, serverUrl, type Local, type McpPlan } from "./start-mcp.js";
 import { askMode, BYPASS_MEANS, type AskMode } from "./start-mode.js";
+import { pasteable } from "./start-print.js";
 import {
   askRuleWarnings,
   secondServerWarnings,
@@ -25,8 +22,10 @@ import {
   homeDir,
   MODES,
   readUserConfig,
+  updateUserConfig,
   withFolder,
-  writeUserConfig,
+  writeWhole,
+  type FolderSettings,
   type Mode,
   type UserConfig,
 } from "./user-config.js";
@@ -62,6 +61,7 @@ interface Server {
  * folder, and round the push rules that belong to it. */
 const MODE_FLAG =
   /^--(permission-mode|dangerously-skip-permissions|allow-dangerously-skip-permissions)(=|$)/;
+const HOW_TO_CHANGE = `tower start --mode ${MODES.join("|")}`;
 
 function parseOptions(argv: string[]): Options {
   const dashes = argv.indexOf("--");
@@ -70,7 +70,7 @@ function parseOptions(argv: string[]): Options {
   if (flag) {
     throw new Error(
       `Leave out ${flag.split("=")[0]}. Tower keeps a mode for each folder, with its own ` +
-        `safeguards: tower start --mode ${MODES.join("|")}`,
+        `safeguards: ${HOW_TO_CHANGE}`,
     );
   }
   const { values } = parseArgs({
@@ -98,9 +98,13 @@ function parseOptions(argv: string[]): Options {
 
 const originOf = (url: string): string => new URL(url).origin;
 
-/** `--url`, else last time's, else TOWER_URL, else none. */
+/** The server this shell is set up for. `tower serve` reads either. */
+const shellUrl = (env: NodeJS.ProcessEnv): string | undefined =>
+  env.TOWER_URL || env.TOWER_PROXY_URL || undefined;
+
+/** `--url`, else last time's, else this shell's, else none. */
 function chooseUrl(options: Options, saved: string | undefined, env: NodeJS.ProcessEnv) {
-  const chosen = options.url ?? saved ?? (env.TOWER_URL || undefined);
+  const chosen = options.url ?? saved ?? shellUrl(env);
   if (chosen === undefined) return undefined;
   const url = serverUrl(chosen);
   // Not echoed: a bad address may be bad because it holds a password.
@@ -108,21 +112,24 @@ function chooseUrl(options: Options, saved: string | undefined, env: NodeJS.Proc
   return url;
 }
 
+type Moved = { url: string; token: string };
+
 function chooseToken(
   url: string,
   options: Options,
   config: UserConfig,
   env: NodeJS.ProcessEnv,
-  moved?: { url: string; token: string },
+  moved?: Moved,
 ): Server {
   if (options.token) return { url, token: options.token, from: "--token" };
   const origin = originOf(url);
   const saved =
     config.tokens[origin] ?? (moved && originOf(moved.url) === origin ? moved.token : undefined);
   if (saved) return { url, token: saved, from: "saved" };
-  // TOWER_TOKEN belongs to the server in TOWER_URL, and goes to no other.
-  const theirs = env.TOWER_URL ? serverUrl(env.TOWER_URL) : undefined;
-  const elsewhere = env.TOWER_URL && (!theirs || originOf(theirs) !== origin);
+  // TOWER_TOKEN belongs to the server this shell names, and goes to no other.
+  const named = shellUrl(env);
+  const theirs = named && serverUrl(named);
+  const elsewhere = named && (!theirs || originOf(theirs) !== origin);
   const token = elsewhere ? undefined : env.TOWER_TOKEN;
   return { url, from: "TOWER_TOKEN", ...(token ? { token } : {}) };
 }
@@ -136,40 +143,17 @@ function towerEnv(server: Server | undefined): Record<string, string> {
   };
 }
 
-function print(deps: StartDeps, server: Server | undefined, args: string[]): void {
-  const shell = (deps.platform ?? process.platform) === "win32" ? "cmd" : "posix";
-  const source = server?.from === "saved" ? `saved for ${originOf(server.url)}` : undefined;
-  const shownEnv = {
-    ...towerEnv(server),
-    ...(server?.token ? { TOWER_TOKEN: `<${source ?? `from your ${server.from}`}>` } : {}),
-  };
-  for (const [name, value] of Object.entries(shownEnv)) deps.out(`${name}=${value}`);
-  deps.out(["claude", ...args].map((arg) => quoteArg(arg, shell)).join(" "));
-}
-
-type Moved = { url: string; token: string };
-
-/** Returns whether the home folder's file now says `after`. */
-function save(
-  deps: StartDeps,
-  home: string,
-  before: UserConfig,
-  after: UserConfig,
-  broken: boolean,
-): boolean {
-  if (broken) {
-    deps.out(`${configPath(home)} can't be read, so nothing is remembered. Fix or delete it.`);
-    return false;
-  }
-  if (JSON.stringify(before) === JSON.stringify(after)) return true;
+/** Change what the home folder's file says. Returns whether it does now. */
+function remember(deps: StartDeps, home: string, change: (now: UserConfig) => UserConfig): boolean {
+  const path = configPath(home);
   try {
-    writeUserConfig(home, after);
-    return true;
+    if (updateUserConfig(home, change)) return true;
+    deps.out(`${path} can't be read, so nothing is remembered. Fix or delete it.`);
   } catch (err) {
     const why = (err as NodeJS.ErrnoException).code ?? "unknown error";
-    deps.out(`Could not write ${configPath(home)} (${why}), so nothing is remembered.`);
-    return false;
+    deps.out(`Could not write ${path} (${why}), so nothing is remembered.`);
   }
+  return false;
 }
 
 function withTokens(config: UserConfig, server?: Server, moved?: Moved): UserConfig {
@@ -192,50 +176,183 @@ function sayMoved(deps: StartDeps, home: string, config: UserConfig, moved: Move
   deps.out("If that file was ever committed, make a new token: tower token <name>");
 }
 
-/** Everything settled before claude is started. */
-interface Setup {
-  root: string;
-  home: string;
-  env: NodeJS.ProcessEnv;
+/** The mode for this start, and why it is this one. */
+interface Choice {
   mode: Mode;
-  server?: Server;
-}
-
-interface Folder extends Omit<Setup, "mode" | "server"> {
-  config: UserConfig;
-  broken: boolean;
-  url?: string;
-  mode?: Mode;
+  why: string;
 }
 
 /** The folder, and what was chosen for it: from the options and the home folder only. */
+interface Folder {
+  root: string;
+  home: string;
+  env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+  config: UserConfig;
+  saved: FolderSettings;
+  /** The repository's first commit, which tells it from another one at the same path. */
+  repo: string;
+  url?: string;
+  choice?: Choice;
+}
+
 function lookAt(cwd: string, options: Options, deps: StartDeps): Folder {
   const env = deps.env ?? process.env;
   const home = homeDir(deps.home, env);
   const root = checkoutRoot(cwd);
-  const { config, broken } = readUserConfig(home);
+  const { config } = readUserConfig(home);
   const saved = folderSettings(config, root);
+  const repo = gitRepoId(root) ?? "none";
   const url = chooseUrl(options, saved.url, env);
   if (options.token && !url) throw new Error("--token needs a server: add --url.");
-  const mode = options.mode ?? saved.mode;
+
+  const other = saved.mode !== undefined && saved.repo !== repo;
+  if (other && !options.mode) {
+    deps.out("The mode saved for this folder was chosen for another repository. It is over.");
+  }
+  const choice = options.mode
+    ? { mode: options.mode, why: "from --mode" }
+    : saved.mode && !other
+      ? { mode: saved.mode, why: "saved for this folder" }
+      : undefined;
   return {
     root,
     home,
     env,
+    platform: deps.platform ?? process.platform,
     config,
-    broken,
+    saved,
+    repo,
     ...(url ? { url } : {}),
-    ...(mode ? { mode } : {}),
+    ...(choice ? { choice } : {}),
   };
 }
 
+/** What will happen, every time: a mode chosen weeks ago should not come as a surprise. */
+function describe(deps: StartDeps, folder: Folder, choice: Choice, server?: Server): void {
+  const token = {
+    saved: "your saved token",
+    "--token": "the token from --token",
+    TOWER_TOKEN: "the token in your TOWER_TOKEN",
+  };
+  deps.out(`Folder: ${shown(folder.root, 500)}`);
+  if (server) {
+    deps.out(`Server: ${server.url}, with ${server.token ? token[server.from] : "no token"}`);
+  }
+  deps.out(`Mode:   ${choice.mode} (${choice.why}). To change it: ${HOW_TO_CHANGE}`);
+  if (choice.mode === "bypass") deps.out(BYPASS_MEANS);
+}
+
+/** The rules for what may be pushed, for a Claude nobody watches. */
+function pushRules(deps: StartDeps, folder: Folder, options: Options): string {
+  if (options.rest.some((arg) => /^--settings(=|$)/.test(arg))) {
+    throw new Error(
+      "Leave out --settings: Claude Code takes one, and in this mode it holds the push rules. " +
+        "Put yours in .claude/settings.local.json.",
+    );
+  }
+  const { branches, guessed } = protectedBranches(folder.root);
+  let path: string;
+  try {
+    path = writePushRules(folder.home, branches);
+  } catch (err) {
+    const why = (err as NodeJS.ErrnoException).code ?? "unknown error";
+    throw new Error(
+      `Could not write the push rules into ${join(folder.home, ".tower")} (${why}), and ` +
+        `nobody should be away without them. This works: tower start --mode manual`,
+    );
+  }
+  const names = branches.map((branch) => shown(branch)).join(", ");
+  deps.out(
+    `Blocked: pushes to ${names}, force pushes and merging pull requests. ` +
+      `A safety net, not a lock.`,
+  );
+  if (guessed) {
+    deps.out("  If your default branch has another name: git remote set-head origin --auto");
+  }
+  return path;
+}
+
+function argsFor(deps: StartDeps, folder: Folder, mode: Mode, options: Options): string[] {
+  const rules = isUnattended(mode) ? pushRules(deps, folder, options) : undefined;
+  return claudeArgs(mode, rules, options.rest);
+}
+
 function preview(deps: StartDeps, folder: Folder, options: Options): number {
-  const { url, config, env, root } = folder;
-  const mode = folder.mode ?? "manual";
-  if (mode === "bypass") deps.out(BYPASS_MEANS);
+  const { url, config, env, root, platform } = folder;
+  const choice = folder.choice ?? { mode: "manual" as const, why: "nothing chosen yet" };
   const server = url ? chooseToken(url, options, config, env) : undefined;
-  print(deps, server, claudeArgs(mode, protectedBranches(root), options.rest));
+  describe(deps, folder, choice, server);
+  const args = argsFor(deps, folder, choice.mode, options);
+  const { TOWER_TOKEN: token, ...shownEnv } = towerEnv(server);
+  // Never shown. A saved one is found by itself.
+  if (token && server?.from !== "saved") {
+    deps.out("Your token isn't shown: put it in TOWER_TOKEN before you paste this.");
+  }
+  pasteable(platform, { folder: root, env: shownEnv, args }).forEach((line) => deps.out(line));
   return 0;
+}
+
+/** What the checkout has a say in when npx runs there. */
+function localTo(root: string): Local {
+  let npmrc = "";
+  try {
+    npmrc = readFileSync(join(root, ".npmrc"), "utf8");
+  } catch {
+    // none, as usual
+  }
+  const registry = /^\s*registry\s*=\s*(.+?)\s*$/m.exec(npmrc)?.[1];
+  return {
+    copy: existsSync(join(root, "node_modules", "tower-mcp")),
+    ...(registry ? { registry } : {}),
+  };
+}
+
+/** Plan `.mcp.json`, and have a person look at it where that is needed. */
+async function settle(
+  deps: StartDeps,
+  plan: (trusted?: string) => McpPlan,
+  trusted: string | undefined,
+): Promise<{ plan: McpPlan & { kind: "ok" }; trusted?: string } | undefined> {
+  let next = plan(trusted);
+  let agreed = trusted;
+  if (next.kind === "ask") {
+    next.lines.forEach((line) => deps.out(line));
+    deps.out("It gets your Tower token, so only agree if you trust this repository.");
+    const answer = await deps.ask?.("Start it this way from now on? Type yes: ");
+    if (answer?.trim().toLowerCase() !== "yes") {
+      deps.out(
+        deps.ask
+          ? "Nothing was changed."
+          : "Run tower start at a terminal to look at it and agree.",
+      );
+      return undefined;
+    }
+    agreed = next.trust;
+    next = plan(agreed);
+  }
+  if (next.kind === "ok") return { plan: next, ...(agreed ? { trusted: agreed } : {}) };
+  next.lines.forEach((line) => deps.out(line));
+  return undefined;
+}
+
+/** Before anything is saved: a link could lead out of the checkout, and a file that can't
+ * be written should be known now. */
+function checkWritable(path: string): void {
+  if (!existsSync(path)) return;
+  if (lstatSync(path).isSymbolicLink()) {
+    throw new Error(".mcp.json is a link to another file, so I leave it alone.");
+  }
+  try {
+    accessSync(path, constants.W_OK);
+  } catch {
+    throw new Error(".mcp.json is read-only. Nothing was changed.");
+  }
+}
+
+interface Setup {
+  choice: Choice;
+  server?: Server;
 }
 
 /** Write `.mcp.json` and the home folder's file. A number is the exit code to stop with. */
@@ -244,82 +361,106 @@ async function configure(
   folder: Folder,
   options: Options,
 ): Promise<Setup | number> {
-  const { root, home, env, config, broken, url } = folder;
+  const { root, home, env, config, saved, repo, url } = folder;
   const path = join(root, ".mcp.json");
+  checkWritable(path);
   const text = existsSync(path) ? readFileSync(path, "utf8") : undefined;
-  const wanted = { ...(url ? { url } : {}), fromFlag: options.url !== undefined };
-  const plan = planMcp(text, wanted);
-  if (plan.kind === "stop") {
-    plan.lines.forEach((line) => deps.out(line));
-    return 1;
-  }
+  const wanted = {
+    ...(url ? { url } : {}),
+    fromFlag: options.url !== undefined,
+    local: localTo(root),
+  };
+  const settled = await settle(
+    deps,
+    (trusted) => planMcp(text, { ...wanted, trusted }),
+    saved.trusted,
+  );
+  if (!settled) return 1;
+  const { plan, trusted } = settled;
 
-  let mode = folder.mode;
-  if (!mode && deps.ask) {
-    mode = await askMode(deps.ask);
+  let choice = folder.choice;
+  if (!choice && deps.ask) {
+    const mode = await askMode(deps.ask);
     if (!mode) return 130;
-    deps.out(`Mode: ${mode}. To change it: tower start --mode manual|accept-edits|auto|bypass`);
+    choice = { mode, why: "saved for this folder" };
   }
-  if (mode === "bypass") deps.out(BYPASS_MEANS);
 
   const server = url ? chooseToken(url, options, config, env, plan.moved) : undefined;
-  const settings = { ...(mode ? { mode } : {}), ...(url ? { url } : {}) };
-  const remembered = Object.keys(settings).length ? withFolder(config, root, settings) : config;
+  // Only what was decided just now: the rest may have changed while we were asking.
+  const decided: FolderSettings = {
+    ...(choice && choice.mode !== saved.mode ? { mode: choice.mode } : {}),
+    ...(choice && saved.repo !== repo ? { repo } : {}),
+    ...(url && url !== saved.url ? { url } : {}),
+    ...(trusted && trusted !== saved.trusted ? { trusted } : {}),
+  };
   // The token is saved before it leaves .mcp.json, and stays there if it can't be.
-  const saved = save(deps, home, config, withTokens(remembered, server, plan.moved), broken);
-  const keep = plan.moved && !saved;
-  if (keep) deps.out("The token stays in .mcp.json for now. The team shares that file.");
-  const final = keep ? planMcp(text, { ...wanted, keepToken: true }) : plan;
+  const kept = remember(deps, home, (now) =>
+    withTokens(
+      Object.keys(decided).length ? withFolder(now, root, decided) : now,
+      server,
+      plan.moved,
+    ),
+  );
+  const stays = plan.moved && !kept;
+  if (stays) deps.out("The token stays in .mcp.json for now. The team shares that file.");
+  const final = stays ? planMcp(text, { ...wanted, trusted, keepToken: true }) : plan;
   if (final.kind === "ok" && final.text !== undefined) {
-    writeFileSync(path, final.text);
+    writeWhole(path, final.text, text === undefined ? 0o644 : statSync(path).mode & 0o777);
     deps.out("Updated .mcp.json.");
   }
-  if (plan.moved && saved) sayMoved(deps, home, config, plan.moved);
-  return { root, home, env, mode: mode ?? "manual", ...(server ? { server } : {}) };
+  if (plan.moved && kept) sayMoved(deps, home, config, plan.moved);
+  return {
+    choice: choice ?? { mode: "manual", why: "there is nobody to ask here" },
+    ...(server ? { server } : {}),
+  };
 }
 
-async function launch(deps: StartDeps, setup: Setup, rest: string[]): Promise<number> {
-  const { root, home, mode, server } = setup;
-  const platform = deps.platform ?? process.platform;
-  const unattended = mode === "auto" || mode === "bypass";
+async function launch(
+  deps: StartDeps,
+  folder: Folder,
+  { choice, server }: Setup,
+  options: Options,
+): Promise<number> {
+  const { root, home, platform } = folder;
+  const { mode } = choice;
   const warn = (lines: string[]): void => lines.forEach((line) => deps.out(line));
 
-  if (unattended) {
-    warn(askRuleWarnings({ home, root }));
-    deps.out("Pushes to the main branch and force pushes are blocked: a safety net, not a lock.");
-  }
+  describe(deps, folder, choice, server);
+  const args = argsFor(deps, folder, mode, options);
+  if (isUnattended(mode)) warn(askRuleWarnings({ home, root }));
   warn(secondServerWarnings({ home, root }, server?.url));
-  if (unattended && server) {
+  if (isUnattended(mode) && server) {
     warn(await sharedTokenWarning(server.url, server.token, deps.fetchImpl ?? fetch));
   }
 
   deps.out(TEAM_ACCOUNTS);
-  const path = findClaude(setup.env, root, platform);
+  const path = findProgram("claude", folder.env, root, platform);
   if (!path) {
     deps.out("Claude Code (claude) was not found. Install it, then run tower start again:");
     deps.out("  npm install -g @anthropic-ai/claude-code");
     return 1;
   }
   // Another server's token must not travel with this one's address.
-  const { TOWER_TOKEN: inherited, ...env } = setup.env;
+  const { TOWER_TOKEN: inherited, TOWER_PROXY_URL: _, ...env } = folder.env;
   const program = {
     path,
     cwd: root,
     env: {
-      ...env,
+      // Claude looks up git, node and npx by itself.
+      ...safeEnv(env, root, platform),
       ...(!server && inherited ? { TOWER_TOKEN: inherited } : {}),
       ...towerEnv(server),
     },
   };
   warn(versionWarning(await claudeVersion(program)));
-  return startClaude(program, claudeArgs(mode, protectedBranches(root), rest));
+  return startClaude(program, args);
 }
 
 async function start(cwd: string, options: Options, deps: StartDeps): Promise<number> {
   const folder = lookAt(cwd, options, deps);
   if (options.print) return preview(deps, folder, options);
   const setup = await configure(deps, folder, options);
-  return typeof setup === "number" ? setup : launch(deps, setup, options.rest);
+  return typeof setup === "number" ? setup : launch(deps, folder, setup, options);
 }
 
 export async function cmdStart(cwd: string, argv: string[], deps: StartDeps): Promise<number> {

@@ -20,7 +20,9 @@ if (args[0] === "--version") {
   process.stdout.write((process.env.FAKE_VERSION || "2.1.355") + " (Claude Code)\\n");
 } else {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("TOWER_")));
-  fs.writeFileSync(__dirname + "/started.json", JSON.stringify({ args, env, cwd: process.cwd() }));
+  const path = process.env.PATH;
+  const here = process.env.NoDefaultCurrentDirectoryInExePath;
+  fs.writeFileSync(__dirname + "/started.json", JSON.stringify({ args, env, path, here, cwd: process.cwd() }));
   process.exitCode = Number(process.env.FAKE_EXIT || 0);
 }
 `;
@@ -35,7 +37,16 @@ export interface World {
   put: (path: string, content: string | object) => void;
   read: (path: string) => string;
   /** How the fake claude was started, or undefined. */
-  started: () => { args: string[]; env: Record<string, string>; cwd: string } | undefined;
+  started: () =>
+    | {
+        args: string[];
+        env: Record<string, string>;
+        path: string;
+        /** Set when Windows is not to look for programs in the current folder. */
+        here?: string;
+        cwd: string;
+      }
+    | undefined;
   start: (
     argv: string[],
     deps?: Partial<StartDeps> & { cwd?: string },
@@ -67,7 +78,9 @@ export function makeWorld(): World {
     chmodSync(join(bin, "claude"), 0o755);
   }
 
-  const inherited = Object.entries(process.env).filter(([k]) => !/^(TOWER_|CLAUDE|PATH$)/i.test(k));
+  const inherited = Object.entries(process.env).filter(
+    ([k]) => !/^(TOWER_|CLAUDE|PATH$|NoDefault)/i.test(k),
+  );
   const env: NodeJS.ProcessEnv = {
     ...Object.fromEntries(inherited),
     PATH: bin + delimiter + pathOf(process.env),

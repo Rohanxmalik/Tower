@@ -7,6 +7,10 @@ import { execSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 
+// Windows looks for a program in the current folder first, where a cloned repository could
+// have put its own git. With this set, it doesn't.
+process.env.NoDefaultCurrentDirectoryInExePath = "1";
+
 /** Run a git command in `cwd`, returning "" instead of throwing. */
 function git(cmd, cwd) {
   try {

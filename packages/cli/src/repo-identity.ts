@@ -1,8 +1,9 @@
-import { execSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename } from "node:path";
 import { normalizeRepoUrl, pickRootCommit } from "@tower/shared";
 import { loadProjectId } from "./lib.js";
+import { checkoutRoot, git } from "./programs.js";
+
+export { checkoutRoot };
 
 /** Which repository a command is talking about, as every server call must say it. */
 
@@ -16,16 +17,8 @@ const repoIdCache = new Map<string, string | undefined>();
  */
 export function gitRepoId(cwd: string): string | undefined {
   if (repoIdCache.has(cwd)) return repoIdCache.get(cwd);
-  let id: string | undefined;
-  try {
-    const out = execSync("git rev-list --max-parents=0 HEAD", {
-      cwd,
-      stdio: ["ignore", "pipe", "ignore"],
-    }).toString();
-    id = pickRootCommit(out);
-  } catch {
-    id = undefined; // shallow clone, empty repo, or not a repo at all
-  }
+  // Nothing for a shallow clone, an empty repo, or no repo at all.
+  const id = pickRootCommit(git(cwd, "rev-list", "--max-parents=0", "HEAD"));
   repoIdCache.set(cwd, id);
   return id;
 }
@@ -39,19 +32,10 @@ export function gitDefaults(
   defaultRepo: string;
   defaultRepoId?: string;
 } {
-  const git = (cmd: string): string => {
-    try {
-      return execSync(cmd, { cwd, stdio: ["ignore", "pipe", "ignore"] })
-        .toString()
-        .trim();
-    } catch {
-      return "";
-    }
-  };
-  const origin = git("git config --get remote.origin.url");
+  const origin = git(cwd, "config", "--get", "remote.origin.url");
   const repoId = gitRepoId(cwd);
   return {
-    defaultFrom: env.TOWER_AGENT || git("git config user.name") || "dev",
+    defaultFrom: env.TOWER_AGENT || git(cwd, "config", "user.name") || "dev",
     defaultRepo: origin ? normalizeRepoUrl(origin) : basename(cwd),
     ...(repoId ? { defaultRepoId: repoId } : {}),
   };
@@ -74,32 +58,10 @@ export function repoIdentity(
   return { ...(repoId ? { repoId } : {}), ...(projectId ? { projectId } : {}) };
 }
 
-/** The top folder of the checkout holding `cwd`, without paying for a git process: hooks
- * run on every edit, and SessionEnd is cut off quickly. */
-export function checkoutRoot(cwd: string): string {
-  let dir = resolve(cwd);
-  while (!existsSync(join(dir, ".git"))) {
-    const up = dirname(dir);
-    if (up === dir) return cwd;
-    dir = up;
-  }
-  return dir;
-}
-
 /** True when `repo` names the checkout at `cwd`: its origin, in full or as `owner/name` or
  * `name` the way people type it, or its folder when there is no origin. */
 function isThisRepo(cwd: string, repo: string): boolean {
-  let origin = "";
-  try {
-    origin = execSync("git config --get remote.origin.url", {
-      cwd,
-      stdio: ["ignore", "pipe", "ignore"],
-    })
-      .toString()
-      .trim();
-  } catch {
-    // no origin, or not a repository
-  }
+  const origin = git(cwd, "config", "--get", "remote.origin.url");
   const wanted = normalizeRepoUrl(repo);
   if (origin) {
     const full = normalizeRepoUrl(origin);

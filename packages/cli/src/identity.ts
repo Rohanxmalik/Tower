@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -13,6 +12,7 @@ import {
 import { dirname, join } from "node:path";
 import { resolveIdentity } from "@tower/shared";
 import { towerDir } from "./lib.js";
+import { git } from "./programs.js";
 import { checkoutRoot, gitDefaults, repoIdentity } from "./repo-identity.js";
 
 /** Who is calling Tower from this machine, and about which repository. */
@@ -24,17 +24,6 @@ export interface Identity {
   repo: string;
   repoId?: string;
   projectId?: string;
-}
-
-/** Arguments, not a shell string: nothing here is ever interpreted. */
-function git(cwd: string, ...args: string[]): string {
-  try {
-    return execFileSync("git", args, { cwd, stdio: ["ignore", "pipe", "ignore"] })
-      .toString()
-      .trim();
-  } catch {
-    return "";
-  }
 }
 
 /** Name and email in one call. Where a key is set twice the last line is the one in force. */

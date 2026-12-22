@@ -1,6 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { TOWER_VERSION } from "@tower/shared";
+import { savedToken } from "./user-config.js";
 
 /** Hosted Tower connection details. */
 export interface RemoteConfig {
@@ -16,7 +17,7 @@ export interface RemoteConfig {
 export function remoteConfig(env: NodeJS.ProcessEnv = process.env): RemoteConfig | null {
   const url = env.TOWER_URL;
   if (!url) return null;
-  const token = env.TOWER_TOKEN;
+  const token = env.TOWER_TOKEN || savedToken(url, { env });
   return token ? { url, token } : { url };
 }
 

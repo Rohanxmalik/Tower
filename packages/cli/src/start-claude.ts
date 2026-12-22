@@ -1,11 +1,10 @@
-import { execFileSync, spawn } from "node:child_process";
-import { accessSync, constants, statSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { constants as osConstants } from "node:os";
-import { isAbsolute, join, relative } from "node:path";
 import { TOOL_SCHEMAS } from "@tower/shared";
+import { quoteArg } from "./start-print.js";
 import type { Mode } from "./user-config.js";
 
-/** How Claude Code is found, what it is told, and how it is started. */
+/** What Claude Code is told, and how it is started. */
 
 const PERMISSION_MODE: Record<Mode, string> = {
   manual: "default",
@@ -19,114 +18,22 @@ const ALLOWED = Object.keys(TOOL_SCHEMAS)
   .filter((tool) => tool !== "resolve_approval")
   .map((tool) => `mcp__tower__${tool}`);
 
-/** A safety net, not a lock. Without a branch name git pushes whatever is checked out,
- * which may be a protected one, so those two forms are refused as well. */
-function pushDenials(branches: string[]): string[] {
-  const patterns = [
-    "git push",
-    "git push origin",
-    "git push * HEAD",
-    ...branches.flatMap((b) => [`git push * ${b}*`, `git push *:${b}*`]),
-    "git push * +*",
-    "git push --force*",
-    "git push * --force*",
-    "git push -f*",
-    "git push * -f*",
-    "git push *--all*",
-    "git push *--mirror*",
-  ];
-  return ["Bash", "PowerShell"].flatMap((shell) => patterns.map((p) => `${shell}(${p})`));
-}
+/** Claude acts by itself in these, so what it may push needs rules. */
+export const isUnattended = (mode: Mode): boolean => mode === "auto" || mode === "bypass";
 
-export function claudeArgs(mode: Mode, branches: string[], rest: string[]): string[] {
-  const unattended = mode === "auto" || mode === "bypass";
+/** `pushRules` is the settings file with them. */
+export function claudeArgs(mode: Mode, pushRules: string | undefined, rest: string[]): string[] {
   return [
     "--dangerously-load-development-channels",
     "server:tower",
     "--allowedTools",
     ...ALLOWED,
-    ...(unattended ? ["--disallowedTools", ...pushDenials(branches)] : []),
-    // Last of ours: the lists above take any number of values, and would take a prompt.
+    ...(pushRules ? ["--settings", pushRules] : []),
+    // Last of ours: the list above takes any number of values, and would take a prompt.
     "--permission-mode",
     PERMISSION_MODE[mode],
     ...rest,
   ];
-}
-
-export function protectedBranches(root: string): string[] {
-  let head = "";
-  try {
-    head = execFileSync("git", ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], {
-      cwd: root,
-      stdio: ["ignore", "pipe", "ignore"],
-    })
-      .toString()
-      .trim()
-      .replace(/^origin\//, "");
-  } catch {
-    // no remote, or no default branch recorded for it
-  }
-  return [...new Set(["main", "master", ...(head ? [head] : [])])];
-}
-
-/**
- * One argument, quoted for the shell that reads it. For cmd.exe the quotes stay paired
- * (`""` inside is one quote), so nothing in between is read as a command, and `%` is
- * split up so no variable is filled in. It holds through a .cmd file's `%*` too.
- */
-export function quoteArg(arg: string, shell: "cmd" | "posix"): string {
-  if (/^[\w.:/\\@=,+-]+$/.test(arg)) return arg;
-  if (shell === "posix") return `'${arg.replace(/'/g, `'\\''`)}'`;
-  if (/[\r\n]/.test(arg)) throw new Error("cmd.exe can't pass on an argument with a line break.");
-  const inner = arg
-    .replace(/(\\*)"/g, '$1$1""')
-    .replace(/(\\+)$/, "$1$1")
-    .replace(/%/g, "%%cd:~,%");
-  return `"${inner}"`;
-}
-
-/** Environment names are compared without regard to case on Windows. */
-function envValue(env: NodeJS.ProcessEnv, name: string): string {
-  const key = Object.keys(env).find((k) => k.toUpperCase() === name);
-  return (key && env[key]) || "";
-}
-
-const within = (dir: string, inside: string): boolean => {
-  const path = relative(dir, inside);
-  return !path.startsWith("..") && !isAbsolute(path);
-};
-
-/** Folders a repository can put a program in: itself, and any `node_modules/.bin`, which
- * `npx` puts first on PATH. A checkout that is the home folder keeps the others. */
-const fromRepository = (folder: string, root: string): boolean =>
-  relative(root, folder) === "" ||
-  /[\\/]node_modules[\\/]\.bin[\\/]?$/.test(folder) ||
-  (within(root, folder) && /[\\/]node_modules([\\/]|$)/.test(folder));
-
-function isProgram(path: string): boolean {
-  try {
-    accessSync(path, constants.X_OK);
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
-}
-
-/** The full path of `claude`. Left to itself cmd.exe looks in the current folder first,
- * so a cloned repository could bring its own. */
-export function findClaude(
-  env: NodeJS.ProcessEnv,
-  root: string,
-  platform: NodeJS.Platform,
-): string | undefined {
-  const windows = platform === "win32";
-  const names = windows ? ["claude.exe", "claude.cmd", "claude.bat"] : ["claude"];
-  return envValue(env, "PATH")
-    .split(windows ? ";" : ":")
-    .map((folder) => folder.replace(/^"(.*)"$/, "$1"))
-    .filter((folder) => isAbsolute(folder) && !fromRepository(folder, root))
-    .flatMap((folder) => names.map((name) => join(folder, name)))
-    .find(isProgram);
 }
 
 export interface ClaudeProgram {

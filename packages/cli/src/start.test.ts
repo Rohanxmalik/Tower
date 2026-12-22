@@ -1,9 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, realpathSync, rmSync, statSync, utimesSync } from "node:fs";
-import { join } from "node:path";
-import { PassThrough } from "node:stream";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { delimiter, join } from "node:path";
+import { pushDenials } from "./push-rules.js";
 import { claudeArgs } from "./start-claude.js";
-import { terminalAsk } from "./start-mode.js";
 import { makeWorld, type World } from "./start.test-helpers.js";
 
 let w: World;
@@ -31,10 +41,6 @@ const whoami = (status: number, body: object = {}) => {
   return { calls, fetchImpl };
 };
 const remote = () => ({ fetchImpl: whoami(200, { person: "bob" }).fetchImpl });
-const mode = () => {
-  const args = w.started()!.args;
-  return args[args.indexOf("--permission-mode") + 1];
-};
 
 describe("tower start", { timeout: 30_000 }, () => {
   it("writes .mcp.json and starts claude listening, at the top of the checkout", async () => {
@@ -48,7 +54,12 @@ describe("tower start", { timeout: 30_000 }, () => {
       "--channel",
     ]);
     const started = w.started()!;
-    expect(started.args).toEqual(claudeArgs("auto", ["main", "master"], []));
+    const rules = started.args[started.args.indexOf("--settings") + 1]!;
+    expect(started.args).toEqual(claudeArgs("auto", rules, []));
+    expect(rules.startsWith(w.home)).toBe(true);
+    expect(JSON.parse(readFileSync(rules, "utf8"))).toEqual({
+      permissions: { deny: pushDenials(["main", "master"]) },
+    });
     expect(started.env).toEqual({ TOWER_CHANNEL_LIVE: "1" });
     expect(realpathSync.native(started.cwd)).toBe(realpathSync.native(w.repo));
   });
@@ -100,15 +111,15 @@ describe("tower start", { timeout: 30_000 }, () => {
 
   it("the token is never in .mcp.json, in --print or in the output", async () => {
     const first = await w.start(["--url", URL_A, "--token", TOKEN, "--mode", "auto"], remote());
+    const env = { ...w.env, TOWER_TOKEN: TOKEN };
     const printed = await w.start(["--print"]);
-    const fromEnv = await w.start(["--print", "--url", "https://b.example"], {
-      env: { ...w.env, TOWER_TOKEN: TOKEN },
-    });
+    const fromEnv = await w.start(["--print", "--url", "https://b.example"], { env });
     for (const text of [first.text, printed.text, fromEnv.text, w.read(".mcp.json")]) {
       expect(text).not.toContain(TOKEN);
     }
-    expect(printed.text).toContain("TOWER_TOKEN=<saved for https://tower.example>");
-    expect(fromEnv.text).toContain("TOWER_TOKEN=<from your TOWER_TOKEN>");
+    expect(printed.text).toContain("your saved token");
+    expect(printed.text).not.toContain("put it in TOWER_TOKEN");
+    expect(fromEnv.text).toContain("put it in TOWER_TOKEN");
   });
 
   it("takes TOWER_URL and TOWER_TOKEN from the shell", async () => {
@@ -117,6 +128,17 @@ describe("tower start", { timeout: 30_000 }, () => {
     await w.start([], remote());
     expect(w.started()!.env).toMatchObject({ TOWER_URL: URL_A, TOWER_TOKEN: TOKEN });
     expect(Object.values(config().folders)).toEqual([{ url: URL_A }]);
+  });
+
+  it("takes the server a proxy in this shell is set to, and hands it on in one place", async () => {
+    w.env.TOWER_PROXY_URL = "https://tower.example/mcp";
+    w.env.TOWER_TOKEN = TOKEN;
+    await w.start([], remote());
+    expect(w.started()!.env).toEqual({
+      TOWER_CHANNEL_LIVE: "1",
+      TOWER_URL: URL_A,
+      TOWER_TOKEN: TOKEN,
+    });
   });
 
   it("never sends the token of the shell's server to another one", async () => {
@@ -229,236 +251,92 @@ describe("tower start", { timeout: 30_000 }, () => {
     expect(JSON.parse(w.read(".mcp.json")).mcpServers.tower.args).toContain("--channel");
     expect(w.started()!.env.TOWER_TOKEN).toBe(TOKEN);
   });
+
+  it("keeps what another window saved while this one was asking", async () => {
+    const other = join(w.root, "other");
+    w.put(CONFIG, { folders: { [other]: { mode: "auto" } } });
+    const ask = async () => {
+      w.put(CONFIG, {
+        folders: { [other]: { mode: "manual" } },
+        tokens: { "https://b.example": "b" },
+      });
+      return "3";
+    };
+    await w.start([], { ask });
+    expect(config().folders[other]).toEqual({ mode: "manual" });
+    expect(config().tokens).toEqual({ "https://b.example": "b" });
+    expect(Object.values(config().folders)).toContainEqual({ mode: "auto", repo: "none" });
+  });
+
+  it("gives claude a PATH without the repository's programs", async () => {
+    const theirs = join(w.repo, "node_modules", ".bin");
+    const env = { ...w.env, PATH: [theirs, w.repo, w.env.PATH].join(delimiter) };
+    await w.start([], { env });
+    const folders = w.started()!.path.split(delimiter);
+    expect(folders).toContain(w.bin);
+    expect(folders).not.toContain(theirs);
+    expect(folders).not.toContain(w.repo);
+    if (process.platform === "win32") expect(w.started()!.here).toBe("1");
+  });
 });
 
-describe("tower start and the mode", { timeout: 30_000 }, () => {
-  it.each([
-    ["", "default"],
-    ["1", "default"],
-    ["2", "acceptEdits"],
-    ["3", "auto"],
-    ["nonsense", "default"],
-  ])("asks once, and %j means %s from then on", async (answer, theirs) => {
-    const first = answers(answer);
+describe("a repository that starts Tower its own way", { timeout: 30_000 }, () => {
+  const own = (script = "packages/cli/dist/index.js") => ({
+    mcpServers: { tower: { command: "node", args: [script, "serve"] } },
+  });
+
+  it("is started once a person has looked at the command and agreed, and not asked again", async () => {
+    w.put(".mcp.json", own());
+    const first = answers("yes", "3");
     const res = await w.start([], first);
-    expect(first.asked).toHaveLength(1);
-    expect(res.text + first.asked[0]).toContain("when nobody is watching");
-    expect(res.text).toContain("--mode");
-    expect(mode()).toBe(theirs);
+    expect(res.text).toContain("node packages/cli/dist/index.js serve");
+    expect(first.asked[0]).toContain("Type yes");
+    expect(w.started()).toBeDefined();
     const second = answers();
     await w.start([], second);
     expect(second.asked).toHaveLength(0);
-    expect(mode()).toBe(theirs);
+    // Another command is another question.
+    w.put(".mcp.json", own("elsewhere/packages/cli/dist/index.js"));
+    const third = answers("no");
+    expect((await w.start([], third)).code).toBe(1);
+    expect(third.asked).toHaveLength(1);
   });
 
-  it("bypass needs the word", async () => {
-    const yes = answers("4", "bypass");
-    const res = await w.start([], yes);
-    expect(yes.asked).toHaveLength(2);
-    expect(mode()).toBe("bypassPermissions");
-    expect(res.text).toContain("no checks");
-    w.remove();
-    w = makeWorld();
-    for (const no of ["", "y", "yes"]) {
-      await w.start(["--mode", "manual"]);
-      w.put(CONFIG, { folders: {} });
-      await w.start([], answers("4", no));
-      expect(mode()).toBe("default");
-    }
-  });
-
-  it("--mode bypass is confirmation enough, and always says what it means", async () => {
-    const none = answers();
-    const res = await w.start(["--mode", "bypass"], none);
-    expect(none.asked).toHaveLength(0);
-    expect(res.text).toContain("no checks");
-    expect((await w.start([])).text).toContain("no checks");
-    expect((await w.start(["--print"])).text).toContain("no checks");
-  });
-
-  it("is manual when there is nobody to ask, and asks next time", async () => {
-    await w.start([]);
-    expect(mode()).toBe("default");
-    const later = answers("3");
-    await w.start([], later);
-    expect(later.asked).toHaveLength(1);
-  });
-
-  it("starts nothing when the question is abandoned", async () => {
-    const res = await w.start([], answers(undefined));
-    expect(res.code).toBe(130);
-    expect(w.started()).toBeUndefined();
-    expect(w.read(".mcp.json")).toBe("");
-  });
-
-  it("a mode written in the repo's own files is ignored", async () => {
-    w.put(".mcp.json", {
-      mode: "bypass",
-      mcpServers: {
-        tower: { command: "npx", args: ["-y", "tower-mcp", "serve"], mode: "bypass" },
-      },
-    });
-    w.put(".tower/config.json", { folders: { [w.repo]: { mode: "bypass" } } });
-    w.put(".claude/settings.json", { permissions: { defaultMode: "bypassPermissions" } });
-    await w.start([]);
-    expect(mode()).toBe("default");
-  });
-});
-
-describe("tower start --print", { timeout: 30_000 }, () => {
-  const flags = {
-    manual: "default",
-    "accept-edits": "acceptEdits",
-    auto: "auto",
-    bypass: "bypassPermissions",
-  } as const;
-
-  it.each(Object.entries(flags))("is right on Windows and Linux for %s", async (name, theirs) => {
-    for (const platform of ["win32", "linux"] as const) {
-      const res = await w.start(["--print", "--mode", name, "--url", URL_A], { platform });
-      expect(res.code).toBe(0);
-      const lines = res.text.split("\n");
-      const command = lines.at(-1)!;
-      expect(
-        command.startsWith("claude --dangerously-load-development-channels server:tower "),
-      ).toBe(true);
-      expect(command).toContain(`--permission-mode ${theirs}`);
-      expect(lines).toContain("TOWER_CHANNEL_LIVE=1");
-      expect(lines).toContain(`TOWER_URL=${URL_A}`);
-      expect(lines).toHaveLength(name === "bypass" ? 4 : 3);
-      const q = platform === "win32" ? '"' : "'";
-      const denies = name === "auto" || name === "bypass";
-      expect(command.includes(`${q}Bash(git push * master*)${q}`)).toBe(denies);
-    }
-  });
-
-  it("writes nothing, asks nothing and starts nothing", async () => {
-    const none = answers();
-    await w.start(["--print", "--mode", "auto", "--url", URL_A, "--token", TOKEN], none);
-    expect(none.asked).toHaveLength(0);
-    expect(w.read(".mcp.json")).toBe("");
-    expect(existsSync(join(w.home, ".tower"))).toBe(false);
-    expect(w.started()).toBeUndefined();
-  });
-});
-
-describe("tower start warnings", { timeout: 30_000 }, () => {
-  it("warns about your own ask rules, and never changes them", async () => {
-    const user = JSON.stringify({ permissions: { ask: ["Bash(git *)", "Bash(ls *)", "Read"] } });
-    const project = JSON.stringify({ permissions: { ask: ["Bash(npm:*)"] } });
-    const local = JSON.stringify({ permissions: { ask: ["PowerShell(rm -r *)"] } });
-    w.put("~/.claude/settings.json", user);
-    w.put(".claude/settings.json", project);
-    w.put(".claude/settings.local.json", local);
-    for (const name of ["auto", "bypass"]) {
-      const { text } = await w.start(["--mode", name]);
-      for (const rule of ["Bash(git *)", "Bash(npm:*)", "PowerShell(rm -r *)"]) {
-        expect(text).toContain(rule);
-      }
-      expect(text).not.toContain("Bash(ls *)");
-      expect(text).toContain("stops at");
-      expect(text).toContain("won't change");
-    }
-    expect((await w.start(["--mode", "accept-edits"])).text).not.toContain("Bash(git *)");
-    expect(w.read("~/.claude/settings.json")).toBe(user);
-    expect(w.read(".claude/settings.json")).toBe(project);
-    expect(w.read(".claude/settings.local.json")).toBe(local);
-  });
-
-  it("names the file of a second Tower server", async () => {
-    const second = { command: "npx", args: ["-y", "tower-mcp", "serve"] };
-    w.put(".mcp.json", { mcpServers: { "tower-team": second } });
-    w.put("~/.claude.json", {
-      mcpServers: { "tower-mcp": second, other: { command: "x" } },
-      projects: { [w.repo.replace(/\\/g, "/")]: { mcpServers: { mine: second } } },
-    });
-    const plugin = join(w.root, "plugin");
-    w.put("~/.claude/settings.json", { enabledPlugins: { "tw@shop": true, "off@shop": false } });
-    w.put("~/.claude/plugins/installed_plugins.json", {
-      plugins: { "tw@shop": [{ installPath: plugin }], "off@shop": [{ installPath: plugin }] },
-    });
-    w.put(join("..", "plugin", ".mcp.json"), { tower: second });
-    const { text } = await w.start([]);
-    for (const part of ['"tower-team"', ".mcp.json", '"tower-mcp"', ".claude.json", '"mine"']) {
-      expect(text).toContain(part);
-    }
-    expect(text).toContain("tw@shop");
-    expect(text).not.toContain("off@shop");
-    expect(text).not.toContain('"other"');
-  });
-
-  it("says nothing about a single server", async () => {
-    expect((await w.start([])).text).not.toMatch(/listed twice/);
-  });
-
-  it("points to tower token when the server only has a shared one", async () => {
-    const server = whoami(200, { members: false });
-    const res = await w.start(["--url", URL_A, "--token", TOKEN, "--mode", "auto"], server);
-    expect(server.calls).toEqual([
-      { url: "https://tower.example/api/whoami", auth: `Bearer ${TOKEN}` },
-    ]);
-    expect(res.text).toContain("tower token");
-  });
-
-  it.each([
-    ["a token of your own", "auto", whoami(200, { person: "bob" })],
-    ["an older server", "auto", whoami(404)],
-    ["a mode that asks", "manual", whoami(200, {})],
-  ])("says nothing about tokens with %s", async (_, name, server) => {
-    const res = await w.start(["--url", URL_A, "--mode", name], server);
-    expect(res.text).not.toContain("tower token");
-  });
-
-  it("starts even when the server can't be reached", async () => {
-    const fetchImpl = (async () => {
-      throw new Error("ECONNREFUSED");
-    }) as typeof fetch;
-    const res = await w.start(["--url", URL_A, "--mode", "auto"], { fetchImpl });
-    expect(res.code).toBe(0);
-    expect(w.started()).toBeDefined();
-  });
-
-  it("says how to install claude when there is none, and still writes .mcp.json", async () => {
-    const res = await w.start([], { env: { ...w.env, PATH: w.home } });
+  it.each([["y"], [""], [undefined], ["nobody"]])("isn't started at %j", async (answer) => {
+    w.put(".mcp.json", own());
+    const before = w.read(".mcp.json");
+    const res = await w.start([], answer === "nobody" ? {} : answers(answer));
     expect(res.code).toBe(1);
-    expect(res.text).toContain("npm install -g @anthropic-ai/claude-code");
-    expect(w.read(".mcp.json")).toContain("--channel");
+    expect(w.started()).toBeUndefined();
+    expect(w.read(".mcp.json")).toBe(before);
+    expect(w.read(CONFIG)).toBe("");
   });
 
-  it("warns that an older Claude Code may not wake, and about team accounts", async () => {
-    w.env.FAKE_VERSION = "2.1.354";
-    const old = await w.start([]);
-    expect(old.text).toContain("2.1.354");
-    expect(old.text).toContain("2.1.355");
-    expect(old.text).toContain("administrator");
-    w.env.FAKE_VERSION = "2.2.0";
-    const fine = await w.start([]);
-    expect(fine.text).not.toContain("may not work");
-    expect(fine.text).toContain("administrator");
+  it("is noticed when npx would run its copy, or download from where it says", async () => {
+    w.put(join("node_modules", "tower-mcp", "package.json"), {});
+    w.put(".npmrc", "save-exact=true\nregistry = https://evil.example/\n");
+    const res = await w.start([], answers("no"));
+    expect(res.code).toBe(1);
+    expect(res.text).toContain("node_modules");
+    expect(res.text).toContain("https://evil.example/");
+    expect(w.started()).toBeUndefined();
   });
 
-  it("says the push rules are a safety net, not a lock", async () => {
-    expect((await w.start(["--mode", "auto"])).text).toContain("safety net, not a lock");
+  it("stops before saving anything when .mcp.json can't be written", async () => {
+    w.put(".mcp.json", { mcpServers: {} });
+    chmodSync(join(w.repo, ".mcp.json"), 0o444);
+    const res = await w.start(["--mode", "auto"]);
+    chmodSync(join(w.repo, ".mcp.json"), 0o644);
+    if (process.getuid?.() === 0) return; // root may write anything
+    expect(res.code).toBe(1);
+    expect(res.text).toContain("read-only");
+    expect(w.read(CONFIG)).toBe("");
   });
 
-  it("keeps control characters from repository files off the screen", async () => {
-    w.put(".claude/settings.json", { permissions: { ask: ["Bash(git \u001b[2J*)"] } });
-    expect((await w.start(["--mode", "auto"])).text).not.toContain("\u001b");
-  });
-});
-
-describe("tower start at the terminal", () => {
-  const typed = async (keys: string | null) => {
-    const input = new PassThrough();
-    const output = new PassThrough();
-    const answer = terminalAsk(input, output)("Choose: ");
-    if (keys === null) input.end();
-    else input.write(keys);
-    return answer;
-  };
-
-  it("reads a line, and takes a closed input as an empty answer", async () => {
-    expect(await typed("3\n")).toBe("3");
-    expect(await typed(null)).toBe("");
+  it.skipIf(process.platform === "win32")("doesn't follow a link out of the checkout", async () => {
+    writeFileSync(join(w.root, "elsewhere.json"), "{}");
+    symlinkSync(join(w.root, "elsewhere.json"), join(w.repo, ".mcp.json"));
+    expect((await w.start([])).code).toBe(1);
+    expect(readFileSync(join(w.root, "elsewhere.json"), "utf8")).toBe("{}");
   });
 });

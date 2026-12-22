@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { isTowerServer, serverUrl } from "./start-mcp.js";
+import { shown } from "./shown.js";
+import { looksLikeTower, serverUrl } from "./start-mcp.js";
 
 /** Things that will surprise somebody who walks away. Said, never changed. */
 
@@ -36,8 +37,7 @@ function read<T extends z.ZodTypeAny>(path: string, schema: T): z.infer<T> | und
   }
 }
 
-/** Text from a repository goes to a terminal: no control characters. */
-export const shown = (text: string): string => text.replace(/\p{Cc}/gu, "?");
+const MAX_RULES = 10;
 
 const settingsFiles = ({ home, root }: Places): [name: string, path: string][] => [
   ["~/.claude/settings.json", join(home, ".claude", "settings.json")],
@@ -61,7 +61,8 @@ export function askRuleWarnings(places: Places): string[] {
   if (found.length === 0) return [];
   return [
     'Your "ask" rules still apply. With nobody there, a session stops at them:',
-    ...found,
+    ...found.slice(0, MAX_RULES),
+    ...(found.length > MAX_RULES ? [`  and ${found.length - MAX_RULES} more`] : []),
     "Tower won't change them.",
   ];
 }
@@ -120,7 +121,7 @@ export function secondServerWarnings(places: Places, url: string | undefined): s
     Object.entries(servers)
       // Under the same name the project's own entry wins; a plugin's is always separate.
       .filter(([name]) => name !== "tower" || file.startsWith("plugin "))
-      .filter(([, server]) => isTowerServer(server) || byAddress(server))
+      .filter(([, server]) => looksLikeTower(server) || byAddress(server))
       .map(
         ([name]) =>
           `"${shown(name)}" in ${shown(file)} is a second Tower server: every tool gets listed twice.`,

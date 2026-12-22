@@ -47,11 +47,18 @@ describe("repo scope for tasks and messages", () => {
     expect(inbox({ repo: URL_, repoId: SHA })).toHaveLength(1);
   });
 
-  it("keeps a projectId scope exact", () => {
+  it("a projectId scope also sees rows filed under the bare label, not another identity's", () => {
     send({ projectId: "nimbus" });
-    send();
-    expect(open({ repo: URL_, projectId: "nimbus" })).toHaveLength(1);
-    expect(inbox({ repo: URL_, projectId: "nimbus" })).toHaveLength(1);
+    send(); // 0.12 `tower send`: no identity at all
+    send({ projectId: "atlas" });
+    send({ repoId: SHA });
+    expect(open({ repo: URL_, projectId: "nimbus" })).toHaveLength(2);
+    expect(inbox({ repo: URL_, projectId: "nimbus" })).toHaveLength(2);
+  });
+
+  it("a projectId worker sees a task from the board's send box", () => {
+    svc.createTask({ fromAgentId: "alice", toAgentId: "bob", repo: LABEL, body: "from phone" });
+    expect(open({ repo: URL_, repoId: SHA, projectId: "nimbus" })).toHaveLength(1);
   });
 
   it("does not match another repository", () => {
@@ -98,6 +105,15 @@ describe("short task ids", () => {
     expect(svc.resolveApproval({ taskId: id.slice(0, 8), approved: false }).ok).toBe(true);
     const got = svc.fetchMessages({ agentId: "alice", unreadOnly: true }).messages;
     expect(got[0]?.replyTo).toBe(id);
+  });
+});
+
+describe("task id prefixes", () => {
+  it("treats % and _ as ordinary characters", () => {
+    const id = send();
+    expect(svc.store.resolveTaskId("%")).toBeUndefined();
+    expect(svc.store.resolveTaskId("_".repeat(8))).toBeUndefined();
+    expect(svc.store.resolveTaskId(id.slice(0, 8))).toBe(id);
   });
 });
 

@@ -237,6 +237,17 @@ describe("cmdWork (worker daemon)", () => {
     expect(git(["rev-parse", `tower/task-${id8}`])).toBe(git(["rev-parse", "main"]));
   }, 20_000);
 
+  it("returns to the starting commit when run from a detached HEAD", async () => {
+    initRepo();
+    git(["checkout", "-q", "--detach"]);
+    const start = git(["rev-parse", "HEAD"]);
+    const id = seedTask("alice", "bob", "write out.txt from a detached HEAD");
+    await cmdWork(dir, baseOpts, collect().out);
+    expect(taskById(id)?.status).toBe("done");
+    expect(git(["rev-parse", "--abbrev-ref", "HEAD"])).toBe("HEAD");
+    expect(git(["rev-parse", "HEAD"])).toBe(start);
+  }, 20_000);
+
   it("marks the task failed when the runner exits non-zero", async () => {
     initRepo();
     const id = seedTask("alice", "bob", "this one blows up");

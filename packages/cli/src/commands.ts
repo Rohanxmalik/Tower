@@ -598,6 +598,40 @@ export function repoIdentity(
   return { ...(repoId ? { repoId } : {}), ...(projectId ? { projectId } : {}) };
 }
 
+/** True when `repo` names the checkout at `cwd`: its origin, or its folder without one. */
+function isThisRepo(cwd: string, repo: string): boolean {
+  const git = (cmd: string): string => {
+    try {
+      return execSync(cmd, { cwd, stdio: ["ignore", "pipe", "ignore"] })
+        .toString()
+        .trim();
+    } catch {
+      return "";
+    }
+  };
+  const origin = git("git config --get remote.origin.url");
+  // The hooks name the top-level folder, `tower send` the current one.
+  const names = origin ? [origin] : [basename(git("git rev-parse --show-toplevel")), basename(cwd)];
+  return names.some((n) => n !== "" && normalizeRepoUrl(n) === normalizeRepoUrl(repo));
+}
+
+/**
+ * {@link repoIdentity} for a command that may name some other repository. This checkout's
+ * identity on another repo's row would file it where nobody in that repo looks. Ids the
+ * caller passed are always kept.
+ */
+export function repoIdentityFor(
+  cwd: string,
+  repo: string | undefined,
+  args: { repoId?: string; projectId?: string } = {},
+): { repoId?: string; projectId?: string } {
+  if (repo === undefined || isThisRepo(cwd, repo)) return repoIdentity(cwd, args);
+  return {
+    ...(args.repoId ? { repoId: args.repoId } : {}),
+    ...(args.projectId ? { projectId: args.projectId } : {}),
+  };
+}
+
 export async function cmdNextTask(
   cwd: string,
   args: NextTaskArgs,
@@ -1029,7 +1063,7 @@ export async function cmdSend(
     fromAgentId: args.from,
     toAgentId: args.to,
     repo: args.repo,
-    ...repoIdentity(cwd),
+    ...repoIdentityFor(cwd, args.repo),
     body: args.body,
     kind: (args.task ? "task" : "message") as "task" | "message",
     ...(args.replyTo ? { replyTo: args.replyTo } : {}),
@@ -1066,7 +1100,7 @@ export async function cmdInbox(
   const input = {
     agentId: args.agentId,
     ...(args.repo ? { repo: args.repo } : {}),
-    ...repoIdentity(cwd),
+    ...repoIdentityFor(cwd, args.repo),
     unreadOnly: true,
   };
   const remote = remoteConfig();
@@ -1093,7 +1127,7 @@ export async function cmdNudge(
   const input = {
     agentId: args.agentId,
     ...(args.repo ? { repo: args.repo } : {}),
-    ...repoIdentity(cwd),
+    ...repoIdentityFor(cwd, args.repo),
   };
   const remote = remoteConfig();
   const { unreadMessages, openTasks } = remote
@@ -1168,7 +1202,7 @@ export async function cmdPresence(
   const payload = {
     agentId: args.agentId,
     repo: args.repo,
-    ...repoIdentity(cwd, args),
+    ...repoIdentityFor(cwd, args.repo, args),
     runner: args.runner ?? "interactive",
     status: "ok" as const,
   };

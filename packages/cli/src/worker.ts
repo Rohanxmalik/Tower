@@ -12,7 +12,7 @@ import type {
 import { TOWER_VERSION } from "@tower/shared";
 import { remoteConfig, withRemote } from "./remote.js";
 import { buildService, type BuildOptions } from "./lib.js";
-import { repoIdentity, type Writer } from "./commands.js";
+import { repoIdentityFor, type Writer } from "./commands.js";
 
 /** Shell-out contract; injectable so tests can fake runners and failures. */
 export type Exec = (
@@ -202,7 +202,7 @@ interface TaskApi {
 function taskApi(cwd: string, opts: WorkerOptions, build?: BuildOptions): TaskApi {
   const remote = remoteConfig();
   // Without it the worker looks in a different partition from the CLI that sent the task.
-  const scope = { repo: opts.repo, ...repoIdentity(cwd) };
+  const scope = { repo: opts.repo, ...repoIdentityFor(cwd, opts.repo) };
   if (remote) {
     return {
       listOpen: async () =>
@@ -317,7 +317,9 @@ async function runTask(
   if (await isDirty(exec, cwd)) {
     return fail(`${DIRTY} — refusing to run (commit or stash first)`);
   }
-  const orig = (await git("rev-parse", "--abbrev-ref", "HEAD")).out.trim() || "main";
+  const head = (await git("rev-parse", "--abbrev-ref", "HEAD")).out.trim() || "main";
+  // Detached, "HEAD" would mean the task branch by the time we return: keep the commit.
+  const orig = head === "HEAD" ? (await git("rev-parse", "HEAD")).out.trim() : head;
   const branch = await freeBranch(exec, cwd, `${opts.branchPrefix ?? "tower/task-"}${id8}`);
   const checkout = await git("checkout", "-b", branch);
   // Carrying on would commit the run onto whatever branch the operator has checked out.

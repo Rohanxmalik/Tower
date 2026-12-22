@@ -142,18 +142,17 @@ export interface NewClaim {
 }
 
 /**
- * Which messages and tasks a caller naming a repo may see. Not every caller derives a
- * `repoId` (0.12 workers, `tower send`), so one repository's rows sit under two keys:
- * the root commit sha and the normalized remote. Matching only the resolved key hid
- * work from the other half of a team. A `projectId` is a deliberate partition, so it
- * stays exact. Claims are not read through this.
+ * Which messages and tasks a caller naming a repo may see. Not every sender derives an
+ * identity (0.12 `tower send`, the board's send box), so one repository's rows sit under
+ * its resolved key and under the bare remote label. Matching only the resolved key hid
+ * work from part of a team. Rows filed under another projectId or repoId stay hidden,
+ * unless the caller has no identity and can only recognise a row by its label. Claims
+ * are not read through this.
  */
 function repoFilter(scope: RepoScope): { sql: string; params: string[] } {
   const key = resolveRepoKey(scope.repoId, scope.repo, scope.projectId);
-  if (scope.projectId?.trim()) return { sql: "repoKey = ?", params: [key] };
   const label = normalizeRepoUrl(scope.repo);
-  // A caller with no repoId cannot compute the sha key, only recognise the row's label.
-  return scope.repoId?.trim()
+  return scope.repoId?.trim() || scope.projectId?.trim()
     ? { sql: "repoKey IN (?, ?)", params: [key, label] }
     : { sql: "(repoKey IN (?, ?) OR norm_repo(repo) = ?)", params: [key, label, label] };
 }
@@ -780,9 +779,10 @@ export class TowerStore {
       .prepare(`SELECT id FROM tasks WHERE id = ?`)
       .get(idOrPrefix) as unknown as { id: string } | undefined;
     if (exact) return exact.id;
+    // Not LIKE: `%` or `_` in a caller's id would match tasks it never named.
     const matches = this.db
-      .prepare(`SELECT id FROM tasks WHERE id LIKE ? LIMIT 2`)
-      .all(`${idOrPrefix}%`) as unknown as { id: string }[];
+      .prepare(`SELECT id FROM tasks WHERE substr(id, 1, length(?)) = ? LIMIT 2`)
+      .all(idOrPrefix, idOrPrefix) as unknown as { id: string }[];
     return matches.length === 1 ? matches[0]!.id : undefined;
   }
 

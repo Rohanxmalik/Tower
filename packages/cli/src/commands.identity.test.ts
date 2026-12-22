@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { cmdInbox, cmdNudge, cmdPresence, cmdSend, gitRepoId } from "./commands.js";
 import { cmdWork } from "./worker.js";
 import { buildService } from "./lib.js";
@@ -12,7 +12,9 @@ const { DatabaseSync } = createRequire(import.meta.url)(
   "node:sqlite",
 ) as typeof import("node:sqlite");
 
-const REPO = "team/app";
+const REPO = "github.com/team/app";
+const OTHER = "github.com/team/other";
+const OTHER_SHA = "b".repeat(40);
 
 let dir: string;
 let sha: string;
@@ -20,6 +22,7 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "tower-identity-"));
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
   git("init", "-q", "-b", "main");
+  git("remote", "add", "origin", "git@github.com:team/app.git");
   writeFileSync(join(dir, ".gitignore"), ".tower/\n");
   git("add", "-A");
   git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "root");
@@ -82,6 +85,53 @@ describe("CLI repo identity", () => {
     lines.length = 0;
     await cmdInbox(dir, { agentId: "bob", repo: REPO }, (l) => lines.push(l));
     expect(lines.join("\n")).toContain("add rate limiting");
+  });
+
+  it("a task sent with --repo naming another repo is found by a worker there", async () => {
+    await cmdSend(dir, { from: "alice", to: "bob", repo: OTHER, body: "x", task: true }, quiet);
+    expect(repoKeys("tasks")).toEqual([OTHER]);
+    const svc = buildService(dir);
+    const found = svc.listTasks({ repo: OTHER, repoId: OTHER_SHA, forAgentId: "bob" }).tasks;
+    svc.store.close();
+    expect(found).toHaveLength(1);
+  });
+
+  it("cmdInbox and cmdNudge for another repo leave this repo's mail out", async () => {
+    sendFromOtherSpelling("message");
+    const lines: string[] = [];
+    await cmdNudge(dir, { agentId: "bob", repo: OTHER, json: true }, (l) => lines.push(l));
+    expect(JSON.parse(lines.join(""))).toEqual({ unreadMessages: 0, openTasks: 0 });
+    lines.length = 0;
+    await cmdInbox(dir, { agentId: "bob", repo: OTHER }, (l) => lines.push(l));
+    expect(lines.join("\n")).not.toContain("add rate limiting");
+  });
+
+  it("a worker or presence for another repo is not filed under this one", async () => {
+    await cmdPresence(dir, { agentId: "bob", repo: OTHER }, quiet);
+    await cmdWork(
+      dir,
+      {
+        agentId: "carol",
+        repo: OTHER,
+        runner: "cmd",
+        cmdTemplate: "node --version",
+        ticks: 1,
+        auto: true,
+      },
+      quiet,
+    );
+    expect(repoKeys("workers")).toEqual([OTHER, OTHER]);
+  });
+
+  it("an explicitly passed repoId wins for another repo", async () => {
+    await cmdPresence(dir, { agentId: "bob", repo: OTHER, repoId: OTHER_SHA }, quiet);
+    expect(repoKeys("workers")).toEqual([OTHER_SHA]);
+  });
+
+  it("without an origin the folder name is this repo", async () => {
+    execFileSync("git", ["remote", "remove", "origin"], { cwd: dir });
+    await cmdPresence(dir, { agentId: "bob", repo: basename(dir) }, quiet);
+    expect(repoKeys("workers")).toEqual([sha]);
   });
 
   it("the worker finds tasks by repoId and heartbeats under it", async () => {

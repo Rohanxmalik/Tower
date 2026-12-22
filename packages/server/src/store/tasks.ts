@@ -82,6 +82,8 @@ function rowToTask(r: TaskRow, agentId?: string): DelegatedTask {
     ...(r.result != null ? { result: r.result } : {}),
     ...(r.filesChanged != null ? { filesChanged: r.filesChanged } : {}),
     ...(r.files != null ? { files: JSON.parse(r.files) as string[] } : {}),
+    ...(r.quiet === "unknown" ? { unknownSender: true } : {}),
+    ...(r.quiet === "held" ? { held: true } : {}),
     ...(r.leaseUntil != null ? { leaseUntil: r.leaseUntil } : {}),
     ...(r.attempts > 0 ? { attempts: r.attempts } : {}),
     createdAt: r.createdAt,

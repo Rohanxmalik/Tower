@@ -6,6 +6,7 @@ import {
   clock,
   eventsFor,
   fresh,
+  human,
   inbox,
   remark,
   repo,
@@ -15,19 +16,6 @@ import {
 
 const MINUTE = 60_000;
 beforeEach(() => void fresh());
-
-const human = (to: string, body: string, replyTo?: string) =>
-  service.sendMessage(
-    {
-      fromAgentId: "board",
-      toAgentId: to,
-      repo,
-      kind: "message",
-      body,
-      ...(replyTo ? { replyTo } : {}),
-    },
-    { human: true },
-  );
 
 describe("turns", () => {
   it("the 7th agent-only turn is held and the thread needs a human; a human reply releases it", () => {
@@ -48,7 +36,7 @@ describe("turns", () => {
       participants: ["alice/claude", "bob/claude"],
     });
 
-    human("bob/claude", "carry on", seventh!.id);
+    human("bob/claude", "carry on", { replyTo: seventh!.id });
     expect(bodiesFor("bob/claude").slice(-2)).toEqual([remark(6), "carry on"]);
     expect(inbox("bob/claude")).toContain(remark(6));
     expect(service.boardSnapshot().threads[0]).toMatchObject({ turns: 0, held: 0 });
@@ -69,11 +57,12 @@ describe("turns", () => {
     expect(send("bob/claude", "alice", remark(8)).held).toBeUndefined();
   });
 
-  it("nor do broadcasts", () => {
+  it("nor do broadcasts, which count as the sender's turn", () => {
     const held = [0, 1, 2, 3, 4, 5, 6, 7].map((i) =>
       i % 2 ? send("bob/claude", "alice", remark(i)) : send("alice/claude", "*", remark(i)),
     );
-    expect(held.map((s) => s.held ?? false)).toEqual([...Array(6).fill(false), true, true]);
+    // alice's broadcasts are never held for it; bob's seventh turn is.
+    expect(held.map((s) => s.held ?? false)).toEqual([...Array(7).fill(false), true]);
   });
 
   it("three messages in a row by one agent are one turn", () => {
@@ -90,25 +79,14 @@ describe("turns", () => {
     expect(service.store.listMessages({ limit: 1 })[0]!.replyTo).toBe(theirs.id);
   });
 
-  it("jobs handed out in a row are separate threads, until the roles flip", () => {
-    const a = send("alice/claude", "bob", remark(0), { kind: "task" });
-    const b = send("alice/claude", "bob", remark(1), { kind: "task" });
-    expect(b.threadId).not.toBe(a.threadId);
-    const back = send("bob/claude", "alice", remark(2), { kind: "task" });
-    expect(back.threadId).toBe(b.threadId);
-  });
-
-  it("delegating back and forth runs into the limit, and the held task is out of reach", () => {
-    const ids = [0, 1, 2, 3, 4, 5, 6].map((i) => {
-      const [from, to] = i % 2 ? ["bob/claude", "alice"] : ["alice/claude", "bob"];
-      return send(from!, to!, remark(i), { kind: "task" });
-    });
-    const held = ids[6]!;
-    expect(held).toMatchObject({ held: true, heldReason: "limit" });
+  it("a held task is out of reach until a person continues", () => {
+    const first = send("alice/claude", "bob", remark(0), { kind: "task" });
+    service.conversations.stop(first.threadId!);
+    const held = send("alice/claude", "bob", remark(1), { kind: "task" });
+    expect(held).toMatchObject({ held: true, heldReason: "stopped" });
     expect(eventsFor("bob/claude").map((e) => e.taskId)).not.toContain(held.id);
     const listed = service.listTasks({ repo, forAgentId: "bob/claude" }).tasks.map((t) => t.id);
-    expect(listed).not.toContain(held.id);
-    expect(listed).toContain(ids[0]!.id);
+    expect(listed).toEqual([first.id]);
     expect(service.acceptTask({ taskId: held.id, agentId: "bob/claude" })).toMatchObject({
       ok: false,
       reason: "awaiting_approval",
@@ -133,7 +111,7 @@ describe("turns", () => {
     beat();
     const first = send("alice/claude", "*", remark(0));
     service.conversations.stop(first.threadId!);
-    const held = send("alice/claude", "*", remark(1), { kind: "task", replyTo: first.id });
+    const held = send("alice/claude", "*", remark(1), { kind: "task" });
     const stopped = send("alice/claude", "*", remark(2));
     expect(stopped).toMatchObject({ held: true, heldReason: "stopped" });
     clock.t += 2 * MINUTE;
@@ -144,39 +122,15 @@ describe("turns", () => {
     expect(sync.map((e) => e.body)).toEqual([remark(0)]);
   });
 
-  it("a task_update on a task of your own is never held; any other one is", () => {
+  it("a task_update through send_message is a message like any other", () => {
     const task = send("alice/claude", "bob", remark(0), { kind: "task" });
     service.acceptTask({ taskId: task.id, agentId: "bob/claude" });
     service.conversations.stop(task.threadId!);
     const update = { kind: "task_update" as const, replyTo: task.id };
-    expect(send("bob/claude", "alice", remark(1), update).held).toBeUndefined();
-    // alice gave the task out; she was never the one doing it.
-    expect(send("alice/claude", "bob", remark(2), update).held).toBe(true);
-    // And the result always gets through.
+    expect(send("bob/claude", "alice", remark(1), update).held).toBe(true);
+    // What Tower sends for a finished task always gets through.
     service.completeTask({ taskId: task.id, agentId: "bob/claude", success: true, result: "ok" });
     expect(bodiesFor("alice/claude")).toContain("[done] ok");
-  });
-
-  it("the task_update of somebody whose lease ran out is still theirs", () => {
-    service.heartbeatWorker({
-      agentId: "bob/claude",
-      sessionId: "b1",
-      mode: "listening",
-      repo,
-      runner: "claude",
-      status: "ok",
-    });
-    const task = send("alice/claude", "bob", remark(0), { kind: "task" });
-    service.acceptTask({ taskId: task.id, agentId: "bob/claude", sessionId: "b1" });
-    service.sweep();
-    for (let i = 0; i < 30; i++) {
-      clock.t += 5000;
-      service.sweep();
-    }
-    expect(service.store.getTask(task.id)!.status).toBe("open");
-    service.conversations.stop(task.threadId!);
-    const late = send("bob/claude", "alice", remark(1), { kind: "task_update", replyTo: task.id });
-    expect(late.held).toBeUndefined();
   });
 
   it("Tower's own notices are never held and aren't turns", () => {
@@ -243,11 +197,11 @@ describe("one notification", () => {
     expect(paused).toEqual([]);
     chat(3, 6, sent[5]!.id);
     expect(paused).toEqual([`${sent[0]!.id} limit`]);
+    // Whoever presses Stop needs no telling.
     service.conversations.stop(sent[0]!.id);
-    expect(paused).toHaveLength(1);
     service.conversations.resume(sent[0]!.id);
     service.conversations.stop(sent[0]!.id);
-    expect(paused.at(-1)).toBe(`${sent[0]!.id} stopped`);
+    expect(paused).toHaveLength(1);
   });
 });
 
@@ -282,6 +236,7 @@ describe("who is known", () => {
     const task = send("dana/claude", "bob", "do this", { kind: "task" });
     const open = send("dana/claude", "*", "anyone", { kind: "task" });
     expect(message.held).toBeUndefined();
+    expect(message.warning).toMatch(/wakes nobody.*members/s);
     expect(service.store.events.latest()).toBe(0);
     expect(inbox("bob/claude")).toContain("hello");
     const board = service.boardSnapshot();

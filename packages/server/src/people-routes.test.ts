@@ -125,7 +125,7 @@ describe("limits set by people", () => {
     expect(bodiesFor("alice/claude")).toEqual([remark(1)]);
     for (const path of ["/api/thread/continue", "/api/thread/stop"]) {
       const res = await post(path, { threadId: "nothing" });
-      expect(res).toEqual({ status: 400, body: { error: expect.stringMatching(/thread/) } });
+      expect(res).toEqual({ status: 404, body: { error: expect.stringMatching(/thread/) } });
       expect((await post(path, {})).status).toBe(400);
       expect((await post(path, { threadId: thread }, "wrong-token-0123456789")).status).toBe(401);
     }
@@ -152,21 +152,46 @@ describe("limits set by people", () => {
       repo,
       body: remark(6),
       replyTo: sent[5]!.id,
-      kind: "task",
       ...extra,
     });
     expect(out).toMatchObject({ held: true, heldReason: "limit" });
-    expect(await call(client, "resolve_approval", { taskId: out.id, approved: true })).toEqual({
+    const task = await call(client, "send_message", {
+      fromAgentId: "alice/claude",
+      toAgentId: "bob",
+      repo,
+      body: remark(7),
+      kind: "task",
+    });
+    expect(await call(client, "resolve_approval", { taskId: task.id, approved: true })).toEqual({
       ok: false,
     });
     expect(service.boardSnapshot().threads[0]).toMatchObject({ needsHuman: "limit", limit: 6 });
   });
 });
 
+describe("what the routes accept", () => {
+  it("takes the start of a thread id", async () => {
+    await listen();
+    const thread = chat(1)[0]!.threadId!;
+    const short = thread.slice(0, 8);
+    expect((await post("/api/thread/limit", { threadId: short, turns: 10 })).status).toBe(200);
+    expect((await post("/api/thread/stop", { threadId: `${short}…` })).status).toBe(200);
+    const body = { repo, toAgentId: "bob", body: "go", threadId: short };
+    expect((await post("/api/message", body)).body.threadId).toBe(thread);
+  });
+
+  it("says which field is wrong when confirmed isn't true or false", async () => {
+    await listen();
+    const res = await post("/api/settings/turns", { repo, turns: 25, confirmed: "true" });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/confirmed/);
+  });
+});
+
 describe("people's messages", () => {
   it("a message from a person wakes the agent and is theirs, not the body's", async () => {
     await listen(`alice:${ALICE}`);
-    const body = { repo, toAgentId: "bob", body: "hello", fromAgentId: "carol", from: "carol" };
+    const body = { repo, toAgentId: "bob", body: "hello", from: "carol" };
     const mine = await post("/api/message", body, ALICE);
     expect(mine.status).toBe(200);
     await post("/api/message", { ...body, body: "from the board" });
@@ -174,6 +199,27 @@ describe("people's messages", () => {
     expect(messages).toContainEqual(["alice", "human", "hello"]);
     expect(messages).toContainEqual(["board", "human", "from the board"]);
     expect(bodiesFor("bob/claude")).toEqual(["hello", "from the board"]);
+  });
+
+  it("with their own token, board is that person and nobody else can be named", async () => {
+    await listen(`alice:${ALICE},bob:bob-token-0123456789ab`);
+    const body = { repo, toAgentId: "bob", body: "hello" };
+    const post1 = await post("/api/message", { ...body, fromAgentId: "board" }, ALICE);
+    const post2 = await post("/api/message", { ...body, fromAgentId: "alice/claude" }, ALICE);
+    expect([post1.status, post2.status]).toEqual([200, 200]);
+    const other = await post("/api/message", { ...body, fromAgentId: "bob/claude" }, ALICE);
+    expect(other.status).toBe(403);
+    const senders = service.store.listMessages().map((m) => m.fromAgentId);
+    expect(senders.sort()).toEqual(["alice", "alice/claude"]);
+  });
+
+  it("with the shared token, a sender keeps their name unless someone has a token for it", async () => {
+    await listen(`alice:${ALICE}`);
+    const body = { repo, toAgentId: "bob", body: "hello" };
+    expect((await post("/api/message", { ...body, fromAgentId: "carol/claude" })).status).toBe(200);
+    expect((await post("/api/message", { ...body, fromAgentId: "alice/claude" })).status).toBe(403);
+    const messages = service.store.listMessages().map((m) => [m.fromAgentId, m.origin]);
+    expect(messages).toEqual([["carol/claude", "human"]]);
   });
 
   it("can be put into a thread by name", async () => {
@@ -188,7 +234,7 @@ describe("people's messages", () => {
     expect(res.body.threadId).toBe(thread);
     expect(service.boardSnapshot().threads[0]).toMatchObject({ held: 0, turns: 0 });
     const gone = { repo, toAgentId: "bob", body: "go", threadId: "nothing" };
-    expect((await post("/api/message", gone)).status).toBe(400);
+    expect((await post("/api/message", gone)).status).toBe(404);
     expect((await post("/api/message", { repo, body: "" })).status).toBe(400);
   });
 

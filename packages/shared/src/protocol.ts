@@ -472,6 +472,10 @@ export const DelegatedTask = z.object({
   leaseUntil: z.number().int().optional(),
   /** How many times it has been accepted. */
   attempts: z.number().int().nonnegative().optional(),
+  /** Sent by somebody this repo doesn't know. A worker should leave it alone. */
+  unknownSender: z.boolean().optional(),
+  /** Waiting for a person to release it: see `SendMessageOutput.heldReason`. */
+  held: z.boolean().optional(),
 });
 export type DelegatedTask = z.infer<typeof DelegatedTask>;
 
@@ -630,14 +634,6 @@ export const HeartbeatWorkerOutput = OkOutput.extend({
 });
 export type HeartbeatWorkerOutput = z.infer<typeof HeartbeatWorkerOutput>;
 
-/** A browser push subscription (the board's "notify my phone" opt-in). HTTP-only —
- * not an MCP tool; validated at the /api/push-subscribe boundary. */
-export const PushSubscriptionInput = z.object({
-  endpoint: z.string().url(),
-  keys: z.object({ p256dh: z.string().min(1), auth: z.string().min(1) }),
-});
-export type PushSubscriptionInput = z.infer<typeof PushSubscriptionInput>;
-
 export const SendMessageInput = z.object({
   fromAgentId: z.string().min(1),
   toAgentId: z.string().min(1),
@@ -757,46 +753,6 @@ export const StreamPage = z.object({
   more: z.boolean().optional(),
 });
 export type StreamPage = z.infer<typeof StreamPage>;
-
-// ---------------------------------------------------------------------------
-// What only people do, over HTTP and never as an MCP tool
-// ---------------------------------------------------------------------------
-
-/** How many turns agents may take with each other before a person has to look. */
-export const TURN_LIMITS: readonly number[] = [6, 10, 15, 25, 50];
-
-export const turnWarning = (limit: number): string =>
-  `Up to ${limit} replies with nobody checking. Each reply re-reads that agent's whole ` +
-  `conversation, so this can burn a lot of tokens, and long chats often go in circles. ` +
-  `You can stop it at any time.`;
-
-const turns = z.custom<number>((n) => TURN_LIMITS.includes(n as number), {
-  message: `turns must be one of ${TURN_LIMITS.join(", ")}`,
-});
-/** Needed above 15. */
-const confirmed = z.boolean().optional();
-const threadId = z.string().min(1);
-
-export const HumanMessageInput = z.object({
-  repo: z.string().min(1),
-  repoId: z.string().optional(),
-  projectId: z.string().optional(),
-  toAgentId: z.string().min(1),
-  body: z.string().min(1),
-  replyTo: z.string().optional(),
-  threadId: threadId.optional(),
-});
-export type HumanMessageInput = z.infer<typeof HumanMessageInput>;
-
-export const TurnSettingInput = z.object({
-  repo: z.string().min(1),
-  repoId: z.string().optional(),
-  projectId: z.string().optional(),
-  turns,
-  confirmed,
-});
-export const ThreadLimitInput = z.object({ threadId, turns, confirmed });
-export const ThreadInput = z.object({ threadId });
 
 /** Registry consumed by the MCP server to declare tools. */
 export const TOOL_SCHEMAS = {

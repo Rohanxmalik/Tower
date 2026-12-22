@@ -32,7 +32,7 @@ const SENDER = `
   service.sendMessage({
     fromAgentId: "alice/claude", sessionId: "a1", toAgentId: "bob/claude", kind: "message",
     repo: "${repo}", repoId: "${repoId}", body: "from another process",
-  });
+  }, { human: true });
   service.store.close();
   console.log("sent");
 `;

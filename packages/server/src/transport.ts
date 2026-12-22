@@ -24,7 +24,7 @@ import { buildMcpServer } from "./mcp.js";
 import { compatOutput } from "./compat.js";
 import { createStreamHub, type StreamOptions } from "./stream.js";
 import { BOARD_HTML, BOARD_SW_JS } from "./board.js";
-import { registerPeopleRoutes } from "./people-routes.js";
+import { registerPeopleRoutes, signedBy } from "./people-routes.js";
 import { ensureVapidKeys, sendApprovalPush, sendNeedsHumanPush, sendTaskDonePush } from "./push.js";
 import { TowerService } from "./service.js";
 import { startUpkeep } from "./upkeep.js";
@@ -124,9 +124,6 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
   const listed = new Set(opts.members?.map((m) => m.person));
   if (listed.size > 0) service.store.sessions.ignoreOldNames();
   const accessFor = (caller: Caller): Access => new Access(service, caller, listed);
-  /** Signed in with your own token, the board speaks as you rather than as "board". */
-  const signedBy = (caller: Caller, name: string): string =>
-    caller.person && name === "board" ? caller.person : name;
   const forbid = (res: express.Response, why: string): void => {
     res.status(403).json({ error: why });
   };

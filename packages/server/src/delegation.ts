@@ -30,6 +30,13 @@ export interface DelegationHooks {
 
 const title = (task: DelegatedTask): string => task.body.slice(0, 120);
 
+const unknownWarning = ({ proven }: Sender): string =>
+  `Stored, but it wakes nobody: this repo doesn't know you. To become known, ` +
+  (proven === false
+    ? `connect with your own token.`
+    : `run an agent or a worker on this repo, or be listed under members: in ` +
+      `.tower/policy.yaml.`);
+
 /**
  * Work passed between agents: who is offered it, who may take it, and what everyone is
  * told on the way. Each step changes the task and sends the news in one transaction, so
@@ -61,14 +68,18 @@ export class Delegation {
     sender: Sender,
     named: string | undefined,
   ): { out: SendMessageOutput; nowPaused: boolean } {
-    const origin = this.conversations.origin(input, sender);
+    // For showing only: which conversation this is has nothing to do with it.
+    const replyTo = input.replyTo && this.store.messages.resolveId(input.replyTo);
+    const message = { ...input, ...(replyTo ? { replyTo } : {}) };
+    const origin = this.conversations.origin(message, sender);
     if (origin !== "human") this.conversations.checkRate(input.fromAgentId);
-    const placed = this.conversations.place(input, origin, named);
-    const { id, threadId, held } = placed;
+    const placed = this.conversations.place(message, origin, named);
+    const { id, threadId, held, fromPerson } = placed;
     this.store.sendMessage({
-      ...input,
+      ...message,
       id,
       threadId,
+      fromPerson,
       origin,
       held: held !== undefined,
       expectsReply: input.expectsReply ?? false,
@@ -79,16 +90,22 @@ export class Delegation {
       this.store.createTask({ ...input, id, quiet });
       if (!quiet) this.offer(id, input.sessionId);
     }
-    return { out: this.receipt(input, placed), nowPaused: placed.nowPaused === true };
+    const out = this.receipt(input, placed, origin === "unknown" ? sender : undefined);
+    return { out, nowPaused: placed.nowPaused === true };
   }
 
   /** What the sender is told. Being held is not an error. */
-  private receipt(input: SendMessageInput, { id, threadId, held }: Placement): SendMessageOutput {
+  private receipt(
+    input: SendMessageInput,
+    { id, threadId, held }: Placement,
+    stranger: Sender | undefined,
+  ): SendMessageOutput {
     const known =
       ["*", "board", "tower"].includes(input.toAgentId) ||
       this.store.sessions.anyoneCalled(input.toAgentId, input);
     const warnings = [
       held && heldWarning(held),
+      stranger && unknownWarning(stranger),
       !known &&
         `Nobody called "${input.toAgentId}" has been on this repo. This will wait for them; ` +
           `if the name is a typo, send it again.`,
@@ -163,7 +180,7 @@ export class Delegation {
     if (this.store.tasks.room(caller) <= 0) this.store.offers.filledUp(caller.agentId, asked);
   }
 
-  complete(input: CompleteTaskInput): boolean {
+  complete(input: CompleteTaskInput, sender: Sender = {}): boolean {
     const outcome: TaskOutcome = {
       success: input.success,
       result: input.result,
@@ -176,7 +193,7 @@ export class Delegation {
         return undefined;
       }
       const task = this.store.getTask(this.store.tasks.resolveId(input.taskId)!)!;
-      this.announceResult(task, input);
+      this.announceResult(task, input, sender);
       this.offerNext(input.agentId, input.sessionId);
       return task;
     });
@@ -185,7 +202,7 @@ export class Delegation {
   }
 
   /** Close the loop on the COMMS channel so the delegator hears the outcome. */
-  private announceResult(task: DelegatedTask, input: CompleteTaskInput): void {
+  private announceResult(task: DelegatedTask, input: CompleteTaskInput, sender: Sender): void {
     // A "done" run that changed nothing isn't really a success — call it out so the
     // delegator doesn't read a green update as "work landed".
     const verdict = !input.success
@@ -198,13 +215,14 @@ export class Delegation {
       input.filesChanged != null && input.filesChanged > 0
         ? ` · ${input.filesChanged} file${input.filesChanged === 1 ? "" : "s"} changed`
         : "";
-    this.conversations.countResult(task.id, input.agentId, this.about(task));
+    // A stranger's words wake nobody, when they come as a result either.
+    const known = this.conversations.knows(input.agentId, this.about(task), sender);
     this.tellDelegator(
       task,
       input.agentId,
       `[${verdict}] ${input.result || task.body}${refs ? ` (${refs})` : ""}${files}`,
       input.sessionId,
-      "result",
+      known ? "result" : "unheard",
     );
   }
 
@@ -316,10 +334,10 @@ export class Delegation {
     from: string,
     body: string,
     sessionId?: string,
-    what: "result" | "news" = "news",
+    what: "result" | "unheard" | "news" = "news",
   ): void {
     this.store.sendMessage({
-      ...(what === "news" ? { origin: "system" as const } : {}),
+      ...(what === "result" ? {} : { origin: what === "news" ? "system" : "unknown" }),
       ...this.about(task),
       fromAgentId: from,
       sessionId,

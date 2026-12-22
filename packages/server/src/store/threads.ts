@@ -1,24 +1,29 @@
 import type { DatabaseSync } from "node:sqlite";
-import { personOf, type HeldReason, type MessageKind } from "@tower/shared";
-import type { RecentMessage, TurnState } from "../engine/conversation.js";
-import { repoFilter, type RepoScope } from "./scope.js";
+import { normalizeRepoUrl, personOf } from "@tower/shared";
+import type { TurnState } from "../engine/conversation.js";
 
 export interface Thread extends TurnState {
   id: string;
+  /** Who the two are: see `pairKey` in engine/conversation.ts. */
+  pairKey: string;
+  /** The repo the conversation started in, whose turn limit applies. */
   repoKey: string;
+  repo: string;
   /** This thread's own limit, which beats the repo's. */
   turnLimit: number | null;
+  /** When an agent or a person last said something in it. */
+  activeAt: number;
 }
 
 /** A thread as the board shows it, still without its limit worked out. */
 export interface ThreadRow extends Thread {
-  repo: string;
   participants: string[];
   held: number;
   updatedAt: number;
 }
 
 const TURNS = "turns";
+const COLUMNS = `id, pairKey, repoKey, repo, turns, turnLimit, lastSpeaker, needsHuman, activeAt`;
 
 /** `bob` adds nothing beside `bob/claude`. */
 function parties(ids: string[]): string[] {
@@ -35,122 +40,138 @@ export class ThreadStore {
   ) {}
 
   get(id: string): Thread | undefined {
-    const row = this.db
-      .prepare(
-        `SELECT id, repoKey, turns, turnLimit, lastSpeaker, needsHuman FROM threads WHERE id = ?`,
-      )
-      .get(id) as unknown as Thread | undefined;
-    return row && { ...row };
+    const row = this.db.prepare(`SELECT ${COLUMNS} FROM threads WHERE id = ?`).get(id);
+    return row ? { ...(row as unknown as Thread) } : undefined;
   }
 
-  /** Every save is activity, which also keeps the thread from being pruned. */
+  /** The conversation two are having now, if they ever had one: the newest. */
+  current(pairKey: string): Thread | undefined {
+    const row = this.db
+      .prepare(`SELECT ${COLUMNS} FROM threads WHERE pairKey = ? ORDER BY rowid DESC LIMIT 1`)
+      .get(pairKey);
+    return row ? { ...(row as unknown as Thread) } : undefined;
+  }
+
+  /** The current conversation of every pair that has said something since `since`. */
+  currentSince(since: number): Thread[] {
+    return this.db
+      .prepare(
+        `SELECT ${COLUMNS} FROM threads t
+         WHERE (activeAt >= ? OR needsHuman = 'stopped')
+           AND rowid = (SELECT MAX(rowid) FROM threads WHERE pairKey = t.pairKey)`,
+      )
+      .all(since) as unknown as Thread[];
+  }
+
+  /** The full id of the one thread that starts like this. */
+  resolveId(idOrPrefix: string): string | undefined {
+    if (this.get(idOrPrefix)) return idOrPrefix;
+    const matches = this.db
+      .prepare(`SELECT id FROM threads WHERE substr(id, 1, length(?)) = ? LIMIT 2`)
+      .all(idOrPrefix, idOrPrefix);
+    return matches.length === 1 ? String(matches[0]!.id) : undefined;
+  }
+
   save(thread: Thread): void {
     this.db
       .prepare(
-        `INSERT INTO threads (id,repoKey,turns,turnLimit,lastSpeaker,needsHuman,stoppedAt,updatedAt)
-         VALUES (?,?,?,?,?,?,?,?)
+        `INSERT INTO threads (${COLUMNS},stoppedAt,updatedAt) VALUES (?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(id) DO UPDATE SET turns=excluded.turns, turnLimit=excluded.turnLimit,
            lastSpeaker=excluded.lastSpeaker, needsHuman=excluded.needsHuman,
+           activeAt=excluded.activeAt,
            stoppedAt=CASE WHEN excluded.stoppedAt IS NULL THEN NULL
              ELSE COALESCE(stoppedAt, excluded.stoppedAt) END,
            updatedAt=excluded.updatedAt`,
       )
       .run(
         thread.id,
+        thread.pairKey,
         thread.repoKey,
+        thread.repo,
         thread.turns,
         thread.turnLimit,
         thread.lastSpeaker,
         thread.needsHuman,
+        thread.activeAt,
         thread.needsHuman === "stopped" ? this.now() : null,
         this.now(),
       );
-  }
-
-  /** What people and agents said on this repo since `since`, newest first. */
-  recent(scope: RepoScope, since: number): RecentMessage[] {
-    const repo = repoFilter(scope);
-    const rows = this.db
-      .prepare(
-        `SELECT COALESCE(m.threadId, m.id) AS threadId, m.fromAgentId, m.toAgentId, m.kind,
-           m.createdAt, t.assigneeAgentId AS assignee, th.needsHuman,
-           EXISTS (SELECT 1 FROM messages h
-             WHERE h.threadId = m.threadId AND h.origin = 'human') AS hasHuman
-         FROM (SELECT rowid AS n, * FROM messages WHERE createdAt >= ? AND ${repo.sql}) m
-         LEFT JOIN tasks t ON t.id = m.id
-         LEFT JOIN threads th ON th.id = COALESCE(m.threadId, m.id)
-         WHERE COALESCE(m.origin, 'agent') IN ('agent', 'human')
-         ORDER BY m.createdAt DESC, m.n DESC LIMIT 500`,
-      )
-      .all(since, ...repo.params) as unknown as (Omit<RecentMessage, "paused" | "hasHuman"> & {
-      kind: MessageKind;
-      needsHuman: HeldReason | null;
-      hasHuman: number;
-    })[];
-    return rows.map(({ needsHuman, hasHuman, ...m }) => ({
-      ...m,
-      paused: needsHuman !== null,
-      hasHuman: hasHuman === 1,
-    }));
   }
 
   /** The newest threads, or the one asked for. */
   list(limit: number, id?: string): ThreadRow[] {
     const rows = this.db
       .prepare(
-        `SELECT id, repoKey, turns, turnLimit, lastSpeaker, needsHuman, updatedAt FROM threads
-         WHERE ? IS NULL OR id = ? ORDER BY updatedAt DESC, rowid DESC LIMIT ?`,
+        `SELECT ${COLUMNS}, updatedAt FROM threads WHERE ? IS NULL OR id = ?
+         ORDER BY updatedAt DESC, rowid DESC LIMIT ?`,
       )
       .all(id ?? null, id ?? null, limit) as unknown as ThreadRow[];
     const messages = this.db.prepare(
-      `SELECT repo, fromAgentId, toAgentId, heldAt FROM messages
+      `SELECT fromAgentId, toAgentId, heldAt FROM messages
        WHERE threadId = ? AND COALESCE(origin, 'agent') IN ('agent', 'human')
        ORDER BY createdAt, rowid`,
     );
     return rows.map((row) => {
       const said = messages.all(row.id) as unknown as {
-        repo: string;
         fromAgentId: string;
         toAgentId: string;
         heldAt: number | null;
       }[];
       return {
         ...row,
-        repo: said[0]?.repo ?? row.repoKey,
         participants: parties(said.flatMap((m) => [m.fromAgentId, m.toAgentId])),
         held: said.filter((m) => m.heldAt !== null).length,
       };
     });
   }
 
-  /** Is this a task the agent is doing, or was doing until Tower took it back? */
-  worksOn(taskId: string, agentId: string): boolean {
-    const rows = this.db
+  /** Who carried this name before 0.13, if a session has said it did. */
+  personBehind(legacyId: string): string | undefined {
+    const row = this.db
       .prepare(
-        `SELECT assigneeAgentId AS agentId FROM tasks WHERE id = ? AND assigneeAgentId IS NOT NULL
-         UNION SELECT toAgentId FROM messages
-           WHERE replyTo = ? AND origin = 'system' AND fromAgentId = 'tower'
-             AND EXISTS (SELECT 1 FROM tasks WHERE id = ?)`,
+        `SELECT person FROM sessions WHERE legacyId = ? AND person IS NOT NULL
+         ORDER BY lastSeen DESC LIMIT 1`,
       )
-      .all(taskId, taskId, taskId) as unknown as { agentId: string }[];
-    return rows.some((r) => r.agentId === agentId);
+      .get(legacyId);
+    return row && String(row.person);
   }
 
-  /** The repo's turn limit, under the first of these keys that has one. */
-  repoTurns(keys: string[]): number | undefined {
+  /** The turn limit set for a repo's key. One set by the repo's name also covers a key
+   * that had not been heard of then; a project is only what it is called. */
+  repoTurns(repoKey: string, repo: string): number | undefined {
     const read = this.db.prepare(`SELECT value FROM settings WHERE repoKey = ? AND key = ?`);
-    for (const key of keys) {
+    const names = repoKey.startsWith("project:") ? [] : [normalizeRepoUrl(repo)];
+    for (const key of [repoKey, ...names]) {
       const row = read.get(key, TURNS);
       if (row) return Number(row.value);
     }
     return undefined;
   }
 
-  setRepoTurns(keys: string[], turns: number): void {
+  setRepoTurns(keys: string[], repo: string, turns: number): void {
     const write = this.db.prepare(
-      `INSERT OR REPLACE INTO settings (repoKey, key, value) VALUES (?,?,?)`,
+      `INSERT OR REPLACE INTO settings (repoKey, key, value, repo) VALUES (?,?,?,?)`,
     );
-    for (const key of keys) write.run(key, TURNS, String(turns));
+    for (const key of keys) write.run(key, TURNS, String(turns), normalizeRepoUrl(repo));
+  }
+
+  /** Every key anything about a repo of this name has been filed under. */
+  keysNamed(repo: string): string[] {
+    const name = normalizeRepoUrl(repo);
+    const filed = ["messages", "tasks", "claims", "workers", "threads"]
+      .map((t) => `SELECT repoKey FROM ${t} WHERE norm_repo(repo) = ?`)
+      .concat(`SELECT repoKey FROM sessions WHERE repoLabel = ?`)
+      .concat(`SELECT repoKey FROM settings WHERE repo = ?`);
+    const rows = this.db.prepare(filed.join(" UNION ")).all(...filed.map(() => name));
+    return [
+      ...new Set([
+        name,
+        ...rows
+          .map((r) => r.repoKey)
+          .filter(Boolean)
+          .map(String),
+      ]),
+    ];
   }
 
   allRepoTurns(): { repoKey: string; turns: number }[] {

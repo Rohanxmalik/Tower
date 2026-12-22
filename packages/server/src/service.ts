@@ -323,7 +323,7 @@ export class TowerService {
         ...(input.repoId ? { repoId: input.repoId } : {}),
         ...(input.projectId ? { projectId: input.projectId } : {}),
       })
-      .filter((t) => t.status === "open" || t.status === "accepted")
+      .filter((t) => (t.status === "open" || t.status === "accepted") && !t.held)
       // A task meant for the asker is the work it is announcing, not a duplicate of it.
       .filter((t) => {
         const owner = t.assigneeAgentId ?? t.toAgentId;
@@ -440,12 +440,12 @@ export class TowerService {
     return invalidations.length ? { ...beat, invalidations } : beat;
   }
 
-  completeClaim(input: CompleteClaimInput): CompleteClaimOutput {
+  completeClaim(input: CompleteClaimInput, sender: Sender = {}): CompleteClaimOutput {
     const before = this.store.getClaim(input.claimId);
     this.heardFrom(before?.sessionId);
     const ok = this.store.completeClaim(input.claimId, input.commitSha);
     if (!ok || !before || !input.symbols?.length) return { ok, notified: 0 };
-    return { ok, notified: this.announceLanded(before, input.symbols) };
+    return { ok, notified: this.announceLanded(before, input.symbols, sender) };
   }
 
   /**
@@ -453,7 +453,7 @@ export class TowerService {
    * could have been told something now untrue: the declaration moved, or its holder had
    * declared a contract — which it may or may not have kept. Returns agents messaged.
    */
-  private announceLanded(claim: Claim, landed: SymbolRef[]): number {
+  private announceLanded(claim: Claim, landed: SymbolRef[], sender: Sender): number {
     const readers = this.store
       .activeClaims(claimRepoKey(claim))
       .filter((c) => !sameActor(c, claim));
@@ -487,7 +487,8 @@ export class TowerService {
           repo: reader.repo,
           ...(reader.repoKey ? { repoKey: reader.repoKey } : {}),
           kind: "message",
-          origin: "system",
+          // It carries the holder's text, so a stranger's wakes nobody.
+          origin: this.conversations.knows(claim.agentId, reader, sender) ? "system" : "unknown",
           body,
         });
         told.add(reader.agentId);
@@ -629,9 +630,9 @@ export class TowerService {
    * wires web push here so the delegator's phone hears the outcome. */
   onTaskCompleted?: (task: DelegatedTask) => void;
 
-  completeTask(input: CompleteTaskInput): OkOutput {
+  completeTask(input: CompleteTaskInput, sender: Sender = {}): OkOutput {
     this.heardFrom(input.sessionId);
-    return { ok: this.delegation.complete(input) };
+    return { ok: this.delegation.complete(input, sender) };
   }
 
   listTasks(input: ListTasksInput): ListTasksOutput {

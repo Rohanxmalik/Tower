@@ -1,24 +1,32 @@
 import {
   normalizeRepoUrl,
+  parseAddress,
   personOf,
   resolveRepoKey,
   type HeldReason,
-  type MessageKind,
   type MessageOrigin,
   type SendMessageInput,
 } from "@tower/shared";
 import { randomUUID } from "node:crypto";
 import {
+  BROADCASTS_PER_HOUR,
+  BROADCAST_TASKS_PER_HOUR,
   DEFAULT_TURNS,
+  HOUR_MS,
+  IDLE_MS,
   NO_TURNS,
-  PAUSED_RECENT_MS,
   REPEATS,
+  TASKS_PER_HOUR,
+  TOTAL_PER_TURN_LIMIT,
+  isBroadcast,
   isRepeating,
-  pickThread,
-  sameParty,
-  sameTwo,
+  isUsedUp,
+  pairKey,
+  personsIn,
+  speakerIn,
   takeTurn,
-  whyHeld,
+  type Count,
+  type Speaker,
 } from "./engine/conversation.js";
 import type { Policy } from "./engine/sequencer.js";
 import type { RepoScope } from "./store/scope.js";
@@ -56,7 +64,7 @@ export interface ConversationOptions {
 export interface ConversationHooks {
   /** Offer a task that a person has just released. */
   offer(taskId: string, fromSessionId: string | undefined): void;
-  /** A thread has started to need a person. Once each time, not once per held message. */
+  /** A conversation has started to need a person. Once each time, not per held message. */
   paused(thread: ThreadSummary): void;
 }
 
@@ -64,15 +72,15 @@ export interface ConversationHooks {
 export interface Placement {
   id: string;
   threadId: string;
+  /** The person sending it, which an old name doesn't say by itself. */
+  fromPerson: string;
   held?: HeldReason;
-  /** The limit that applied, for the words of the warning. */
-  limit?: number;
-  /** Set when this message is what paused the thread. */
+  /** Set when this message is what paused the conversation. */
   nowPaused?: boolean;
 }
 
 /**
- * Threads: which one a message is in, how many turns it has had, and the limits and
+ * Conversations: who is talking with whom, what they have used up, and the limits and
  * buttons people have. The rules are in engine/conversation.ts.
  */
 export class Conversations {
@@ -84,15 +92,15 @@ export class Conversations {
 
   origin(input: SendMessageInput, sender: Sender): MessageOrigin {
     if (sender.human) return "human";
-    return this.knows(input, sender) ? "agent" : "unknown";
+    return this.knows(input.fromAgentId, input, sender) ? "agent" : "unknown";
   }
 
-  private knows(input: SendMessageInput, { proven }: Sender): boolean {
+  /** Has this repo any reason to believe in this sender? */
+  knows(agentId: string, scope: RepoScope, { proven }: Sender): boolean {
     if (proven !== undefined) return proven;
     const { members } = this.opts.policy();
-    const who = input.fromAgentId;
-    if (members?.length) return members.some((m) => personOf(m) === personOf(who));
-    return keysOf(input).some((key) => this.store.sessions.isMember(key, who));
+    if (members?.length) return members.some((m) => personOf(m) === personOf(agentId));
+    return keysOf(scope).some((key) => this.store.sessions.isMember(key, agentId));
   }
 
   /** Counted from the messages table, so every process on one file agrees. */
@@ -108,123 +116,180 @@ export class Conversations {
     );
   }
 
-  /** Decide the thread and count the turn. Call in the transaction that stores it. */
+  private person(name: string): string {
+    const old = parseAddress(name) ? undefined : this.store.threads.personBehind(name);
+    return old ?? personOf(name);
+  }
+
+  /** Decide the conversation and count the message. Call in the transaction that stores
+   * it. `named` is the conversation a person says they are answering. */
   place(input: SendMessageInput, origin: MessageOrigin, named?: string): Placement {
     const id = randomUUID();
-    const threadId = named ?? this.threadFor(input, origin) ?? id;
-    if (origin === "unknown") return { id, threadId };
+    const fromPerson = this.person(input.fromAgentId);
+    const to = input.toAgentId;
+    const key = pairKey(fromPerson, to === "*" ? "*" : this.person(to));
+    if (origin === "unknown") {
+      return { id, fromPerson, threadId: this.store.threads.current(key)?.id ?? id };
+    }
     if (origin === "human") {
-      this.restart(threadId, input);
-      return { id, threadId };
+      const thread = this.answered(input, named) ?? this.live(key) ?? this.started(id, key, input);
+      this.restart({ ...thread, activeAt: this.store.now() });
+      return { id, fromPerson, threadId: thread.id };
     }
-    return { id, threadId, ...this.turn(this.thread(threadId, input), input) };
+    const thread = this.live(key) ?? this.started(id, key, input);
+    const speaker = { agentId: input.fromAgentId, person: fromPerson, sessionId: input.sessionId };
+    return { id, fromPerson, threadId: thread.id, ...this.judge(thread, speaker, input) };
   }
 
-  private threadFor(input: SendMessageInput, origin: MessageOrigin): string | undefined {
-    const { replyTo, fromAgentId: from, toAgentId: to } = input;
-    if (replyTo) {
-      const parent = this.store.messages.find(replyTo);
-      if (!parent) return replyTo; // pruned: the thread is still named after it
-      if (origin === "human" || sameTwo(parent, from, to)) return parent.threadId;
-    }
-    if (origin !== "agent") return undefined;
-    const now = this.store.now();
-    const recent = this.store.threads.recent(input, now - PAUSED_RECENT_MS);
-    return pickThread(recent, { ...input, kind: this.kindOf(input) }, now);
+  /** The conversation a person is replying into. */
+  private answered(input: SendMessageInput, named: string | undefined): Thread | undefined {
+    if (named) return this.store.threads.get(named);
+    const parent = input.replyTo && this.store.messages.find(input.replyTo);
+    return parent ? this.store.threads.get(parent.threadId) : undefined;
   }
 
-  /** A `task_update` is only one from whoever has the task. From anybody else it is a
-   * message, or it would be a way around the limit. */
-  private kindOf({ kind, replyTo, fromAgentId }: SendMessageInput): MessageKind {
-    if (kind !== "task_update") return kind;
-    return replyTo && this.store.threads.worksOn(replyTo, fromAgentId) ? kind : "message";
+  /** The current conversation, unless an hour of silence has ended it. */
+  private live(key: string): Thread | undefined {
+    const thread = this.store.threads.current(key);
+    if (!thread) return undefined;
+    const idle = this.store.now() - thread.activeAt > IDLE_MS;
+    return idle && thread.needsHuman !== "stopped" ? undefined : thread;
   }
 
-  private thread(id: string, scope: RepoScope): Thread {
-    const fresh = { ...NO_TURNS, id, repoKey: keysOf(scope)[0]!, turnLimit: null };
-    return this.store.threads.get(id) ?? fresh;
+  private started(id: string, key: string, scope: RepoScope): Thread {
+    const repoKey = keysOf(scope)[0]!;
+    const activeAt = this.store.now();
+    return { ...NO_TURNS, id, pairKey: key, repoKey, repo: scope.repo, turnLimit: null, activeAt };
   }
 
-  private turn(
+  private judge(
     thread: Thread,
+    speaker: Speaker,
     input: SendMessageInput,
-  ): Pick<Placement, "held" | "limit" | "nowPaused"> {
-    const speaker = input.fromAgentId;
-    const kind = this.kindOf(input);
-    const limit = thread.turnLimit ?? this.repoTurns(input);
-    const repeating = kind === "message" && this.repeats(thread.id, speaker, input.body);
-    const held = kind === "task_update" ? undefined : whyHeld(thread, speaker, limit, repeating);
-    if (!held) {
-      this.store.threads.save(takeTurn(thread, speaker));
-      return {};
-    }
-    this.store.threads.save({ ...thread, needsHuman: held });
-    return { held, limit, nowPaused: thread.needsHuman === null };
+  ): Pick<Placement, "held" | "nowPaused"> {
+    const talk = input.kind !== "task";
+    const broadcast = isBroadcast(thread.pairKey);
+    const who = speakerIn(thread.pairKey, speaker);
+    const next = talk && !broadcast ? takeTurn(thread, who) : thread;
+    const held = thread.needsHuman ?? this.whyHeld(thread, next.turns, speaker, input);
+    const activeAt = this.store.now();
+    this.store.threads.save(
+      held ? { ...thread, needsHuman: held, activeAt } : { ...next, activeAt },
+    );
+    if (held) return { held, nowPaused: thread.needsHuman === null };
+    if (talk && broadcast) this.countBroadcast(speaker);
+    return {};
   }
 
-  private repeats(threadId: string, speaker: string, body: string): boolean {
+  private whyHeld(
+    thread: Thread,
+    turns: number,
+    speaker: Speaker,
+    input: SendMessageInput,
+  ): HeldReason | undefined {
+    const broadcast = isBroadcast(thread.pairKey);
+    const since = this.store.now() - HOUR_MS;
+    if (input.kind === "task") {
+      const max = broadcast ? BROADCAST_TASKS_PER_HOUR : TASKS_PER_HOUR;
+      const used = this.store.messages.countIn(thread.id, "task", since);
+      return used >= max ? "limit" : undefined;
+    }
+    if (this.repeats(thread, speaker, input.body)) return "repeating";
+    const repoTurns = this.repoTurns(keysOf(input)[0]!, input.repo);
+    const counts: Count[] = [
+      {
+        used: this.store.messages.countFrom(speaker.person, since),
+        max: repoTurns * TOTAL_PER_TURN_LIMIT,
+      },
+    ];
+    if (broadcast) {
+      const used = this.store.messages.countIn(thread.id, "message", since);
+      counts.push({ used, max: BROADCASTS_PER_HOUR });
+    }
+    return isUsedUp(counts) || turns > this.limitOf(thread) ? "limit" : undefined;
+  }
+
+  private repeats(thread: Thread, speaker: Speaker, body: string): boolean {
+    const key = thread.pairKey;
+    const mine = speakerIn(key, speaker) ?? speaker.agentId.toLowerCase();
     const before = this.store.messages
-      .saidIn(threadId)
-      .filter((m) => sameParty(m.fromAgentId, speaker))
+      .saidIn(thread.id)
+      .filter((m) => (speakerIn(key, m) ?? m.agentId.toLowerCase()) === mine)
       .slice(0, REPEATS - 1);
     return isRepeating([body, ...before.map((m) => m.body)]);
   }
 
-  /** A task's result always gets through, and still counts as a turn. */
-  countResult(taskId: string, speaker: string, scope: RepoScope): void {
-    const threadId = this.store.messages.find(taskId)?.threadId ?? taskId;
-    this.store.threads.save(takeTurn(this.thread(threadId, scope), speaker));
-  }
-
-  /** A person is here: the count starts over and what was held goes out. */
-  private restart(threadId: string, scope: RepoScope): void {
-    const { turnLimit, repoKey } = this.thread(threadId, scope);
-    this.store.threads.save({ ...NO_TURNS, id: threadId, repoKey, turnLimit });
-    for (const { id, kind, sessionId } of this.store.messages.release(threadId)) {
-      if (kind !== "task") continue;
-      this.store.tasks.release(id);
-      this.hooks.offer(id, sessionId ?? undefined);
+  /** A broadcast is also heard by whoever its sender is talking with, so it counts as
+   * their turn there: broadcasting isn't a way to answer without being counted. */
+  private countBroadcast(speaker: Speaker): void {
+    for (const thread of this.store.threads.currentSince(this.store.now() - IDLE_MS)) {
+      const key = thread.pairKey;
+      if (isBroadcast(key) || !personsIn(key).includes(speaker.person)) continue;
+      this.store.threads.save(takeTurn(thread, speakerIn(key, speaker)));
     }
   }
 
-  has(threadId: string): boolean {
-    return this.store.threads.get(threadId) !== undefined;
+  /** A person has stepped in: the counts start over and what was held goes out. */
+  private restart(thread: Thread): void {
+    this.store.threads.save({ ...thread, turns: 0, lastSpeaker: null, needsHuman: null });
+    this.store.messages.settle(thread.id, personsIn(thread.pairKey));
+    this.store.messages.release(thread.id, ({ id, kind, sessionId }) => {
+      if (kind !== "task") return;
+      this.store.tasks.release(id);
+      this.hooks.offer(id, sessionId ?? undefined);
+    });
   }
 
-  /** "Continue" on the board. `false` when there is no such thread. */
+  /** The full id of a thread named by its start, as the board and CLI print them. */
+  resolve(idOrPrefix: string): string | undefined {
+    return this.store.threads.resolveId(idOrPrefix.replace(/(…|\.\.\.)$/, ""));
+  }
+
+  /** "Continue" on the board. */
   resume(threadId: string): boolean {
-    return this.store.transaction(() => {
-      const thread = this.store.threads.get(threadId);
-      if (!thread) return false;
-      this.restart(threadId, { repo: thread.repoKey, projectId: thread.repoKey });
-      return true;
-    });
+    return this.change(threadId, (thread) => this.restart(thread));
   }
 
   stop(threadId: string): boolean {
-    const before = this.store.transaction(() => {
-      const thread = this.store.threads.get(threadId);
-      if (thread) this.store.threads.save({ ...thread, needsHuman: "stopped" });
-      return thread;
-    });
-    if (before && before.needsHuman === null) this.hooks.paused(this.summary(threadId));
-    return before !== undefined;
+    return this.change(threadId, (thread) =>
+      this.store.threads.save({ ...thread, needsHuman: "stopped" }),
+    );
   }
 
+  /** A higher limit is a person's answer to a conversation that ran into the old one. */
   setThreadLimit(threadId: string, turnLimit: number): boolean {
+    return this.change(threadId, (thread) => {
+      const before = this.limitOf(thread);
+      const raised = turnLimit > before && turnLimit > thread.turns;
+      this.store.threads.save({ ...thread, turnLimit });
+      if (thread.needsHuman === "limit" && raised) this.restart({ ...thread, turnLimit });
+    });
+  }
+
+  private change(threadId: string, apply: (thread: Thread) => void): boolean {
     return this.store.transaction(() => {
       const thread = this.store.threads.get(threadId);
-      if (thread) this.store.threads.save({ ...thread, turnLimit });
+      if (thread) apply(thread);
       return thread !== undefined;
     });
   }
 
+  /** By name, for every key that repo goes by; with a `projectId`, for the project. */
   setRepoTurns(scope: RepoScope, turns: number): void {
-    this.store.transaction(() => this.store.threads.setRepoTurns(keysOf(scope), turns));
+    this.store.transaction(() => {
+      const named = !scope.projectId?.trim() && !scope.repoId?.trim();
+      const keys = named ? this.store.threads.keysNamed(scope.repo) : keysFor(scope);
+      this.store.threads.setRepoTurns(keys, scope.repo, turns);
+    });
   }
 
-  private repoTurns(scope: RepoScope): number {
-    return this.store.threads.repoTurns(keysOf(scope)) ?? DEFAULT_TURNS;
+  private repoTurns(repoKey: string, repo: string): number {
+    return this.store.threads.repoTurns(repoKey, repo) ?? DEFAULT_TURNS;
+  }
+
+  /** The one place a conversation's limit is worked out, for holding and for showing. */
+  private limitOf(thread: Thread): number {
+    return thread.turnLimit ?? this.repoTurns(thread.repoKey, thread.repo);
   }
 
   private describe(row: ThreadRow): ThreadSummary {
@@ -233,7 +298,7 @@ export class Conversations {
       repo: row.repo,
       participants: row.participants,
       turns: row.turns,
-      limit: row.turnLimit ?? this.repoTurns({ repo: row.repo, projectId: row.repoKey }),
+      limit: this.limitOf(row),
       ...(row.needsHuman ? { needsHuman: row.needsHuman } : {}),
       held: row.held,
       updatedAt: row.updatedAt,
@@ -244,14 +309,19 @@ export class Conversations {
     return this.describe(this.store.threads.list(1, threadId)[0]!);
   }
 
-  /** The newest threads, for the board. */
+  /** The newest conversations, for the board. */
   summaries(): ThreadSummary[] {
     return this.store.threads.list(BOARD_THREADS).map((row) => this.describe(row));
   }
 }
 
-/** A repo's partition, then its name: people on the board often know only the name. */
+/** A repo's partition, then its name: members are known under either. */
 function keysOf(scope: RepoScope): string[] {
   const key = resolveRepoKey(scope.repoId, scope.repo, scope.projectId);
   return [...new Set([key, normalizeRepoUrl(scope.repo)])];
+}
+
+/** The keys a limit is set under: a project only as itself. */
+function keysFor(scope: RepoScope): string[] {
+  return scope.projectId?.trim() ? keysOf(scope).slice(0, 1) : keysOf(scope);
 }

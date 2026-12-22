@@ -27,10 +27,15 @@ describe("the server reclaims lapsed work by itself", () => {
     const bob = { agentId: "bob/claude", sessionId: "b1" };
     service.heartbeatWorker({ ...bob, repo, runner: "", status: "ok", mode: "listening" });
     service.acceptTask({ taskId: id, ...bob });
+    // Time only moves on once the server has looked. A longer gap would count as Tower having
+    // been away, when nobody loses a task.
+    const looked = vi.spyOn(service, "sweep");
+    let seen = 0;
     await vi.waitFor(() => {
-      clock.t += 10_000;
+      if (looked.mock.calls.length > seen) clock.t += 10_000;
+      seen = looked.mock.calls.length;
       expect(service.store.getTask(id)?.status).toBe("open");
-    });
+    }, 10_000);
   });
 
   it("says so and keeps going when a sweep fails", async () => {

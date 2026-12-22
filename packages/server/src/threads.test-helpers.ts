@@ -50,6 +50,20 @@ export function chat(turns: number, start = 0, replyTo?: string): SendMessageOut
   return sent;
 }
 
+/** A person writing, as the board does. */
+export const human = (
+  to: string,
+  body: string,
+  extra: Partial<SendMessageInput> = {},
+  threadId?: string,
+  from = "board",
+): SendMessageOutput =>
+  service.sendMessage(
+    { fromAgentId: from, toAgentId: to, repo, kind: "message", body, ...extra },
+    { human: true },
+    threadId,
+  );
+
 /** What has been pushed, or would be, to an agent. */
 export const eventsFor = (agentId: string): TowerEvent[] =>
   service.store

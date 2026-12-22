@@ -239,21 +239,25 @@ export function listen(
   };
 }
 
+/** From a person, whom no limit applies to: these tests are about delivery. */
 export const send = (
   body: string,
   extra: Partial<SendMessageInput> = {},
   service: TowerService = backend.service,
 ): string =>
-  service.sendMessage({
-    fromAgentId: "alice/claude",
-    sessionId: "a1",
-    toAgentId: "bob/claude",
-    repo,
-    repoId,
-    kind: "message",
-    body,
-    ...extra,
-  }).id;
+  service.sendMessage(
+    {
+      fromAgentId: "alice/claude",
+      sessionId: "a1",
+      toAgentId: "bob/claude",
+      repo,
+      repoId,
+      kind: "message",
+      body,
+      ...extra,
+    },
+    { human: true },
+  ).id;
 
 export const numbered = (n: number, from = 0): string[] =>
   Array.from({ length: n }, (_, i) => `m${from + i}`);

@@ -3,7 +3,7 @@ import { normalizeRepoUrl, parseAddress } from "@tower/shared";
 import { transaction } from "./tx.js";
 
 /** Raise this with every change to the DDL or the steps below, or existing files skip it. */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS claims (
@@ -123,7 +123,8 @@ CREATE TABLE IF NOT EXISTS task_holds (
 const LATE_INDEXES = `
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages (threadId, createdAt);
 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages (createdAt);
-CREATE INDEX IF NOT EXISTS idx_messages_human ON messages (threadId) WHERE origin = 'human';
+CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages (fromPerson, createdAt);
+CREATE INDEX IF NOT EXISTS idx_threads_pair ON threads (pairKey);
 CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks (assigneeAgentId, status);
 CREATE INDEX IF NOT EXISTS idx_events_repo ON events (repoKey, seq);
 CREATE INDEX IF NOT EXISTS idx_events_ref ON events (refId);
@@ -205,6 +206,15 @@ function addMissingColumns(db: DatabaseSync): void {
   add("messages", "heldAt", "INTEGER");
   add("messages", "toSessionId");
   add("messages", "fromSessionId");
+  add("messages", "fromPerson");
+  // Set once a person has stepped in: it no longer counts towards the conversation's
+  // limits, or towards its sender's hourly total.
+  add("messages", "cleared", "INTEGER");
+  add("messages", "clearedTotal", "INTEGER");
+  add("threads", "pairKey");
+  add("threads", "repo");
+  add("threads", "activeAt", "INTEGER");
+  add("settings", "repo");
   add("sessions", "repoLabel");
   add("sessions", "listeningAt", "INTEGER");
   add("events", "repo");

@@ -27,6 +27,9 @@ export const readers: AbortController[] = [];
 
 export function newService(file = "tower.db"): TowerService {
   const store = new TowerStore({ path: join(dir, file), now: () => clock.t });
+  // Hours of simulated sweeps would otherwise spend most of their time waiting for the disk.
+  const { db } = store as unknown as { db: { exec(sql: string): void } };
+  db.exec("PRAGMA synchronous = OFF");
   // These tests are about delivery: the sender has run an agent here, and may send a lot.
   store.sessions.join({ repo, repoId }, "alice");
   store.sessions.join({ repo: "github.com/acme/site", repoId: "c".repeat(40) }, "alice");

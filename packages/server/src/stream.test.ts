@@ -29,6 +29,12 @@ const { DatabaseSync } = createRequire(import.meta.url)(
 
 useServer();
 
+/** Straight into the store: this much alike from one agent would pause its thread. */
+const stored = (body: string): void => {
+  const from = { fromAgentId: "alice/claude", sessionId: "a1", repo, repoId };
+  service.store.sendMessage({ ...from, toAgentId: "bob", kind: "message", body });
+};
+
 describe("GET /api/stream — who may connect", () => {
   it("401 with a bad token", async () => {
     await stop();
@@ -282,12 +288,6 @@ describe("GET /api/stream — losing and finding the connection", () => {
 });
 
 describe("GET /api/stream — one client can't hurt the others", () => {
-  /** Straight into the store: this much alike from one agent would pause its thread. */
-  const stored = (body: string): void => {
-    const from = { fromAgentId: "alice/claude", sessionId: "a1", repo, repoId };
-    service.store.sendMessage({ ...from, toAgentId: "bob", kind: "message", body });
-  };
-
   it("catching up on a lot of mail doesn't freeze the server", async () => {
     const early = await connect("bob/claude", "b1");
     const lastEventId = early.lastId();
@@ -423,7 +423,7 @@ describe("GET /api/stream — what is worth sending", () => {
       id: string;
     };
     service.store.transaction(() => {
-      for (let i = 0; i < 130; i++) send("bob", `n${i}`);
+      for (let i = 0; i < 130; i++) stored(`n${i}`);
     });
     const got: string[] = [];
     let id = first.id;

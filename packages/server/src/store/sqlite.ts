@@ -304,7 +304,10 @@ export class TowerStore {
     const claims = this.db
       .prepare(`DELETE FROM claims WHERE status != 'active' AND createdAt < ?`)
       .run(cutoff);
-    const messages = this.db.prepare(`DELETE FROM messages WHERE createdAt < ?`).run(cutoff);
+    // What is held waits for a person, however long they take.
+    const messages = this.db
+      .prepare(`DELETE FROM messages WHERE createdAt < ? AND heldAt IS NULL`)
+      .run(cutoff);
     this.db
       .prepare(`DELETE FROM message_reads WHERE messageId NOT IN (SELECT id FROM messages)`)
       .run();
@@ -318,7 +321,7 @@ export class TowerStore {
     this.db.prepare(`DELETE FROM reads WHERE createdAt < ?`).run(cutoff);
     this.events.prune(cutoff);
     this.offers.prune();
-    this.db.prepare(`DELETE FROM threads WHERE updatedAt < ?`).run(cutoff);
+    this.db.prepare(`DELETE FROM threads WHERE updatedAt < ? AND needsHuman IS NULL`).run(cutoff);
     // Finished tasks age out; open/accepted work is never dropped.
     this.db
       .prepare(`DELETE FROM tasks WHERE status IN ('done','failed') AND createdAt < ?`)

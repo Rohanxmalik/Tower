@@ -97,6 +97,7 @@ export class MessageStore {
     id?: string;
     threadId?: string | undefined;
     origin?: MessageOrigin | undefined;
+    fromPerson?: string | undefined;
     /** Stored for a person to release. */
     held?: boolean;
   }): Message {
@@ -118,8 +119,8 @@ export class MessageStore {
     return this.transaction(() => {
       this.db
         .prepare(
-          `INSERT INTO messages (id,repo,repoKey,fromAgentId,fromSessionId,toAgentId,toSessionId,kind,body,replyTo,createdAt,expectsReply,threadId,origin,heldAt)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          `INSERT INTO messages (id,repo,repoKey,fromAgentId,fromSessionId,toAgentId,toSessionId,kind,body,replyTo,createdAt,expectsReply,threadId,origin,heldAt,fromPerson)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           msg.id,
@@ -137,6 +138,7 @@ export class MessageStore {
           msg.threadId!,
           input.origin ?? null,
           input.held ? msg.createdAt : null,
+          input.fromPerson ?? null,
         );
       // A task is announced once it exists as one: see offerTask.
       if (msg.kind !== "task" && !input.held && input.origin !== "unknown") {
@@ -152,30 +154,84 @@ export class MessageStore {
     });
   }
 
-  /** Who sent a message to whom, and the thread it is in. */
-  find(id: string): { fromAgentId: string; toAgentId: string; threadId: string } | undefined {
+  /** The thread a message is in. */
+  find(id: string): { threadId: string } | undefined {
     const row = this.db
-      .prepare(
-        `SELECT fromAgentId, toAgentId, COALESCE(threadId, id) AS threadId FROM messages
-         WHERE id = ?`,
-      )
+      .prepare(`SELECT COALESCE(threadId, id) AS threadId FROM messages WHERE id = ?`)
       .get(id);
-    return row as unknown as ReturnType<MessageStore["find"]>;
+    return row && { threadId: String(row.threadId) };
   }
 
   private threadOf(replyTo: string | undefined): string | undefined {
     return replyTo ? (this.find(replyTo)?.threadId ?? replyTo) : undefined;
   }
 
-  /** The last things said in a thread, newest first, tasks left out. */
-  saidIn(threadId: string): { fromAgentId: string; body: string }[] {
+  /**
+   * What an agent meant by `replyTo`: the CLI prints ids cut short, sometimes with an
+   * ellipsis. A start that only one message or task has stands for it; anything else is
+   * kept as sent.
+   */
+  resolveId(ref: string): string {
+    if (this.find(ref)) return ref; // by far the most common, and needs no search
+    const start = ref.replace(/(…|\.\.\.)$/, "");
+    // Not LIKE: `%` or `_` in the text would match ids it never named.
+    const matches = this.db
+      .prepare(
+        `SELECT id FROM messages WHERE substr(id, 1, length(?)) = ?
+         UNION SELECT id FROM tasks WHERE substr(id, 1, length(?)) = ? LIMIT 2`,
+      )
+      .all(start, start, start, start);
+    return start && matches.length === 1 ? String(matches[0]!.id) : ref;
+  }
+
+  /** What agents said in a thread since a person last stepped in, newest first. */
+  saidIn(
+    threadId: string,
+  ): { agentId: string; person: string; sessionId: string | null; body: string }[] {
     return this.db
       .prepare(
-        `SELECT fromAgentId, body FROM messages
-         WHERE threadId = ? AND kind <> 'task' AND COALESCE(origin, 'agent') = 'agent'
+        `SELECT fromAgentId AS agentId, fromPerson AS person, fromSessionId AS sessionId, body
+         FROM messages
+         WHERE threadId = ? AND kind <> 'task' AND origin = 'agent' AND cleared IS NULL
          ORDER BY createdAt DESC, rowid DESC LIMIT 50`,
       )
-      .all(threadId) as unknown as { fromAgentId: string; body: string }[];
+      .all(threadId) as unknown as ReturnType<MessageStore["saidIn"]>;
+  }
+
+  /** Tasks, or messages, agents have sent in a thread since `since` that still count. */
+  countIn(threadId: string, what: "task" | "message", since: number): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM messages
+         WHERE threadId = ? AND (kind = 'task') = ? AND origin = 'agent' AND cleared IS NULL
+           AND createdAt > ?`,
+      )
+      .get(threadId, what === "task" ? 1 : 0, since);
+    return Number(row!.n);
+  }
+
+  /** Messages a person's agents have sent to anybody since `since` that still count. */
+  countFrom(person: string, since: number): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM messages
+         WHERE fromPerson = ? AND createdAt > ? AND kind <> 'task' AND origin = 'agent'
+           AND clearedTotal IS NULL`,
+      )
+      .get(person, since);
+    return Number(row!.n);
+  }
+
+  /** A person stepped into this thread: what is in it no longer counts against it, nor
+   * what these people have sent against their totals. */
+  settle(threadId: string, persons: string[]): void {
+    this.db
+      .prepare(`UPDATE messages SET cleared = 1 WHERE threadId = ? AND cleared IS NULL`)
+      .run(threadId);
+    const total = this.db.prepare(
+      `UPDATE messages SET clearedTotal = 1 WHERE fromPerson = ? AND clearedTotal IS NULL`,
+    );
+    for (const person of persons) total.run(person);
   }
 
   /** When this address sent its messages since `since`, newest first. A task's result and
@@ -191,9 +247,12 @@ export class MessageStore {
       .map((r) => Number(r.createdAt));
   }
 
-  /** Let a thread's held messages go, oldest first, announcing each. Returns them, so
-   * that the held tasks among them can be offered. */
-  release(threadId: string): { id: string; kind: MessageKind; sessionId: string | null }[] {
+  /** Let a thread's held messages go in the order they were sent, announcing each. A
+   * task is announced by `released`, so that it keeps its place among the messages. */
+  release(
+    threadId: string,
+    released: (item: { id: string; kind: MessageKind; sessionId: string | null }) => void,
+  ): void {
     const rows = this.db
       .prepare(
         `SELECT * FROM messages WHERE threadId = ? AND heldAt IS NOT NULL
@@ -205,7 +264,7 @@ export class MessageStore {
       fromSessionId: string | null;
     })[];
     const free = this.db.prepare(`UPDATE messages SET heldAt = NULL WHERE id = ?`);
-    return rows.map((row) => {
+    for (const row of rows) {
       free.run(row.id);
       const msg = rowToMessage({ ...row, heldAt: null });
       if (msg.kind !== "task") {
@@ -217,8 +276,8 @@ export class MessageStore {
           fromSessionId: row.fromSessionId ?? undefined,
         });
       }
-      return { id: msg.id, kind: msg.kind, sessionId: row.fromSessionId };
-    });
+      released({ id: msg.id, kind: msg.kind, sessionId: row.fromSessionId });
+    }
   }
 
   /**

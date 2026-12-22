@@ -21,6 +21,10 @@ export interface RouteGate {
   accessFor: (caller: Caller) => Access;
 }
 
+/** Signed in with your own token, the board speaks as you rather than as "board". */
+export const signedBy = (caller: Caller, name: string): string =>
+  caller.person && name === "board" ? caller.person : name;
+
 const refuse = (res: Response, error: string, extra: object = {}): void => {
   res.status(400).json({ error, ...extra });
 };
@@ -32,7 +36,7 @@ function route<T>(
   app: Express,
   gate: RouteGate,
   path: string,
-  schema: z.ZodType<T>,
+  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
   needs: string,
   run: Run<T>,
 ): void {
@@ -41,8 +45,9 @@ function route<T>(
     if (!caller || !gate.limitWrites(req, res)) return;
     const parsed = schema.safeParse(req.body);
     if (parsed.success) return run(parsed.data, res, caller);
-    const turns = parsed.error.issues.find((i) => i.path[0] === "turns");
-    refuse(res, turns?.message ?? `${needs}.`);
+    const named = parsed.error.issues.find((i) => i.path[0] === "turns");
+    const unsure = parsed.error.issues.some((i) => i.path[0] === "confirmed");
+    refuse(res, named?.message ?? (unsure ? "confirmed must be true or false." : `${needs}.`));
   });
 }
 
@@ -52,22 +57,33 @@ const unconfirmed = (input: { turns: number; confirmed?: boolean | undefined }):
 const askFirst = (res: Response, turns: number): void =>
   refuse(res, turnWarning(turns), { confirm: true });
 
-/** Answer for a change to one thread, which may not exist. */
-const changed = (res: Response, found: boolean): void => {
-  if (found) res.json({ ok: true });
-  else refuse(res, "There is no such thread.");
+const missing = (res: Response): void => {
+  res.status(404).json({ error: "There is no such thread." });
 };
+
+/** Change one thread, named by its id or the start of it. */
+function changeThread(
+  service: TowerService,
+  res: Response,
+  threadId: string,
+  change: (id: string) => boolean,
+): void {
+  const id = service.conversations.resolve(threadId);
+  if (id && change(id)) res.json({ ok: true });
+  else missing(res);
+}
 
 function messageRoute(app: Express, service: TowerService, gate: RouteGate): void {
   const needs = "repo, toAgentId and body are required";
   route(app, gate, "/api/message", HumanMessageInput, needs, (input, res, caller) => {
     const { threadId, ...message } = input;
-    if (threadId && !service.conversations.has(threadId)) return changed(res, false);
-    const fromAgentId = caller.person ?? "board";
+    const thread = threadId ? service.conversations.resolve(threadId) : undefined;
+    if (threadId && !thread) return missing(res);
+    const fromAgentId = signedBy(caller, message.fromAgentId);
     const refused = gate.accessFor(caller).speakAs(fromAgentId);
     if (refused) return void res.status(403).json({ error: refused });
     const sent = { ...message, fromAgentId, kind: "message" as const };
-    res.json(service.sendMessage(sent, { human: true }, threadId));
+    res.json(service.sendMessage(sent, { human: true }, thread));
   });
 }
 
@@ -81,17 +97,19 @@ function limitRoutes(app: Express, service: TowerService, gate: RouteGate): void
   const threadNeeds = "threadId and turns are required";
   route(app, gate, "/api/thread/limit", ThreadLimitInput, threadNeeds, (input, res) => {
     if (unconfirmed(input)) return askFirst(res, input.turns);
-    changed(res, service.conversations.setThreadLimit(input.threadId, input.turns));
+    changeThread(service, res, input.threadId, (id) =>
+      service.conversations.setThreadLimit(id, input.turns),
+    );
   });
 }
 
 function buttonRoutes(app: Express, service: TowerService, gate: RouteGate): void {
   const needs = "threadId is required";
   route(app, gate, "/api/thread/continue", ThreadInput, needs, ({ threadId }, res) => {
-    changed(res, service.conversations.resume(threadId));
+    changeThread(service, res, threadId, (id) => service.conversations.resume(id));
   });
   route(app, gate, "/api/thread/stop", ThreadInput, needs, ({ threadId }, res) => {
-    changed(res, service.conversations.stop(threadId));
+    changeThread(service, res, threadId, (id) => service.conversations.stop(id));
   });
 }
 

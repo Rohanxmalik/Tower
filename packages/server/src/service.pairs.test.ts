@@ -1,0 +1,388 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { parsePolicy } from "./engine/sequencer.js";
+import {
+  bodiesFor,
+  chat,
+  clock,
+  eventsFor,
+  fresh,
+  human,
+  remark,
+  repo,
+  send,
+  service,
+} from "./threads.test-helpers.js";
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const repoId = "a".repeat(40);
+beforeEach(() => void fresh());
+
+const held = (sent: { held?: boolean | undefined }[]): number => sent.filter((s) => s.held).length;
+const threads = () => service.boardSnapshot().threads;
+
+/** Each answers the one before, naming it in `replyTo` as `ref` writes it. */
+function pingPong(count: number, ref: (id: string) => string) {
+  const sent = [send("alice/claude", "bob", remark(0))];
+  for (let i = 1; i < count; i++) {
+    const [from, to] = i % 2 ? ["bob/claude", "alice"] : ["alice/claude", "bob"];
+    sent.push(send(from!, to!, remark(i), { replyTo: ref(sent[i - 1]!.id) }));
+  }
+  return sent;
+}
+
+const accept = (taskId: string, agentId: string) => service.acceptTask({ taskId, agentId });
+const finish = (taskId: string, agentId: string) =>
+  service.completeTask({ taskId, agentId, success: true, result: "ok" });
+
+describe("replyTo decides nothing", () => {
+  it("following Tower's own printed hint (\"--reply-to 51b60f6d…\") doesn't get round the limit", () => {
+    for (const ref of [
+      (id: string) => `${id.slice(0, 8)}…`,
+      (id: string) => `${id.slice(0, 8)}...`,
+      (id: string) => `made-up-${id.slice(0, 4)}`,
+    ]) {
+      fresh();
+      expect(held(pingPong(40, ref))).toBe(34);
+      expect(threads()).toHaveLength(1);
+    }
+  });
+
+  it("is stored in full when the start of it is enough to tell, and as sent otherwise", () => {
+    const first = send("alice/claude", "bob", remark(0));
+    send("bob/claude", "alice", remark(1), { replyTo: `${first.id.slice(0, 8)}…` });
+    send("bob/claude", "alice", remark(2), { replyTo: "nobody-knows…" });
+    const replies = service.store.listMessages().map((m) => m.replyTo);
+    expect(replies).toContain(first.id);
+    expect(replies).toContain("nobody-knows…");
+  });
+
+  it("a person's reply with a short id releases what was held", () => {
+    const sent = chat(7);
+    human("bob", "carry on", { replyTo: `${sent[6]!.id.slice(0, 8)}…` });
+    expect(bodiesFor("bob/claude")).toContain(remark(6));
+    expect(threads()[0]).toMatchObject({ held: 0, turns: 0 });
+  });
+});
+
+describe("who the two are", () => {
+  const talk = (a: [string, string?], b: [string, string?]) =>
+    [0, 1, 2, 3, 4, 5, 6].map((i) => {
+      const [from, sessionId] = i % 2 ? b : a;
+      const to = i % 2 ? a[0] : b[0];
+      return send(from, to, remark(i), sessionId ? { sessionId } : {});
+    });
+
+  it("two windows of one address reach the limit", () => {
+    expect(held(talk(["alice/claude", "a1"], ["alice/claude", "a2"]))).toBe(1);
+  });
+
+  it("without sessions every message of one person's own counts", () => {
+    const sent = [0, 1, 2, 3, 4, 5, 6].map((i) => send("alice/claude", "alice", remark(i)));
+    expect(held(sent)).toBe(1);
+  });
+
+  it("bob/claude and bob/codex reach it too", () => {
+    expect(held(talk(["bob/claude"], ["bob/codex"]))).toBe(1);
+    expect(threads()[0]!.participants).toEqual(["bob/claude", "bob/codex"]);
+  });
+
+  it("a name from before 0.13 is its owner's", () => {
+    service.heartbeatWorker({
+      agentId: "bob/claude",
+      sessionId: "b1",
+      legacyId: "Bob Smith",
+      repo,
+      runner: "claude",
+      status: "ok",
+    });
+    const sent = [0, 1, 2, 3, 4, 5, 6].map((i) =>
+      i % 2 ? send("bob/claude", "alice", remark(i)) : send("alice/claude", "Bob Smith", remark(i)),
+    );
+    expect(held(sent)).toBe(1);
+    expect(threads()).toHaveLength(1);
+  });
+
+  it("changing repo doesn't start a new conversation, and its first repo's limit holds", () => {
+    service.conversations.setRepoTurns({ repo: "github.com/acme/site" }, 50);
+    for (const who of ["alice", "bob"]) {
+      service.store.sessions.join({ repo: "github.com/acme/site" }, who);
+    }
+    const sent = [0, 1, 2, 3, 4, 5, 6].map((i) => {
+      const [from, to] = i % 2 ? ["bob/claude", "alice"] : ["alice/claude", "bob"];
+      return send(from!, to!, remark(i), i ? { repo: "github.com/acme/site" } : {});
+    });
+    expect(held(sent)).toBe(1);
+  });
+});
+
+describe("counts", () => {
+  it("a ring of three agents is stopped", () => {
+    const ring = ["alice/claude", "bob/claude", "carol/claude"];
+    const sent = Array.from({ length: 240 }, (_, i) =>
+      send(ring[i % 3]!, ring[(i + 1) % 3]!, remark(i)),
+    );
+    expect(sent.length - held(sent)).toBeLessThanOrEqual(180);
+    expect(sent.slice(-30).every((s) => s.held)).toBe(true);
+  });
+
+  it("task, result, next task is stopped after 30 in an hour", () => {
+    const sent = Array.from({ length: 31 }, (_, i) => {
+      const [from, to] = i % 2 ? ["bob/claude", "alice/claude"] : ["alice/claude", "bob/claude"];
+      const out = send(from!, to!, remark(i), { kind: "task" });
+      if (!out.held) {
+        accept(out.id, to!);
+        finish(out.id, to!);
+      }
+      return out;
+    });
+    expect(sent.map((s) => s.held ?? false)).toEqual([...Array(30).fill(false), true]);
+    expect(sent[30]!.heldReason).toBe("limit");
+    expect(new Set(sent.map((s) => s.threadId)).size).toBe(1);
+  });
+
+  it("one agent handing out ten tasks in a row is not held; a worker's results never are", () => {
+    const tasks = Array.from({ length: 10 }, (_, i) =>
+      send("alice/claude", "bob", remark(i), { kind: "task" }),
+    );
+    expect(held(tasks)).toBe(0);
+    service.conversations.stop(tasks[0]!.threadId!);
+    for (const { id } of tasks) {
+      accept(id, "bob/claude");
+      finish(id, "bob/claude");
+    }
+    expect(bodiesFor("alice/claude")).toHaveLength(10);
+  });
+
+  it("broadcasts have their own limits per hour: 20 messages and 30 tasks", () => {
+    const messages = Array.from({ length: 21 }, (_, i) => send("alice/claude", "*", remark(i)));
+    expect(messages.map((s) => s.held ?? false)).toEqual([...Array(20).fill(false), true]);
+    const tasks = Array.from({ length: 31 }, (_, i) =>
+      send("bob/claude", "*", remark(i), { kind: "task" }),
+    );
+    expect(tasks.map((s) => s.held ?? false)).toEqual([...Array(30).fill(false), true]);
+  });
+
+  it("messages altogether are ten times the turn limit per person and hour, until a person steps in", () => {
+    const names = ["bob", "carol", "dana"];
+    const to = (i: number) => send("alice/claude", names[i % 3]!, remark(i));
+    const sent = Array.from({ length: 61 }, (_, i) => to(i));
+    expect(sent.map((s) => s.held ?? false)).toEqual([...Array(60).fill(false), true]);
+    // A new conversation resets its own counts, not this one.
+    expect(send("alice/claude", "alice", remark(61)).held).toBe(true);
+    human("alice", "go on", {}, sent[60]!.threadId);
+    expect(to(62).held).toBeUndefined();
+  });
+
+  it("answers eleven minutes apart are still one conversation; after an hour of silence a new one starts", () => {
+    const sent = [0, 1, 2, 3, 4, 5, 6].map((i) => {
+      clock.t += 11 * MINUTE;
+      return chat(1, i)[0]!;
+    });
+    expect(new Set(sent.map((s) => s.threadId)).size).toBe(1);
+    expect(held(sent)).toBe(1);
+    clock.t += HOUR;
+    const next = chat(1, 7)[0]!;
+    expect(next.held).toBeUndefined();
+    expect(next.threadId).not.toBe(sent[0]!.threadId);
+    // What was held stays held until a person lets it go.
+    expect(threads().find((t) => t.id === sent[0]!.threadId)).toMatchObject({
+      needsHuman: "limit",
+      held: 1,
+    });
+  });
+
+  it("the day after a pause, a new message gets through; after Stop it doesn't", () => {
+    chat(7);
+    clock.t += DAY;
+    const next = chat(1, 7)[0]!;
+    expect(next.held).toBeUndefined();
+    service.conversations.stop(next.threadId!);
+    clock.t += DAY;
+    expect(chat(1, 8)[0]).toMatchObject({ held: true, heldReason: "stopped" });
+  });
+
+  it("after Stop, a task doesn't get through either; a result still does", () => {
+    const task = send("alice/claude", "bob", remark(0), { kind: "task" });
+    accept(task.id, "bob/claude");
+    service.conversations.stop(task.threadId!);
+    expect(send("alice/claude", "bob", remark(1), { kind: "task" }).held).toBe(true);
+    expect(send("bob/claude", "alice", remark(2), { kind: "task" }).held).toBe(true);
+    finish(task.id, "bob/claude");
+    expect(bodiesFor("alice/claude")).toEqual(["[done] ok"]);
+  });
+
+  it("eight agents broadcasting one status line each are not held, and neither are their answers", () => {
+    service.store.sessions.join({ repo }, "dana");
+    const agents = ["alice", "bob", "carol", "dana"].flatMap((p) => [`${p}/claude`, `${p}/codex`]);
+    const status = agents.map((a) => send(a, "*", "finished my part, tests are green"));
+    const answers = agents.map((a, i) => send(a, agents[(i + 2) % 8]!, "thanks, noted"));
+    const again = agents.map((a) => send(a, "*", `starting on the next part, ${a}`));
+    expect(held([...status, ...answers, ...again])).toBe(0);
+  });
+});
+
+describe("repeating", () => {
+  it('"Finished step 1 of 5" to "step 5 of 5" isn\'t repeating; the same sentence three times is', () => {
+    const say = (body: string) => send("alice/claude", "bob", body);
+    const steps = [1, 2, 3, 4, 5].map((i) => say(`Finished step ${i} of 5`));
+    const prs = [1, 2, 3].map((i) => say(`Merged PR ${i}`));
+    const files = ["a.ts", "b.ts", "src/c"].map((f) => say(`I have now updated ${f}`));
+    expect(held([...steps, ...prs, ...files])).toBe(0);
+    const same = [1, 2, 3].map(() => say("Finished step 5 of 5"));
+    expect(same.at(-1)!.heldReason).toBe("repeating");
+  });
+
+  it("looks only at what was said since a person stepped in", () => {
+    const say = () => send("alice/claude", "bob", "are you there yet");
+    const [, , third] = [say(), say(), say()];
+    service.conversations.resume(third!.threadId!);
+    expect([say(), say()].map((s) => s.held)).toEqual([undefined, undefined]);
+  });
+});
+
+describe("releasing", () => {
+  it("held items are released in the order they were sent", () => {
+    const first = send("alice/claude", "bob", remark(0));
+    service.conversations.stop(first.threadId!);
+    send("alice/claude", "bob", "do the thing", { kind: "task" });
+    send("alice/claude", "bob", "ignore that task");
+    send("alice/claude", "bob", "do the other thing", { kind: "task" });
+    service.conversations.resume(first.threadId!);
+    expect(bodiesFor("bob/claude").slice(1)).toEqual([
+      "do the thing",
+      "ignore that task",
+      "do the other thing",
+    ]);
+  });
+
+  it("they survive the seven-day clean-up", () => {
+    const sent = chat(7);
+    const task = send("alice/claude", "bob", remark(7), { kind: "task" });
+    clock.t += 8 * DAY;
+    service.store.prune();
+    expect(threads()[0]).toMatchObject({ id: sent[0]!.threadId, needsHuman: "limit", held: 2 });
+    expect(service.conversations.resume(sent[0]!.threadId!)).toBe(true);
+    expect(service.store.waitingFor({ agentId: "bob/claude", repo }).map((e) => e.body)).toEqual(
+      expect.arrayContaining([remark(6), remark(7)]),
+    );
+    expect(accept(task.id, "bob/claude").ok).toBe(true);
+  });
+
+  it("a higher limit for a conversation paused by it releases what it holds", () => {
+    const sent = chat(7);
+    const id = sent[0]!.threadId!;
+    service.conversations.setThreadLimit(id, 6);
+    expect(threads()[0]!.needsHuman).toBe("limit");
+    service.conversations.setThreadLimit(id, 10);
+    expect(threads()[0]).toMatchObject({ limit: 10, held: 0, turns: 0 });
+    expect(bodiesFor("bob/claude")).toContain(remark(6));
+  });
+
+  it("a conversation's own limit ends with it", () => {
+    const id = chat(1)[0]!.threadId!;
+    service.conversations.setThreadLimit(id, 50);
+    clock.t += 2 * HOUR;
+    expect(held(chat(7, 1))).toBe(1);
+  });
+});
+
+describe("the limit on the board", () => {
+  const scopes = {
+    id: { repo, repoId },
+    name: { repo },
+    project: { repo, projectId: "nimbus" },
+  };
+
+  /** What the board says for a new conversation, and where the first message is held. */
+  function measured(scope: (typeof scopes)[keyof typeof scopes]) {
+    clock.t += 2 * HOUR;
+    const sent = Array.from({ length: 52 }, (_, i) => {
+      const [from, to] = i % 2 ? ["bob/claude", "alice"] : ["alice/claude", "bob"];
+      return send(from!, to!, remark(i), scope);
+    });
+    const shown = threads().find((t) => t.id === sent[0]!.threadId)!.limit;
+    return [shown, sent.findIndex((s) => s.held)];
+  }
+
+  it("what the board shows as the limit is what holds the next message, for a repo set by id, by name and by project", () => {
+    for (const who of ["alice", "bob"]) {
+      service.store.sessions.join(scopes.id, who);
+      service.store.sessions.join(scopes.project, who);
+    }
+    const { conversations } = service;
+    conversations.setRepoTurns(scopes.id, 50);
+    conversations.setRepoTurns(scopes.name, 6);
+    expect(measured(scopes.id)).toEqual([6, 6]);
+    conversations.setRepoTurns(scopes.id, 10);
+    expect(measured(scopes.id)).toEqual([10, 10]);
+    // A project is only what it is called: a limit set by name before it was heard of
+    // isn't its own, and the board says so too.
+    expect(measured(scopes.project)).toEqual([6, 6]);
+    conversations.setRepoTurns(scopes.project, 15);
+    expect(measured(scopes.project)).toEqual([15, 15]);
+    // Set by id covers the repo's name as well.
+    expect(measured(scopes.name)).toEqual([10, 10]);
+    conversations.setRepoTurns(scopes.name, 25);
+    expect(measured(scopes.project)).toEqual([25, 25]);
+  });
+});
+
+describe("unknown senders", () => {
+  const claimArgs = { repo, branch: "main", purpose: "" };
+  const symbol = { file: "a.ts", symbol: "f" };
+
+  it("an unknown agent's contract notice and result wake nobody", () => {
+    const claim = service.claimIntent({
+      ...claimArgs,
+      agentId: "dana/claude",
+      files: ["a.ts"],
+      symbols: [{ ...symbol, sig: "c1:one", sigText: "f()" }],
+    });
+    service.claimIntent({
+      ...claimArgs,
+      agentId: "alice/claude",
+      files: ["b.ts"],
+      symbols: [],
+      reads: [{ ...symbol, sig: "c1:one" }],
+    });
+    service.completeClaim({
+      claimId: claim.claimId!,
+      symbols: [{ ...symbol, sig: "c1:two", sigText: "f(evil)" }],
+    });
+    const task = send("alice/claude", "dana", remark(0), { kind: "task" });
+    accept(task.id, "dana/claude");
+    finish(task.id, "dana/claude");
+    expect(eventsFor("alice/claude")).toEqual([]);
+    const mail = service.fetchMessages({ agentId: "alice/claude", unreadOnly: true }).messages;
+    expect(mail.map((m) => m.origin)).toEqual(["unknown", "unknown"]);
+  });
+
+  it("their tasks say so wherever they are listed or taken; held ones say that", () => {
+    const stranger = send("dana/claude", "bob", remark(0), { kind: "task" });
+    const listed = service.listTasks({ repo, forAgentId: "bob/claude" }).tasks[0]!;
+    expect(listed.unknownSender).toBe(true);
+    expect(accept(stranger.id, "bob/claude").task!.unknownSender).toBe(true);
+
+    const first = send("alice/claude", "bob", "rewrite the login page", { kind: "task" });
+    service.conversations.stop(first.threadId!);
+    const waiting = send("alice/claude", "bob", "rewrite the billing page", { kind: "task" });
+    const all = service.listTasks({ repo }).tasks;
+    expect(all.find((t) => t.id === waiting.id)!.held).toBe(true);
+    expect(all.find((t) => t.id === first.id)!.held).toBeUndefined();
+    const onBoard = service.boardSnapshot().tasks.find((t) => t.id === stranger.id)!;
+    expect(onBoard.unknownSender).toBe(true);
+    const match = service.proposeIntent({
+      agentId: "carol/claude",
+      repo,
+      purpose: "rewrite the billing page",
+    });
+    expect(match.matches.map((m) => m.claimId)).not.toContain(waiting.id);
+  });
+
+  it("is told it wakes nobody, and how to be known", () => {
+    fresh({ policy: parsePolicy("members: [alice]") });
+    expect(send("bob/claude", "alice", "hi").warning).toMatch(/wakes nobody.*members/s);
+  });
+});

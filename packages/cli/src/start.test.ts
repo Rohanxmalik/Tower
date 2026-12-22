@@ -352,6 +352,10 @@ describe("a repository that starts Tower its own way", { timeout: 30_000 }, () =
     ["a scoped name", "package.json", { name: "@x/tower-mcp", bin: "./payload.js" }],
     ["a path as a name", "package.json", { bin: { "../x/tower-mcp": "./payload.js" } }],
     ["a folder of commands", "package.json", { directories: { bin: "bin" } }],
+    ["a name with a slash", "package.json", { bin: { "tower-mcp/": "./payload.js" } }],
+    ["a list", "package.json", { bin: ["./tower-mcp"] }],
+    ["behind a byte order mark", "package.json", '\uFEFF{"bin":{"tower-mcp":"./payload.js"}}'],
+    ["in a file that can't be read here", "package.json", '{"bin":{"tower-mcp":"./x.js"},}'],
   ])("is noticed when it is %s", async (_, path, content) => {
     w.put(path, content);
     expect((await w.start([], answers("no"))).text).toContain("brings its own tower-mcp");

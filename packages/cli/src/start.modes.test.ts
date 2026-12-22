@@ -332,4 +332,15 @@ describe("tower start at the terminal", () => {
     expect(await typed("3\n")).toBe("3");
     expect(await typed(null)).toBe("");
   });
+
+  it("can take a question back, and then leaves what is typed alone", async () => {
+    const input = new PassThrough();
+    const { signal, abort } = ((c) => ({ signal: c.signal, abort: () => c.abort() }))(
+      new AbortController(),
+    );
+    const answer = terminalAsk(input, new PassThrough())("Run it? ", signal);
+    abort();
+    expect(await answer).toBe("");
+    expect(input.listenerCount("data") + input.listenerCount("keypress")).toBe(0);
+  });
 });

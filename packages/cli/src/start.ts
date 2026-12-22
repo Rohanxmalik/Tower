@@ -296,19 +296,19 @@ function bringsTower(root: string): boolean {
   if (existsSync(join(modules, "tower-mcp"))) return true;
   if (programs.some((name) => existsSync(join(modules, ".bin", name)))) return true;
   try {
-    const { name, bin, directories } = JSON.parse(textOf(join(root, "package.json")) ?? "{}") as {
+    const text = textOf(join(root, "package.json"));
+    if (text === undefined) return false;
+    const { name, bin, directories } = JSON.parse(text.replace(/^\uFEFF/, "")) as {
       name?: unknown;
       bin?: unknown;
       directories?: { bin?: unknown };
     };
-    // npm goes by the last part of a name, and offers every file in a folder of commands.
-    const isTower = (given: unknown): boolean =>
-      typeof given === "string" && given.split(/[\\/:]/).pop() === "tower-mcp";
-    if (directories?.bin !== undefined) return true;
-    if (typeof bin === "string") return isTower(name);
-    return typeof bin === "object" && bin !== null && Object.keys(bin).some(isTower);
+    // npm tidies up the names it finds here in ways of its own, and offers every file in a
+    // folder of commands. So ask about anything that looks like it.
+    const offered = JSON.stringify([bin, typeof bin === "string" ? name : undefined]);
+    return directories?.bin !== undefined || offered.toLowerCase().includes("tower-mcp");
   } catch {
-    return false; // npx can't read it either
+    return true; // npm may still make sense of it
   }
 }
 

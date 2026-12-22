@@ -24,11 +24,13 @@ export type RemoteCall = (tool: string, args: Record<string, unknown>) => Promis
 
 /** Headers for every connection. The version tells the server it can send fields that a
  * 0.12 proxy would choke on; without it they are stripped. */
-function transportOptions(cfg: RemoteConfig): { requestInit: { headers: Record<string, string> } } {
+export function clientHeaders(cfg: RemoteConfig): Record<string, string> {
   const headers: Record<string, string> = { "x-tower-client": TOWER_VERSION };
   if (cfg.token) headers.authorization = `Bearer ${cfg.token}`;
-  return { requestInit: { headers } };
+  return headers;
 }
+
+const transportOptions = (cfg: RemoteConfig) => ({ requestInit: { headers: clientHeaders(cfg) } });
 
 /**
  * A long-lived connection to a hosted Tower, for the stdio proxy — which must stay up
@@ -60,11 +62,17 @@ export async function openRemote(
 export async function withRemote<T>(
   cfg: RemoteConfig,
   fn: (call: RemoteCall, serverVersion?: string) => Promise<T>,
+  /** Aborting closes the connection, so a server that never answers holds nothing open. */
+  opts: { signal?: AbortSignal } = {},
 ): Promise<T> {
+  opts.signal?.throwIfAborted();
   const transport = new StreamableHTTPClientTransport(new URL(cfg.url), transportOptions(cfg));
   const client = new Client({ name: "tower-cli", version: TOWER_VERSION });
-  await client.connect(transport);
+  const connecting = client.connect(transport);
+  const abort = (): void => void client.close().catch(() => {});
+  opts.signal?.addEventListener("abort", abort, { once: true });
   try {
+    await connecting;
     return await fn(async (tool, args) => {
       const res = (await client.callTool({ name: tool, arguments: args })) as {
         isError?: boolean;
@@ -75,6 +83,7 @@ export async function withRemote<T>(
       return res.structuredContent;
     }, client.getServerVersion()?.version);
   } finally {
+    opts.signal?.removeEventListener("abort", abort);
     await client.close();
   }
 }

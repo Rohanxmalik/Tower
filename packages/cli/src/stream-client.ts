@@ -1,0 +1,82 @@
+import type { WorkerStatus } from "@tower/shared";
+import type { TowerService } from "@tower/server";
+import type { Identity } from "./identity.js";
+import type { RemoteConfig } from "./remote.js";
+import {
+  DEFAULT_TIMING,
+  sleep,
+  type Context,
+  type OnEvent,
+  type StreamTiming,
+} from "./stream-context.js";
+import { createDelivery } from "./stream-delivery.js";
+import { runLocal } from "./stream-local.js";
+import { runRemote } from "./stream-remote.js";
+
+export { DEFAULT_TIMING, type OnEvent, type StreamTiming };
+
+export interface SubscribeOptions {
+  /** Absent: local mode, the .tower/tower.db of `cwd`. */
+  remote?: RemoteConfig;
+  cwd: string;
+  /** From identity.ts, with the session id. */
+  identity: Identity;
+  mode: "listening" | "worker";
+  runner: string;
+  maxConcurrent?: number;
+  /** Asked before every heartbeat; a worker says "low" while it cools down. */
+  status?: () => WorkerStatus;
+  /** Only for the fallbacks, default 15 s. */
+  pollMs?: number;
+  /** Default: stderr. */
+  log?: (line: string) => void;
+  /** Local mode: the caller's own service, which the caller keeps up and closes. */
+  service?: TowerService;
+  timing?: Partial<StreamTiming>;
+}
+
+const toStderr = (line: string): void => {
+  process.stderr.write(`Tower: ${line}\n`);
+};
+
+/**
+ * Call `onEvent` once for every event meant for this window, in order, until `close()`.
+ *
+ * Nothing here keeps the process alive between connections: whoever listens does that.
+ * `close()` leaves the session on the server; the caller decides whether it has ended.
+ */
+export function subscribe(opts: SubscribeOptions, onEvent: OnEvent): { close(): Promise<void> } {
+  const closed = new AbortController();
+  let silent = false;
+  const log = (line: string): void => {
+    if (silent) return;
+    try {
+      (opts.log ?? toStderr)(line);
+    } catch {
+      // a log that fails must not stop the events
+    }
+  };
+  const ctx: Context = {
+    opts,
+    timing: { ...DEFAULT_TIMING, ...opts.timing },
+    log,
+    closed: closed.signal,
+    delivery: createDelivery(onEvent, log, closed.signal),
+  };
+  const source = opts.remote ? runRemote(ctx, opts.remote) : runLocal(ctx);
+
+  const shutDown = async (): Promise<void> => {
+    closed.abort();
+    source.stop();
+    // A handler that is running gets a moment to finish.
+    await Promise.race([ctx.delivery.idle(), sleep(ctx.timing.closeWaitMs)]);
+    silent = true;
+    try {
+      source.release();
+    } catch {
+      // nothing left to tell
+    }
+  };
+  let closing: Promise<void> | undefined;
+  return { close: () => (closing ??= shutDown()) };
+}

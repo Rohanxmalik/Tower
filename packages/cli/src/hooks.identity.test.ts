@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { createRequire } from "node:module";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
@@ -56,7 +57,8 @@ const editVerify = (sessionId: string, pid?: string, env?: NodeJS.ProcessEnv) =>
     {
       session_id: sessionId,
       tool_name: "Edit",
-      tool_input: { file_path: "auth.ts", old_string: "return !!token;" },
+      // Absolute, as Claude Code sends it: only then is the server's parser loaded.
+      tool_input: { file_path: join(dir, "auth.ts"), old_string: "return !!token;" },
     },
     pid,
     env,
@@ -189,6 +191,65 @@ describe.skipIf(!built)("the hooks use one address and one window id", { timeout
     await runHook(dir, "sessionend-tower", { session_id: "w1", reason: "clear" }, "1111");
     local((svc) => expect(held(svc)).toEqual([]));
     expect(existsSync(join(dir, ".tower", "windows", "1111"))).toBe(true);
+  });
+
+  it("PreToolUse says nothing when the edit is clear", async () => {
+    expect(await editVerify("first")).toMatchObject({ status: 0, stdout: "", stderr: "" });
+  });
+
+  it("after /resume in a window, its claims are still its own", async () => {
+    await start("first", "startup");
+    await runHook(dir, "sessionend-tower", { session_id: "first", reason: "resume" });
+    await start("second", "resume");
+    local((svc) => claim(svc, "first", "verify"));
+    expect(await editVerify("second")).toMatchObject({ status: 0, stderr: "" });
+  });
+
+  it("session end leaves a claim that names no window to run out by itself", async () => {
+    await start("w1", "startup", "1111");
+    local((svc) => {
+      claim(svc, "w1", "verify");
+      svc.claimIntent({
+        agentId: "bob/claude",
+        ...scope(),
+        branch: "main",
+        files: ["notes.md"],
+        symbols: [],
+        purpose: "",
+      });
+    });
+    await runHook(dir, "sessionend-tower", { session_id: "w1", reason: "logout" }, "1111");
+    local((svc) => expect(held(svc)).toEqual([undefined]));
+  });
+
+  // Claude Code cuts SessionEnd off after 1.5 s, and a process on Windows is slow to start.
+  it.each([
+    ["without an origin", false],
+    ["with an origin", true],
+  ])("each hook starts at most 5 git processes, %s", async (_name, origin) => {
+    if (origin) {
+      execFileSync("git", ["remote", "add", "origin", "git@github.com:team/app.git"], { cwd: dir });
+    }
+    const file_path = join(dir, "auth.ts");
+    const runs: [string, object][] = [
+      ["sessionstart-tower", { source: "startup" }],
+      ["userpromptsubmit-nudge", {}],
+      ["pretooluse-tower", { tool_name: "Write", tool_input: { file_path } }],
+      ["posttooluse-tower", { tool_name: "Write", tool_input: { file_path } }],
+      ["posttooluse-tower", { tool_name: "Read", tool_input: { file_path } }],
+      ["sessionend-tower", { reason: "logout" }],
+    ];
+    const trace = join(dir, ".tower", "git-trace");
+    mkdirSync(join(dir, ".tower"), { recursive: true });
+    for (const [hook, payload] of runs) {
+      rmSync(trace, { force: true });
+      const env = { GIT_TRACE2_EVENT: trace };
+      const res = await runHook(dir, hook, { session_id: "w1", ...payload }, "1111", env);
+      expect(res, hook).toMatchObject({ status: 0, stderr: "" });
+      const started = readFileSync(trace, "utf8").split('"event":"start"').length - 1;
+      expect(started, hook).toBeGreaterThan(0);
+      expect(started, hook).toBeLessThanOrEqual(5);
+    }
   });
 
   it("a hook with a broken or read-only .tower/windows still works", async () => {

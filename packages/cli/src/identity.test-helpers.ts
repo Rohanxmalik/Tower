@@ -67,6 +67,7 @@ export function runHook(
   env: NodeJS.ProcessEnv = {},
 ): Promise<Run> {
   return runNode([join(HOOKS, `${hook}.mjs`)], {
+    cwd: dir,
     input: JSON.stringify({ cwd: dir, ...payload }),
     env: { CLAUDE_PID: pid, ...env },
   });

@@ -19,17 +19,14 @@ import type {
   Conflict,
   RecordReadsOutput,
   ListClaimsOutput,
-  Message,
   NextTaskOutput,
   SendMessageOutput,
-  FetchMessagesOutput,
-  PendingOutput,
 } from "@tower/shared";
-import { renderConflicts, renderClaimsTable, formatAgo } from "./render.js";
+import { renderConflicts, renderClaimsTable } from "./render.js";
 import { repoIdentity, repoIdentityFor } from "./repo-identity.js";
-import { legacyNameFor } from "./identity.js";
+import { idOnServer } from "./presence.js";
 import { hookContext, readWarning, renderAlternatives, towerRule } from "./nobody-waits.js";
-import { isOlderServer, remoteConfig, withRemote, openRemote, type RemoteCall } from "./remote.js";
+import { remoteConfig, withRemote, openRemote, type RemoteCall } from "./remote.js";
 import {
   buildService,
   towerDir,
@@ -44,7 +41,8 @@ import {
 
 export { gitDefaults, gitRepoId, repoIdentity, repoIdentityFor } from "./repo-identity.js";
 export { localIdentity, personAt, windowId, type Identity } from "./identity.js";
-export { cmdPresence, cmdRelease, forgetWindow, hookIdentity } from "./presence.js";
+export { cmdInbox, cmdNudge } from "./mail.js";
+export { closeWindow, cmdPresence, cmdRelease, hookIdentity } from "./presence.js";
 export type { PresenceArgs } from "./presence.js";
 
 export type Writer = (line: string) => void;
@@ -186,7 +184,10 @@ export const CLAUDE_HOOKS = {
       hooks: [{ type: "command", command: "node hooks/posttooluse-tower.mjs" }],
     },
   ],
-  SessionEnd: [{ hooks: [{ type: "command", command: "node hooks/sessionend-tower.mjs" }] }],
+  // Claude Code gives SessionEnd 1.5 s unless told otherwise, too little to reach a server.
+  SessionEnd: [
+    { hooks: [{ type: "command", command: "node hooks/sessionend-tower.mjs", timeout: 10 }] },
+  ],
 } as const;
 
 /**
@@ -466,11 +467,11 @@ export async function cmdClaim(
 
   const remote = remoteConfig();
   if (remote) {
-    return withRemote(remote, async (call) => {
-      const { claimId, conflicts, blocking, alternatives } = (await call(
-        "claim_intent",
-        intent,
-      )) as ClaimIntentOutput;
+    return withRemote(remote, async (call, version) => {
+      const { claimId, conflicts, blocking, alternatives } = (await call("claim_intent", {
+        ...intent,
+        agentId: idOnServer(version, intent),
+      })) as ClaimIntentOutput;
       if (claimId) writeClaimId(cwd, claimId);
       const lookup = conflicts.length
         ? await remoteClaimLookup(call, args.repo, args.branch)
@@ -561,8 +562,9 @@ export async function cmdGuard(
 
   const remote = remoteConfig();
   if (remote) {
-    return withRemote(remote, async (call) => {
-      const res = (await call("claim_intent", intent)) as ClaimIntentOutput;
+    return withRemote(remote, async (call, version) => {
+      const agentId = idOnServer(version, intent);
+      const res = (await call("claim_intent", { ...intent, agentId })) as ClaimIntentOutput;
       const lookup = res.conflicts.some((c) => c.severity === "hard")
         ? await remoteClaimLookup(call, args.repo, args.branch)
         : () => undefined;
@@ -994,121 +996,6 @@ export async function cmdSend(
   out(`📨 Sent ${args.task ? "task" : "message"} ${id.slice(0, 8)} → ${args.to}`);
 }
 
-function renderMessages(messages: Message[], now: number): string {
-  if (!messages.length) return "Inbox empty.";
-  return messages
-    .map((m) => {
-      const tag = m.kind === "task" ? "TASK" : m.kind === "task_update" ? "DONE" : "MSG ";
-      return `[${tag}] ${m.fromAgentId} → ${m.toAgentId} (${formatAgo(now - m.createdAt)})\n       ${m.body}${m.replyTo ? `\n       ↪ re: ${m.replyTo.slice(0, 8)}` : ""}\n       (reply: tower send --reply-to ${m.id.slice(0, 8)}… )`;
-    })
-    .join("\n");
-}
-
-/** Read (and mark read) an agent's inbox. */
-export async function cmdInbox(
-  cwd: string,
-  args: { agentId: string; repo?: string },
-  out: Writer = stdout,
-  build?: BuildOptions,
-): Promise<void> {
-  const input = {
-    agentId: args.agentId,
-    ...(args.repo ? { repo: args.repo } : {}),
-    ...repoIdentityFor(cwd, args.repo),
-    unreadOnly: true,
-  };
-  const legacy = legacyNameFor(cwd, args.agentId);
-  const read = async (
-    fetch: (i: typeof input) => FetchMessagesOutput | Promise<FetchMessagesOutput>,
-  ): Promise<Message[]> => {
-    const { messages } = await fetch(input);
-    if (!legacy) return messages;
-    // A server with a token per person won't let anyone read as a free-form name.
-    const old = await Promise.resolve()
-      .then(() => fetch({ ...input, agentId: legacy }))
-      .catch(() => ({ messages: [] as Message[] }));
-    return withOldMail(args.agentId, messages, old.messages);
-  };
-  const remote = remoteConfig();
-  let messages: Message[];
-  if (remote) {
-    messages = await withRemote(remote, (call) =>
-      read(async (i) => (await call("fetch_messages", i)) as FetchMessagesOutput),
-    );
-  } else {
-    const service = buildService(cwd, build);
-    messages = await read((i) => service.fetchMessages(i));
-    service.store.close();
-  }
-  out(renderMessages(messages, Date.now()));
-}
-
-/** What was sent to the git name a person went by before 0.13 is theirs too. A broadcast
- * comes back under both names, and what they sent themselves is not mail. */
-function withOldMail(me: string, messages: Message[], old: Message[]): Message[] {
-  const seen = new Set(messages.map((m) => m.id));
-  const mine = (from: string): boolean => from === me || from.startsWith(`${me}/`);
-  const more = old.filter((m) => !seen.has(m.id) && !mine(m.fromAgentId));
-  return [...messages, ...more].sort((a, b) => a.createdAt - b.createdAt);
-}
-
-/** Read-only nudge: how many tasks/messages are waiting for you. Marks nothing read,
- * prints nothing when the inbox is clear — meant to run from a Claude Code hook so an
- * interactive agent gets "🗼 Tower: N tasks waiting" without polling the board. */
-export async function cmdNudge(
-  cwd: string,
-  args: { agentId: string; repo?: string; json?: boolean; sessionId?: string },
-  out: Writer = stdout,
-  build?: BuildOptions,
-): Promise<void> {
-  const input = {
-    agentId: args.agentId,
-    ...(args.repo ? { repo: args.repo } : {}),
-    ...repoIdentityFor(cwd, args.repo),
-    ...(args.sessionId ? { sessionId: args.sessionId } : {}),
-  };
-  const remote = remoteConfig();
-  let waiting: PendingOutput;
-  if (remote) {
-    waiting = await withRemote(remote, async (call, version) => {
-      const now = (await call("pending", input)) as PendingOutput;
-      // A 0.12 server can't match the old name to the new one, so ask under both.
-      const legacy = isOlderServer(version) ? legacyNameFor(cwd, args.agentId) : undefined;
-      if (!legacy) return now;
-      const old = (await call("pending", { ...input, agentId: legacy })) as PendingOutput;
-      return {
-        unreadMessages: Math.max(now.unreadMessages, old.unreadMessages),
-        openTasks: Math.max(now.openTasks, old.openTasks),
-      };
-    });
-  } else {
-    const service = buildService(cwd, build);
-    waiting = service.pending(input);
-    service.store.close();
-  }
-  const { unreadMessages, openTasks } = waiting;
-
-  if (args.json) {
-    out(JSON.stringify({ unreadMessages, openTasks }));
-    return;
-  }
-  if (unreadMessages + openTasks === 0) return; // silent when nothing waits
-
-  // A delegated task IS an unread message (same id), so it's counted in both. Report the
-  // inbox unread total as the headline and call out how many of them are delegated tasks —
-  // don't add the two numbers, or a single task reads as "2 things waiting".
-  const taskNote =
-    openTasks > 0 ? ` (${openTasks} delegated task${openTasks === 1 ? "" : "s"})` : "";
-  const headline =
-    unreadMessages > 0
-      ? `${unreadMessages} unread${taskNote}`
-      : `${openTasks} open delegated task${openTasks === 1 ? "" : "s"}`;
-  out(
-    `🗼 Tower: ${headline} waiting for ${args.agentId}. ` +
-      `Call fetch_messages / list_tasks to pick up.`,
-  );
-}
-
 /** Poll the active-claims table until interrupted. */
 export async function cmdWatch(
   cwd: string,
@@ -1171,8 +1058,9 @@ export async function cmdRecordReads(cwd: string, args: RecordReadsArgs): Promis
   // them in front of the agent at the moment of reading rather than at its next claim.
   const remote = remoteConfig();
   if (remote) {
-    const res = (await withRemote(remote, (call) => call("record_reads", payload))) as
-      RecordReadsOutput | undefined;
+    const res = (await withRemote(remote, (call, version) =>
+      call("record_reads", { ...payload, agentId: idOnServer(version, payload) }),
+    )) as RecordReadsOutput | undefined;
     return res?.conflicts ?? [];
   }
   const service = buildService(cwd);

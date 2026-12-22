@@ -4,7 +4,8 @@
 // ended up normalizing the repo differently and landing in separate partitions. One
 // implementation, imported by every hook.
 import { execSync } from "node:child_process";
-import { basename } from "node:path";
+import { existsSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 
 /** Run a git command in `cwd`, returning "" instead of throwing. */
 function git(cmd, cwd) {
@@ -17,6 +18,17 @@ function git(cmd, cwd) {
   }
 }
 
+/** The checkout's top folder, without a git process: a hook may only start a few. */
+function checkoutRoot(cwd) {
+  let dir = resolve(cwd);
+  while (!existsSync(join(dir, ".git"))) {
+    const up = dirname(dir);
+    if (up === dir) return cwd;
+    dir = up;
+  }
+  return dir;
+}
+
 /**
  * Identify the repository the same way the server does.
  *
@@ -25,7 +37,7 @@ function git(cmd, cwd) {
  */
 export function repoContext(cwd) {
   const origin = git("git config --get remote.origin.url", cwd);
-  const repo = origin || basename(git("git rev-parse --show-toplevel", cwd) || cwd);
+  const repo = origin || basename(checkoutRoot(cwd));
   const roots = git("git rev-list --max-parents=0 HEAD", cwd)
     .split("\n")
     .map((l) => l.trim())

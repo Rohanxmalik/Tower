@@ -48,7 +48,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node hooks/sessionend-tower.mjs"
+            "command": "node hooks/sessionend-tower.mjs",
+            "timeout": 10
           }
         ]
       }

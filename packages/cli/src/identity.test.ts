@@ -1,9 +1,17 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
-import { localIdentity, personAt, windowId } from "./identity.js";
-import { gitRepoId } from "./commands.js";
+import { closeWindow, localIdentity, personAt, windowId } from "./identity.js";
+import { gitRepoId, repoIdentityFor } from "./commands.js";
 import { makeRepo, removeRepo } from "./identity.test-helpers.js";
 
 let dir: string;
@@ -55,13 +63,71 @@ describe("windowId", () => {
   const id = (sessionId: string, source?: string) =>
     windowId(dir, { sessionId, ...(source ? { source } : {}) }, env);
 
-  it("keeps the first session id across clear and compact, and takes the new one on resume", () => {
+  it("keeps the first session id across clear and compact", () => {
     expect(id("a", "startup")).toBe("a");
     expect(id("b", "clear")).toBe("a");
     expect(id("c", "compact")).toBe("a");
     expect(id("d")).toBe("a");
-    expect(id("e", "resume")).toBe("e");
-    expect(id("f")).toBe("e");
+  });
+
+  it("keeps it across /resume in the same window, whose MCP server stays running", () => {
+    id("a", "startup");
+    closeWindow(dir, "resume", env);
+    expect(id("b", "resume")).toBe("a");
+    expect(id("c")).toBe("a");
+  });
+
+  it("does not hand a cold `claude --resume` the id of an earlier process with its pid", () => {
+    id("a", "startup");
+    expect(id("b", "resume")).toBe("b");
+    expect(id("c")).toBe("b");
+  });
+
+  it("a mark left by /resume is used once", () => {
+    id("a", "startup");
+    closeWindow(dir, "resume", env);
+    id("b", "resume");
+    expect(id("c", "resume")).toBe("c");
+  });
+
+  it("takes the new id of a fork", () => {
+    id("a", "startup");
+    expect(id("b", "fork")).toBe("b");
+    expect(id("c")).toBe("b");
+  });
+
+  it("closing a window forgets it, except across /clear", () => {
+    id("a", "startup");
+    closeWindow(dir, "clear", env);
+    expect(id("b")).toBe("a");
+    closeWindow(dir, "logout", env);
+    expect(id("c")).toBe("c");
+  });
+
+  it("is not something git sees, even where .gitignore says nothing about .tower", () => {
+    writeFileSync(join(dir, ".gitignore"), "node_modules/\n");
+    execFileSync("git", ["commit", "-qam", "ignore"], { cwd: dir });
+    id("a", "startup");
+    closeWindow(dir, "resume", env);
+    const status = execFileSync("git", ["status", "--porcelain", "-uall"], { cwd: dir });
+    expect(status.toString()).toBe("");
+  });
+
+  it("clears out the files of editors that crashed more than 7 days ago", () => {
+    const windows = join(dir, ".tower", "windows");
+    const age = (name: string, days: number): void => {
+      const when = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+      utimesSync(join(windows, name), when, when);
+    };
+    mkdirSync(windows, { recursive: true });
+    for (const name of ["1", "2", "3", "1.resume"]) writeFileSync(join(windows, name), "x");
+    age("1", 8);
+    age("1.resume", 8);
+    age("2", 6);
+    age("3", 8);
+    windowId(dir, { sessionId: "y" }, { CLAUDE_PID: "3" }); // still in use
+    id("a", "startup");
+    expect(readdirSync(windows).sort()).toEqual([".gitignore", "2", "3", "4242"]);
   });
 
   it("uses the session id as it is without CLAUDE_PID or a remembered one", () => {
@@ -91,5 +157,19 @@ describe("windowId", () => {
     writeFileSync(join(dir, ".tower", "windows"), "not a directory");
     expect(id("a", "startup")).toBe("a");
     expect(id("b")).toBe("b");
+  });
+});
+
+describe("repoIdentityFor", () => {
+  const stamped = (repo: string) => repoIdentityFor(dir, repo).repoId !== undefined;
+
+  it("knows this checkout by owner/name or name, and no other host or owner", () => {
+    execFileSync("git", ["remote", "add", "origin", "git@github.com:team/app.git"], { cwd: dir });
+    for (const repo of ["github.com/team/app", "team/app", "app", "Team/App"]) {
+      expect(stamped(repo), repo).toBe(true);
+    }
+    for (const repo of ["github.com/carol/app", "gitlab.com/team/app", "carol/app", "eam/app"]) {
+      expect(stamped(repo), repo).toBe(false);
+    }
   });
 });

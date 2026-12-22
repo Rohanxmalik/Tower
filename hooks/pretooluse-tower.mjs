@@ -95,6 +95,10 @@ async function main() {
   // which put the two in different partitions.
   const { repo, repoId, branch } = repoContext(cwd);
 
+  // First: loading it silences Node's SQLite warning, which the parser below would print.
+  const here = dirname(fileURLToPath(import.meta.url));
+  const { cmdGuard, hookIdentity } = await loadCommands(here);
+
   // Name the symbols this edit actually lands in. Claiming the whole file refuses
   // correct work — two agents in different functions of one file blocked each other —
   // and a tool that blocks good edits gets uninstalled faster than one that misses a
@@ -102,8 +106,6 @@ async function main() {
   // honest answer for a Write, a new file, or an edit between declarations.
   const symbols = await symbolsForEdit(cwd, filePath, rel, tool, input.tool_input ?? {});
 
-  const here = dirname(fileURLToPath(import.meta.url));
-  const { cmdGuard, hookIdentity } = await loadCommands(here);
   // The same identity and window presence and session-end use, or one session splits in two.
   const { agentId, sessionId } = hookIdentity(cwd, input);
   const lines = [];

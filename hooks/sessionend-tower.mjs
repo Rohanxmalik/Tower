@@ -32,10 +32,10 @@ const cwd = input.cwd ?? process.cwd();
 
 try {
   const here = dirname(fileURLToPath(import.meta.url));
-  const { cmdRelease, forgetWindow, hookIdentity } = await loadCommands(here);
+  const { closeWindow, cmdRelease, hookIdentity } = await loadCommands(here);
   const { agentId, sessionId } = hookIdentity(cwd, input);
-  // /clear keeps the window and its MCP server, so the window keeps its id.
-  if (input.reason !== "clear") forgetWindow(cwd);
+  // /clear and /resume keep the window and its MCP server, so the window keeps its id.
+  closeWindow(cwd, input.reason);
   await cmdRelease(cwd, agentId, () => {}, sessionId);
 } catch (err) {
   process.stderr.write(

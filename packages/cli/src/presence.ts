@@ -1,12 +1,18 @@
-import { sameActor, type HeartbeatWorkerOutput, type ListClaimsOutput } from "@tower/shared";
-import type { SessionMode } from "@tower/shared";
-import { forgetWindow, localIdentity, windowId } from "./identity.js";
+import {
+  parseAddress,
+  sameActor,
+  type Claim,
+  type HeartbeatWorkerOutput,
+  type ListClaimsOutput,
+  type SessionMode,
+} from "@tower/shared";
+import { closeWindow, whoAt, windowId } from "./identity.js";
 import { buildService } from "./lib.js";
 import { isOlderServer, remoteConfig, withRemote } from "./remote.js";
 import { gitDefaults, repoIdentity, repoIdentityFor } from "./repo-identity.js";
 import type { Writer } from "./commands.js";
 
-export { forgetWindow };
+export { closeWindow };
 
 const stdout: Writer = (l) => process.stdout.write(l + "\n");
 
@@ -24,13 +30,37 @@ export function hookIdentity(
         ...(hook.source ? { source: hook.source } : {}),
       })
     : undefined;
-  const me = localIdentity(cwd, { runner: "claude", ...(sessionId ? { sessionId } : {}) });
-  return {
-    agentId: me.agentId,
-    ...(me.legacyId ? { legacyId: me.legacyId } : {}),
-    ...(me.personKey ? { personKey: me.personKey } : {}),
-    ...(sessionId ? { sessionId } : {}),
-  };
+  // Only who, not which repository: the hook has that already, and each git call counts.
+  return { ...whoAt(cwd, "claude"), ...(sessionId ? { sessionId } : {}) };
+}
+
+/** What a 0.12 hook called itself: per window, not per person. */
+const oldHookId = (sessionId: string): string => `claude-${sessionId.slice(0, 8)}`;
+
+/**
+ * The id a window's editor agent goes by on this server. A 0.12 server keeps no sessions,
+ * so two `bob/claude` windows would be one agent there: free to edit over each other, and
+ * each releasing the other's claims. It gets the old per-window id instead. TOWER_AGENT
+ * is somebody's own choice and stays.
+ */
+export function idOnServer(
+  version: string | undefined,
+  actor: { agentId: string; sessionId?: string | undefined },
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const { agentId, sessionId } = actor;
+  const editor = parseAddress(agentId)?.runner === "claude";
+  if (!isOlderServer(version) || env.TOWER_AGENT || !sessionId || !editor) return agentId;
+  return oldHookId(sessionId);
+}
+
+/** What a closing window lets go of. A claim that names no session belongs to no window
+ * and runs out by itself. Without a session there is no window to tell apart. */
+function heldByClosing(claim: Claim, actor: { agentId: string; sessionId?: string | undefined }) {
+  const { sessionId } = actor;
+  if (!sessionId) return sameActor(claim, actor);
+  if (claim.agentId === oldHookId(sessionId)) return true;
+  return claim.sessionId === sessionId && sameActor(claim, actor);
 }
 
 export interface PresenceArgs {
@@ -68,8 +98,9 @@ export async function cmdPresence(
 
   const remote = remoteConfig();
   if (remote) {
-    const res = (await withRemote(remote, (call) => call("heartbeat_worker", payload))) as
-      HeartbeatWorkerOutput | undefined;
+    const res = (await withRemote(remote, (call, version) =>
+      call("heartbeat_worker", { ...payload, agentId: idOnServer(version, args) }),
+    )) as HeartbeatWorkerOutput | undefined;
     out(`presence: ${args.agentId} on ${remote.url}`);
     return res?.warning;
   }
@@ -98,7 +129,8 @@ export async function cmdRelease(
   if (remote) {
     return withRemote(remote, async (call, version) => {
       const { claims } = (await call("list_claims", { status: "active" })) as ListClaimsOutput;
-      const mine = claims.filter((c) => sameActor(c, actor));
+      const named = { agentId: idOnServer(version, actor), sessionId };
+      const mine = claims.filter((c) => heldByClosing(c, named));
       for (const c of mine) await call("release_claim", { claimId: c.id });
       // A 0.12 server would ignore `ended`, take this for a heartbeat and show the
       // closed session as online.

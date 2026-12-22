@@ -1,5 +1,6 @@
 import { execSync } from "node:child_process";
-import { basename } from "node:path";
+import { existsSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { normalizeRepoUrl, pickRootCommit } from "@tower/shared";
 import { loadProjectId } from "./lib.js";
 
@@ -73,21 +74,39 @@ export function repoIdentity(
   return { ...(repoId ? { repoId } : {}), ...(projectId ? { projectId } : {}) };
 }
 
-/** True when `repo` names the checkout at `cwd`: its origin, or its folder without one. */
+/** The top folder of the checkout holding `cwd`, without paying for a git process: hooks
+ * run on every edit, and SessionEnd is cut off quickly. */
+export function checkoutRoot(cwd: string): string {
+  let dir = resolve(cwd);
+  while (!existsSync(join(dir, ".git"))) {
+    const up = dirname(dir);
+    if (up === dir) return cwd;
+    dir = up;
+  }
+  return dir;
+}
+
+/** True when `repo` names the checkout at `cwd`: its origin, in full or as `owner/name` or
+ * `name` the way people type it, or its folder when there is no origin. */
 function isThisRepo(cwd: string, repo: string): boolean {
-  const git = (cmd: string): string => {
-    try {
-      return execSync(cmd, { cwd, stdio: ["ignore", "pipe", "ignore"] })
-        .toString()
-        .trim();
-    } catch {
-      return "";
-    }
-  };
-  const origin = git("git config --get remote.origin.url");
+  let origin = "";
+  try {
+    origin = execSync("git config --get remote.origin.url", {
+      cwd,
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+      .toString()
+      .trim();
+  } catch {
+    // no origin, or not a repository
+  }
+  const wanted = normalizeRepoUrl(repo);
+  if (origin) {
+    const full = normalizeRepoUrl(origin);
+    return full === wanted || full.endsWith(`/${wanted}`);
+  }
   // The hooks name the top-level folder, `tower send` the current one.
-  const names = origin ? [origin] : [basename(git("git rev-parse --show-toplevel")), basename(cwd)];
-  return names.some((n) => n !== "" && normalizeRepoUrl(n) === normalizeRepoUrl(repo));
+  return [checkoutRoot(cwd), cwd].some((dir) => normalizeRepoUrl(basename(dir)) === wanted);
 }
 
 /**

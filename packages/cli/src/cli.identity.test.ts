@@ -1,8 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import type { AddressInfo } from "node:net";
+import { parseMembers, startHttp, TowerService, TowerStore } from "@tower/server";
 import { buildService, POST_COMMIT_HOOK_SCRIPT, PRE_COMMIT_HOOK } from "./lib.js";
-import { gitRepoId } from "./commands.js";
+import { CLAUDE_HOOKS, gitRepoId } from "./commands.js";
 import { built, CLI, makeRepo, removeRepo, runNode } from "./identity.test-helpers.js";
 
 let dir: string;
@@ -56,6 +58,25 @@ describe.skipIf(!built)("the CLI calls itself by address", { timeout: 60_000 }, 
     expect(nudge.stdout).toContain("waiting for bob/claude");
   });
 
+  it("a server with a token per person: the old name's mail is pointed to, not read", async () => {
+    const token = "bob-token-0123456789";
+    const service = new TowerService({ store: new TowerStore() });
+    const members = parseMembers(`bob:${token}`, undefined);
+    const server = await startHttp(service, { port: 0, members });
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+      const res = await tower(["inbox"], { TOWER_URL: url, TOWER_TOKEN: token });
+      expect(res).toMatchObject({ status: 0, stderr: "" });
+      expect(res.stdout.trim().split("\n")).toEqual([
+        'Mail sent to your old name "Bob Builder" can be read on the board.',
+        "Inbox empty.",
+      ]);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
   it("--from and --agent still win", async () => {
     await tower(["send", "--from", "carol", "--to", "alice", "--body", "ping"]);
     expect(local((svc) => svc.store.listMessages({}))[0]?.fromAgentId).toBe("carol");
@@ -90,6 +111,18 @@ describe.skipIf(!built)("the CLI calls itself by address", { timeout: 60_000 }, 
     writeFileSync(join(dir, ".tower", "STOP"), "");
     const res = await tower(["work", "--runner", "cmd", "--cmd", "node -v", "--auto"]);
     expect(res.stdout).toContain("agent bob/cmd ");
+  });
+});
+
+describe("the installed Claude Code hooks", () => {
+  it("give SessionEnd 10 seconds: it is cut off after 1.5 by default", () => {
+    const example = readFileSync(
+      new URL("../../../.claude/settings.example.json", import.meta.url),
+      "utf8",
+    );
+    for (const hooks of [CLAUDE_HOOKS, JSON.parse(example).hooks]) {
+      expect(hooks.SessionEnd[0].hooks[0].timeout).toBe(10);
+    }
   });
 });
 

@@ -535,7 +535,15 @@ export class TowerService {
   /** The editor closed: let go of what this window holds, and leave its siblings alone.
    * Returns how many claims were released. */
   endSession(actor: Actor): number {
-    const mine = this.store.listClaims({ status: "active" }).filter((c) => sameActor(c, actor));
+    const { sessionId } = actor;
+    // A claim naming no session belongs to no window, and runs out by itself. 0.12 hooks
+    // put the window in their name instead.
+    const windows = (c: Claim): boolean =>
+      !sessionId
+        ? sameActor(c, actor)
+        : c.agentId === `claude-${sessionId.slice(0, 8)}` ||
+          (c.sessionId === sessionId && sameActor(c, actor));
+    const mine = this.store.listClaims({ status: "active" }).filter(windows);
     for (const c of mine) this.store.releaseClaim(c.id);
     if (actor.sessionId) {
       this.store.forgetReads(actor.sessionId);

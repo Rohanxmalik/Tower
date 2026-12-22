@@ -12,7 +12,7 @@
 // Requires a build first: `npm run build`. Fails OPEN (never blocks on its own error).
 import { readFileSync } from "node:fs";
 import { relative, isAbsolute } from "node:path";
-import { finish, repoContext } from "./_tower-lib.mjs";
+import { agentIdFor, finish, repoContext } from "./_tower-lib.mjs";
 
 const ALLOW = 0;
 const BLOCK = 2;
@@ -89,7 +89,8 @@ async function main() {
   if (!filePath) return ALLOW;
 
   const rel = isAbsolute(filePath) ? relative(cwd, filePath) : filePath;
-  const agentId = `claude-${(input.session_id ?? "code").slice(0, 8)}`;
+  // The same identity presence and session-end use, or TOWER_AGENT splits one session in two.
+  const agentId = agentIdFor(input);
 
   // One shared derivation — repo label, fork-proof repoId (root commit sha) and branch.
   // The hook used to normalize with its own private copy while the MCP path did not,

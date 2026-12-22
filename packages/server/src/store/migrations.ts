@@ -199,6 +199,7 @@ function addMissingColumns(db: DatabaseSync): void {
   add("tasks", "attempts", "INTEGER NOT NULL DEFAULT 0");
   add("tasks", "files");
   add("tasks", "approvalFor");
+  add("tasks", "remindedAt", "INTEGER");
   add("tasks", "quiet"); // 'unknown' or 'held': why nobody is told about it
   add("messages", "threadId");
   add("messages", "origin");

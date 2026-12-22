@@ -48,6 +48,8 @@ export interface Context {
   /** Aborted by `close()`. */
   closed: AbortSignal;
   delivery: Delivery;
+  /** Nobody wants the events. */
+  beatOnly: boolean;
 }
 
 /** A running subscription, local or remote. */

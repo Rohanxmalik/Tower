@@ -38,3 +38,14 @@ export function asSelf(tool: ToolName, args: unknown, self: Self): unknown {
     ...("label" in fields && given.label === undefined && other ? { label: named } : {}),
   };
 }
+
+/** The same call for a server that knows this window by another name. */
+export function renamed(
+  args: Record<string, unknown>,
+  from: string,
+  to: string,
+): Record<string, unknown> {
+  if (from === to) return args;
+  const speaker = SPEAKER.filter((field) => args[field] === from);
+  return { ...args, ...Object.fromEntries(speaker.map((field) => [field, to])) };
+}

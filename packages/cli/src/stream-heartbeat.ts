@@ -6,7 +6,7 @@ export function beatArgs(ctx: Context): HeartbeatWorkerInput {
   const { identity, mode, runner, maxConcurrent, status } = ctx.opts;
   return {
     ...identity,
-    mode,
+    mode: typeof mode === "function" ? mode() : mode,
     runner,
     ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
     status: status?.() ?? "ok",

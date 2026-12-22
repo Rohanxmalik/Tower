@@ -17,10 +17,11 @@ export {
   buildMcpServer,
   buildProxyMcpServer,
   withIdentity,
+  type EditorOptions,
   type McpContext,
   type RemoteCall,
 } from "./mcp.js";
-export { startStdio, connectStdio, startHttp } from "./transport.js";
+export { startHttp } from "./transport.js";
 export type { HttpOptions } from "./transport.js";
 export { readPage } from "./stream.js";
 export type { Audience } from "./store/events.js";

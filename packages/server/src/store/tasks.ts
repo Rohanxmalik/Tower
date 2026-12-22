@@ -607,11 +607,11 @@ export class TaskStore {
    * gets a full lease to come back in. Without this a redeploy would take every task from
    * the people working on it. Those who really left are found out one lease later.
    */
-  allowForOutage(): void {
+  allowForOutage(): boolean {
     const leases = this.db
       .prepare(`SELECT 1 FROM tasks WHERE status = 'accepted' AND leaseUntil > 0 LIMIT 1`)
       .get();
-    if (!leases) return;
+    if (!leases) return false;
     const now = this.now();
     const row = this.db.prepare(`SELECT v FROM kv WHERE k = 'sweep.at'`).get();
     const since = row ? Math.abs(now - Number(row.v)) : Infinity;
@@ -623,6 +623,7 @@ export class TaskStore {
     if (since >= WATCH_NOTE_MS) {
       this.db.prepare(`INSERT OR REPLACE INTO kv (k, v) VALUES ('sweep.at', ?)`).run(String(now));
     }
+    return since > OUTAGE_MS;
   }
 
   private lapsedRows(): (TaskRow & { assigneeSessionId: string })[] {

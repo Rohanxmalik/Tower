@@ -24,6 +24,7 @@ import type {
   ResolveApprovalInput,
   HeartbeatWorkerInput,
 } from "@tower/shared";
+import { CHANNEL_INSTRUCTIONS } from "./channel-instructions.js";
 import { TowerService } from "./service.js";
 
 // One source of truth for the release version — see TOWER_VERSION in @tower/shared.
@@ -123,6 +124,48 @@ export function withIdentity(
   return Object.keys(patch).length ? { ...record, ...patch } : args;
 }
 
+/** For the server that runs next to an editor, one per window. */
+export interface EditorOptions {
+  /** Completes a call before it is made: the window's own name and session. With this the
+   * model needn't give a name, and is better off not making one up. */
+  prepare?: (tool: ToolName, args: unknown) => unknown;
+  /** The model has called a tool, whatever came of it. */
+  called?: (tool: ToolName, args: Record<string, unknown>) => void;
+  /** Be a Claude Code channel, so that Tower can wake the session. */
+  channel?: boolean;
+}
+
+function newServer({ channel }: EditorOptions = {}): McpServer {
+  if (!channel) return new McpServer(SERVER_INFO);
+  return new McpServer(SERVER_INFO, {
+    capabilities: { experimental: { "claude/channel": {} } },
+    instructions: CHANNEL_INSTRUCTIONS,
+  });
+}
+
+/** A tool's input as advertised to the model. */
+function inputFor(name: ToolName, { prepare }: EditorOptions = {}) {
+  const { input } = TOOL_SCHEMAS[name];
+  if (!prepare) return input;
+  const loose = input as unknown as { partial(mask: Record<string, true>): typeof input };
+  return loose.partial({ agentId: true, fromAgentId: true, author: true });
+}
+
+/** Run a tool for the model at the editor. */
+async function runFor<T>(
+  editor: EditorOptions,
+  name: ToolName,
+  args: unknown,
+  run: (args: unknown) => T | Promise<T>,
+): Promise<T> {
+  const complete = editor.prepare ? editor.prepare(name, args) : args;
+  try {
+    return await run(complete);
+  } finally {
+    editor.called?.(name, complete as Record<string, unknown>);
+  }
+}
+
 export type RemoteCall = (tool: string, args: Record<string, unknown>) => Promise<unknown>;
 
 /**
@@ -138,17 +181,18 @@ export type RemoteCall = (tool: string, args: Record<string, unknown>) => Promis
 export function buildProxyMcpServer(
   call: RemoteCall,
   identity: { repoId?: string; projectId?: string },
+  editor: EditorOptions = {},
 ): McpServer {
-  const server = new McpServer(SERVER_INFO);
+  const server = newServer(editor);
   for (const name of Object.keys(TOOL_SCHEMAS) as (keyof typeof TOOL_SCHEMAS)[]) {
-    const { input, output } = TOOL_SCHEMAS[name];
+    const { output } = TOOL_SCHEMAS[name];
+    const inputSchema = inputFor(name, editor);
     server.registerTool(
       name,
-      { description: TOOL_DESCRIPTIONS[name], inputSchema: input, outputSchema: output },
-      async (args: unknown): Promise<CallToolResult> => {
-        const result = await call(
-          name,
-          withIdentity(name, args, identity) as Record<string, unknown>,
+      { description: TOOL_DESCRIPTIONS[name], inputSchema, outputSchema: output },
+      async (given: unknown): Promise<CallToolResult> => {
+        const result = await runFor(editor, name, given, (args) =>
+          call(name, withIdentity(name, args, identity) as Record<string, unknown>),
         );
         // A newer server may say more than the schema advertised to the editor allows,
         // and the editor rejects the whole reply for it. Keep only what we know; a reply
@@ -196,11 +240,14 @@ export interface McpContext {
   legacyOutput?: (tool: ToolName, result: unknown) => unknown;
   /** On a server with a token per person: did the caller use their own? */
   proven?: boolean | undefined;
+  /** Set when this server is the one next to an editor. */
+  editor?: EditorOptions;
 }
 
 /** Build an MCP server exposing Tower's 20 tools, delegating to the given service. */
 export function buildMcpServer(service: TowerService, ctx: McpContext = {}): McpServer {
-  const server = new McpServer(SERVER_INFO);
+  const { editor = {} } = ctx;
+  const server = newServer(editor);
 
   // Each handler receives args already validated by the SDK against the tool's
   // inputSchema, so the cast to the parsed input type is safe.
@@ -228,28 +275,29 @@ export function buildMcpServer(service: TowerService, ctx: McpContext = {}): Mcp
   };
 
   for (const name of Object.keys(TOOL_SCHEMAS) as (keyof typeof TOOL_SCHEMAS)[]) {
-    const { input, output } = TOOL_SCHEMAS[name];
+    const { output } = TOOL_SCHEMAS[name];
+    const answer = (args: unknown): CallToolResult => {
+      const refused = ctx.refuse?.(name, args);
+      if (refused) return { isError: true, content: [{ type: "text", text: refused }] };
+      touchPresence(service, args);
+      const full = handlers[name](args);
+      const result = ctx.redact ? ctx.redact(name, full) : full;
+      // The words come before that cut, so a stripped one still says what happened.
+      const text = summarize(name, result);
+      const structured = ctx.legacyOutput ? ctx.legacyOutput(name, result) : result;
+      return {
+        structuredContent: structured as Record<string, unknown>,
+        content: [{ type: "text", text }],
+      };
+    };
     server.registerTool(
       name,
       {
         description: TOOL_DESCRIPTIONS[name],
-        inputSchema: input,
+        inputSchema: inputFor(name, editor),
         outputSchema: output,
       },
-      (args: unknown): CallToolResult => {
-        const refused = ctx.refuse?.(name, args);
-        if (refused) return { isError: true, content: [{ type: "text", text: refused }] };
-        touchPresence(service, args);
-        const full = handlers[name](args);
-        const result = ctx.redact ? ctx.redact(name, full) : full;
-        // The words come before that cut, so a stripped one still says what happened.
-        const text = summarize(name, result);
-        const structured = ctx.legacyOutput ? ctx.legacyOutput(name, result) : result;
-        return {
-          structuredContent: structured as Record<string, unknown>,
-          content: [{ type: "text", text }],
-        };
-      },
+      (args: unknown) => runFor(editor, name, args, answer),
     );
   }
 

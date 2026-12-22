@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { TowerService, TowerStore, parseMembers, startHttp } from "@tower/server";
-import { lazyRemote } from "./serve.js";
+import { lazyRemote } from "./remote.js";
 
 let server: Server | undefined;
 afterEach(() => new Promise((resolve) => (server ? server.close(resolve) : resolve(undefined))));

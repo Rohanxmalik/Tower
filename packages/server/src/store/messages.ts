@@ -322,11 +322,16 @@ export class MessageStore {
     unreadOnly?: boolean;
     /** Leaves out what was meant for another window of this agent. */
     sessionId?: string | undefined;
+    ids?: string[] | undefined;
   }): Message[] {
     const unreadOnly = filter.unreadOnly ?? true;
     const mine = addressedTo(filter.agentId);
     const clauses = ["fromAgentId != ?", mine.sql, "heldAt IS NULL"];
     const params: SqlValue[] = [filter.agentId, ...mine.params];
+    if (filter.ids) {
+      clauses.push("id IN (SELECT value FROM json_each(?))");
+      params.push(JSON.stringify(filter.ids));
+    }
     if (filter.sessionId) {
       clauses.push("(toSessionId IS NULL OR toSessionId = ?)");
       params.push(filter.sessionId);

@@ -99,6 +99,7 @@ export function runRemote(ctx: Context, remote: RemoteConfig): Source {
   const run = async (): Promise<void> => {
     await heartbeat.beat(); // the server learns that this window is listening
     heartbeat.start();
+    if (ctx.beatOnly) return;
     while (!ctx.closed.aborted) {
       try {
         const outcome = await connect();

@@ -1,5 +1,3 @@
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import express from "express";
 import type { Server } from "node:http";
@@ -52,18 +50,6 @@ class WriteLimiter {
     for (const [ip, e] of this.hits) if (e.resetAt <= now) this.hits.delete(ip);
     if (this.hits.size > MAX_TRACKED_IPS) this.hits.clear();
   }
-}
-
-/** Connect a Tower MCP server to stdio (local single-machine use). */
-export async function startStdio(service: TowerService): Promise<void> {
-  await connectStdio(buildMcpServer(service));
-  startUpkeep(service); // until the editor closes this process
-}
-
-/** Connect an already-built MCP server to stdio — used by the remote proxy. */
-export async function connectStdio(server: McpServer): Promise<void> {
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
 }
 
 export interface HttpOptions extends StreamOptions {
@@ -127,6 +113,14 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
   const forbid = (res: express.Response, why: string): void => {
     res.status(403).json({ error: why });
   };
+
+  // Whose token is this? `tower start` warns when it proves nobody in particular.
+  app.get("/api/whoami", (req, res) => {
+    const caller = authorize(req, res);
+    if (!caller) return;
+    const { person } = caller;
+    res.json({ ...(person ? { person } : {}), members: listed.size > 0 });
+  });
 
   // The live radar board. The page itself carries no data (safe to serve unauthenticated);
   // it polls /api/board with the token the operator enters. The bare domain is what

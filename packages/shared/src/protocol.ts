@@ -486,6 +486,8 @@ export type TaskSize = z.infer<typeof TaskSize>;
 /** Create a delegated task directly (used by the board's mobile send box). */
 export const CreateTaskInput = z.object({
   repo: z.string().min(1),
+  repoId: z.string().optional(),
+  projectId: z.string().optional(),
   body: z.string().min(1),
   fromAgentId: z.string().min(1).default("board"),
   toAgentId: z.string().min(1).default("*"),
@@ -679,6 +681,8 @@ export const FetchMessagesInput = z.object({
   unreadOnly: z.boolean().default(true),
   /** Leaves out what was meant for another window of the same agent. */
   sessionId: actorFields.sessionId,
+  /** Only these. For a client that has shown them already and wants them marked as read. */
+  ids: z.array(z.string()).optional(),
 });
 export type FetchMessagesInput = z.infer<typeof FetchMessagesInput>;
 

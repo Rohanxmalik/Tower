@@ -38,6 +38,13 @@ async function callTool(client: Client, tool: string, args: Record<string, unkno
 
 export type RemoteCall = (tool: string, args: Record<string, unknown>) => Promise<unknown>;
 
+/** Another route of the same server: `/api/stream` next to `/mcp`, whatever comes before. */
+export function siblingUrl(remote: RemoteConfig, path: string): URL {
+  const url = new URL(remote.url);
+  url.pathname = url.pathname.replace(/\/+$/, "").replace(/(\/mcp)?$/, path);
+  return url;
+}
+
 /** Headers for every connection. The version tells the server it can send fields that a
  * 0.12 proxy would choke on; without it they are stripped. */
 export function clientHeaders(cfg: RemoteConfig): Record<string, string> {
@@ -67,6 +74,69 @@ export async function openRemote(cfg: RemoteConfig): Promise<OpenRemote> {
     call: (tool, args) => callTool(client, tool, args),
     version: client.getServerVersion()?.version,
     close: () => client.close(),
+  };
+}
+
+/**
+ * A remote connection that dials on first use and re-dials after a drop.
+ *
+ * The proxy is on the critical path of every session, so it must never take the MCP
+ * server down with it: a laptop that slept, a host that idled, or a redeploy would
+ * otherwise leave every tool throwing for the rest of the day. One retry on a fresh
+ * connection covers the common cases (cold start, dropped socket); a genuine outage
+ * surfaces as a clear tool error rather than a silent no-op.
+ */
+export function lazyRemote(
+  cfg: { url: string; token?: string },
+  log: (line: string) => void = () => {},
+  /** A last change to a call, once it is known what the server understands. */
+  adapt: (args: Record<string, unknown>, version: string | undefined) => Record<string, unknown> = (
+    args,
+  ) => args,
+): { call: RemoteCall; version: () => Promise<string | undefined>; close: () => Promise<void> } {
+  let conn: Promise<OpenRemote> | null = null;
+
+  const connect = (): Promise<OpenRemote> => {
+    conn ??= openRemote(cfg).catch((err: unknown) => {
+      conn = null; // never cache a failure — the next call should dial again
+      throw err;
+    });
+    return conn;
+  };
+
+  const call: RemoteCall = async (tool, args) => {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const open = await connect();
+        return await open.call(tool, adapt(args, open.version));
+      } catch (err) {
+        if (err instanceof ToolRefused) throw err;
+        lastError = err;
+        conn = null; // drop the socket and dial fresh on the retry
+        if (attempt === 0) log(`Tower: reconnecting to ${cfg.url}…`);
+      }
+    }
+    const reason = lastError instanceof Error ? lastError.message : String(lastError);
+    throw new Error(
+      `Tower is unreachable at ${cfg.url} (${reason}). Coordination is NOT enforced for ` +
+        `this call — treat it as unchecked and retry once the server is back.`,
+    );
+  };
+
+  return {
+    call,
+    version: async () => (await connect()).version,
+    close: async () => {
+      const open = conn;
+      conn = null;
+      if (!open) return;
+      try {
+        await (await open).close();
+      } catch {
+        // already gone
+      }
+    },
   };
 }
 

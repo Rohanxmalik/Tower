@@ -1,4 +1,4 @@
-import type { WorkerStatus } from "@tower/shared";
+import type { SessionMode, WorkerStatus } from "@tower/shared";
 import type { TowerService } from "@tower/server";
 import type { Identity } from "./identity.js";
 import type { RemoteConfig } from "./remote.js";
@@ -21,7 +21,8 @@ export interface SubscribeOptions {
   cwd: string;
   /** From identity.ts, with the session id. */
   identity: Identity;
-  mode: "listening" | "worker";
+  /** Asked before every heartbeat, when it can change. */
+  mode: SessionMode | (() => SessionMode);
   runner: string;
   maxConcurrent?: number;
   /** Asked before every heartbeat; a worker says "low" while it cools down. */
@@ -41,11 +42,12 @@ const toStderr = (line: string): void => {
 
 /**
  * Call `onEvent` once for every event meant for this window, in order, until `close()`.
+ * Without it, only say that this window is there, so that it keeps its claims and tasks.
  *
  * Nothing here keeps the process alive between connections: whoever listens does that.
  * `close()` leaves the session on the server; the caller decides whether it has ended.
  */
-export function subscribe(opts: SubscribeOptions, onEvent: OnEvent): { close(): Promise<void> } {
+export function subscribe(opts: SubscribeOptions, onEvent?: OnEvent): { close(): Promise<void> } {
   const closed = new AbortController();
   let silent = false;
   const log = (line: string): void => {
@@ -61,7 +63,8 @@ export function subscribe(opts: SubscribeOptions, onEvent: OnEvent): { close(): 
     timing: { ...DEFAULT_TIMING, ...opts.timing },
     log,
     closed: closed.signal,
-    delivery: createDelivery(onEvent, log, closed.signal),
+    delivery: createDelivery(onEvent ?? (() => {}), log, closed.signal),
+    beatOnly: onEvent === undefined,
   };
   const source = opts.remote ? runRemote(ctx, opts.remote) : runLocal(ctx);
 

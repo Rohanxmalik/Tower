@@ -1,11 +1,10 @@
 import { createParser, type EventSourceMessage } from "eventsource-parser";
-import { clientHeaders, type RemoteConfig } from "./remote.js";
+import { clientHeaders, type RemoteConfig, siblingUrl } from "./remote.js";
 import { errorText, HttpError, linked, type Context } from "./stream-context.js";
 
 /** `/api/stream` beside the `/mcp` address, under the same path prefix. */
 export function streamUrl(ctx: Context, remote: RemoteConfig, poll = false): URL {
-  const url = new URL(remote.url);
-  url.pathname = url.pathname.replace(/\/+$/, "").replace(/(\/mcp)?$/, "/api/stream");
+  const url = siblingUrl(remote, "/api/stream");
   const { agentId, sessionId, repo, repoId, projectId } = ctx.opts.identity;
   const query = { agent: agentId, session: sessionId, repo, repoId, projectId };
   for (const [name, value] of Object.entries(query)) {

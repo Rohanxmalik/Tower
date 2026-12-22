@@ -57,6 +57,7 @@ export function runLocal(ctx: Context): Source {
   void heartbeat.beat().then(() => {
     if (ctx.closed.aborted) return;
     heartbeat.start();
+    if (ctx.beatOnly) return;
     timer = setInterval(() => void look(), ctx.timing.localMs);
     timer.unref();
     return look();

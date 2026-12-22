@@ -29,6 +29,7 @@ import { migrate } from "./migrations.js";
 import type { RepoScope } from "./scope.js";
 import { SessionStore } from "./sessions.js";
 import { OfferStore, type Window } from "./offers.js";
+import { ReminderStore } from "./reminders.js";
 import { ThreadStore } from "./threads.js";
 import { TaskStore, type AcceptResult, type TaskOutcome } from "./tasks.js";
 import { inTransaction, snapshot, transaction } from "./tx.js";
@@ -158,6 +159,7 @@ export class TowerStore {
   /** What the push stream sends, in order. */
   readonly events: EventStore;
   readonly offers: OfferStore;
+  readonly reminders: ReminderStore;
   readonly messages: MessageStore;
   readonly threads: ThreadStore;
   /** The store's clock, for what decides things by how long ago they happened. */
@@ -183,6 +185,7 @@ export class TowerStore {
     this.sessions = new SessionStore(this.db, this.now);
     this.tasks = new TaskStore(this.db, this.now, opts.sessionFirstMs);
     this.offers = new OfferStore(this.db, this.now);
+    this.reminders = new ReminderStore(this.db, this.now);
     this.threads = new ThreadStore(this.db, this.now);
     this.events = new EventStore(this.db, this.now);
     this.messages = new MessageStore(this.db, this.now, this.events, (fn) => this.transaction(fn));

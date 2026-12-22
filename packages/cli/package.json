@@ -44,7 +44,7 @@
     "prepublishOnly": "cd ../.. && npm run build"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.13.0",
+    "@modelcontextprotocol/sdk": "~1.31.0",
     "eventsource-parser": "^3.1.1",
     "express": "^4.21.2",
     "tree-sitter-wasms": "^0.1.12",

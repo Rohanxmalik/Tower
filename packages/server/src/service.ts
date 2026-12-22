@@ -581,7 +581,9 @@ export class TowerService {
   }
 
   fetchMessages(input: FetchMessagesInput): FetchMessagesOutput {
-    this.heardFrom(input.sessionId);
+    // With `ids` it is the window's own client, marking what it has shown. That says nothing
+    // about whether the agent is doing anything.
+    if (!input.ids) this.heardFrom(input.sessionId);
     return { messages: this.store.fetchMessages(input) };
   }
 
@@ -664,6 +666,8 @@ export class TowerService {
     // that only knows the repo string.
     const active = this.store.listClaims({
       repo: input.repo,
+      ...(input.repoId ? { repoId: input.repoId } : {}),
+      ...(input.projectId ? { projectId: input.projectId } : {}),
       ...(input.repoId ? { repoId: input.repoId } : {}),
       ...(input.projectId ? { projectId: input.projectId } : {}),
       status: "active",

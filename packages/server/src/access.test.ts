@@ -401,6 +401,22 @@ describe("the shared token", () => {
   });
 });
 
+describe("who a token belongs to", () => {
+  const whoami = async (token?: string) => {
+    const headers = token ? { authorization: `Bearer ${token}` } : undefined;
+    const res = await fetch(`${base}/api/whoami`, headers ? { headers } : {});
+    return res.status === 200 ? res.json() : res.status;
+  };
+  it("is told to whoever holds it", async () => {
+    expect(await whoami(ALICE)).toEqual({ person: "alice", members: true });
+    expect(await whoami(SHARED)).toEqual({ members: true });
+    expect(await whoami()).toBe(401);
+    await new Promise((resolve) => server.close(resolve));
+    await listen(undefined);
+    expect(await whoami(SHARED)).toEqual({ members: false });
+  });
+});
+
 describe("saying goodbye", () => {
   it("isn't taken for a sign of life", async () => {
     const bob = await as(BOB);

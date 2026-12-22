@@ -1,15 +1,10 @@
 import type { Server } from "node:http";
-import {
-  startStdio,
-  connectStdio,
-  startHttp,
-  buildProxyMcpServer,
-  parseMembers,
-} from "@tower/server";
+import { parseMembers, startHttp } from "@tower/server";
+import { serveEditor } from "./editor.js";
 import { buildService } from "./lib.js";
-import { ToolRefused, openRemote, type OpenRemote, type RemoteCall } from "./remote.js";
 import { repoIdentity } from "./repo-identity.js";
-import type { Ask, Writer } from "./commands.js";
+import type { Ask } from "./send.js";
+import type { Writer } from "./commands.js";
 
 /** `tower serve`: the shared server, the server beside an editor, and the proxy to a hosted one. */
 
@@ -20,6 +15,8 @@ export interface ServeArgs {
   host?: string;
   /** Proxy mode: forward every tool to this hosted Tower, stamping identity on the way. */
   remote?: string;
+  /** Let Tower wake the session of the editor that started this. See editor.ts. */
+  channel?: boolean;
 }
 
 /**
@@ -86,63 +83,6 @@ export interface ServeDeps {
 }
 
 /**
- * A remote connection that dials on first use and re-dials after a drop.
- *
- * The proxy is on the critical path of every session, so it must never take the MCP
- * server down with it: a laptop that slept, a host that idled, or a redeploy would
- * otherwise leave every tool throwing for the rest of the day. One retry on a fresh
- * connection covers the common cases (cold start, dropped socket); a genuine outage
- * surfaces as a clear tool error rather than a silent no-op.
- */
-export function lazyRemote(
-  cfg: { url: string; token?: string },
-  log: Writer = () => {},
-): { call: RemoteCall; close: () => Promise<void> } {
-  let conn: Promise<OpenRemote> | null = null;
-
-  const connect = (): Promise<OpenRemote> => {
-    conn ??= openRemote(cfg).catch((err: unknown) => {
-      conn = null; // never cache a failure — the next call should dial again
-      throw err;
-    });
-    return conn;
-  };
-
-  const call: RemoteCall = async (tool, args) => {
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        return await (await connect()).call(tool, args);
-      } catch (err) {
-        if (err instanceof ToolRefused) throw err;
-        lastError = err;
-        conn = null; // drop the socket and dial fresh on the retry
-        if (attempt === 0) log(`Tower: reconnecting to ${cfg.url}…`);
-      }
-    }
-    const reason = lastError instanceof Error ? lastError.message : String(lastError);
-    throw new Error(
-      `Tower is unreachable at ${cfg.url} (${reason}). Coordination is NOT enforced for ` +
-        `this call — treat it as unchecked and retry once the server is back.`,
-    );
-  };
-
-  return {
-    call,
-    close: async () => {
-      const open = conn;
-      conn = null;
-      if (!open) return;
-      try {
-        await (await open).close();
-      } catch {
-        // already gone
-      }
-    },
-  };
-}
-
-/**
  * Start the coordination server (stdio by default, or HTTP). Returns the HTTP
  * Server when in `--http` mode (so callers/tests can close it); undefined for stdio.
  */
@@ -171,17 +111,13 @@ export async function cmdServe(
           : `  ⚠ no repoId and no projectId — not a git repo. Teammates on a fork will NOT` +
             ` see your claims. Set "projectId: <name>" in .tower/policy.yaml.`,
     );
-    // Connect lazily, and serve stdio first. Dialling the server up front means a cold
+    // It connects lazily, and serves stdio first. Dialling the server up front means a cold
     // host (Render's free tier sleeps and takes ~50s to wake), a stale token or a flaky
     // network kills the process before it ever speaks MCP — the editor then shows a dead
     // server with no Tower tools at all, which is worse than the bug this replaced. The
     // tools are always present; a call that cannot reach the server fails loudly, once.
-    const { call, close } = lazyRemote(token ? { url: proxyUrl, token } : { url: proxyUrl }, log);
-    try {
-      await connectStdio(buildProxyMcpServer(call, identity));
-    } finally {
-      await close();
-    }
+    const remote = token ? { url: proxyUrl, token } : { url: proxyUrl };
+    await serveEditor(cwd, { remote, channel: args.channel ?? false }, { env, log });
     return undefined;
   }
 
@@ -226,6 +162,6 @@ export async function cmdServe(
     return server;
   }
   log("Tower serving over stdio.");
-  await startStdio(buildService(cwd));
+  await serveEditor(cwd, { channel: args.channel ?? false }, { env, log });
   return undefined;
 }

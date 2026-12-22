@@ -252,11 +252,13 @@ export async function run(argv: string[]): Promise<number> {
           token: { type: "string" },
           host: { type: "string" },
           remote: { type: "string" },
+          channel: { type: "boolean" },
         },
         allowPositionals: false,
       });
       await cmdServe(cwd, {
         http: values.http ?? false,
+        channel: values.channel ?? false,
         ...(toNum(values.port) != null ? { port: toNum(values.port)! } : {}),
         ...(values.token ? { token: values.token } : {}),
         ...(values.host ? { host: values.host } : {}),
@@ -341,7 +343,9 @@ export async function run(argv: string[]): Promise<number> {
           ...(partial.replyTo ? { replyTo: partial.replyTo } : {}),
         };
       }
-      await cmdSend(cwd, full);
+      // Both ends: an agent's shell may have one of them.
+      const human = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+      await cmdSend(cwd, full, undefined, undefined, { human });
       return 0;
     }
 

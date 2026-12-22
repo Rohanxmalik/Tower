@@ -252,6 +252,8 @@ export class Delegation {
    * Tower when an editor crashes, so this has to run on a timer: see upkeep.ts.
    */
   sweep(): void {
+    if (this.store.tasks.allowForOutage()) this.store.reminders.startAgain();
+    this.remindQuiet();
     this.reclaim();
     if (this.store.tasks.hasHoldsToRelease()) {
       // They were not even offered it while someone better placed had first call.
@@ -278,6 +280,33 @@ export class Delegation {
   sessionClosed(sessionId: string): void {
     this.store.tasks.endLeases(sessionId);
     this.reclaim();
+  }
+
+  /** Wake windows that hold a task and seem to have forgotten it. */
+  private remindQuiet(): void {
+    const { reminders } = this.store;
+    reminders.giveUp();
+    const due = reminders.due();
+    if (due.length === 0) return;
+    this.store.transaction(() => {
+      for (const { taskId, agentId, sessionId } of due) {
+        const task = this.store.getTask(taskId)!;
+        this.store.sendMessage({
+          origin: "system",
+          ...this.about(task),
+          fromAgentId: "tower",
+          toAgentId: agentId,
+          toSessionId: sessionId,
+          kind: "message",
+          body:
+            `You are holding a task and Tower hasn't heard from you for a while: ${title(task)} ` +
+            `(task_id ${taskId}). Still working on it? Call pending, so that Tower knows, and ` +
+            `carry on. If you can't finish it, call complete_task with success false and say ` +
+            `why. Otherwise somebody else gets it in 20 minutes.`,
+        });
+        reminders.reminded(taskId);
+      }
+    });
   }
 
   private reclaim(): void {

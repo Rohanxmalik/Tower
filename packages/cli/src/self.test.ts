@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { TOOL_SCHEMAS, type ToolName } from "@tower/shared";
-import { asSelf } from "./self.js";
+import { asSelf, renamed } from "./self.js";
 
 const self = { agentId: "bob/claude", sessionId: "s1", legacyId: "Bob Builder" };
 const stamp = (tool: ToolName, args: unknown) =>
@@ -49,5 +49,17 @@ describe("asSelf — a window can only speak as itself", () => {
     expect(stamp("list_tasks", args)).toEqual(args);
     expect(stamp("heartbeat", { claimId: "c1" })).toEqual({ claimId: "c1" });
     expect(asSelf("claim_intent", null, self)).toBeNull();
+  });
+});
+
+describe("renamed", () => {
+  it("changes who is calling, and nobody else", () => {
+    const args = { fromAgentId: "bob/claude", toAgentId: "bob/claude", body: "x" };
+    expect(renamed(args, "bob/claude", "claude-11111111")).toEqual({
+      fromAgentId: "claude-11111111",
+      toAgentId: "bob/claude",
+      body: "x",
+    });
+    expect(renamed(args, "bob/claude", "bob/claude")).toBe(args);
   });
 });

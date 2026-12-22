@@ -12,7 +12,6 @@ import type {
   RecordReadsOutput,
   ListClaimsOutput,
   NextTaskOutput,
-  SendMessageOutput,
 } from "@tower/shared";
 import { renderConflicts, renderClaimsTable } from "./render.js";
 import { repoIdentityFor } from "./repo-identity.js";
@@ -36,13 +35,15 @@ export { localIdentity, personAt, windowId, type Identity } from "./identity.js"
 export { cmdInbox, cmdNudge } from "./mail.js";
 export { closeWindow, cmdPresence, cmdRelease, hookIdentity } from "./presence.js";
 export type { PresenceArgs } from "./presence.js";
-export {
-  cmdServe,
-  lazyRemote,
-  localModeWarning,
-  localServeConflict,
-  resolvePort,
-} from "./serve.js";
+export { cmdServe, localModeWarning, localServeConflict, resolvePort } from "./serve.js";
+export { lazyRemote } from "./remote.js";
+export { cmdSend, gatherSendArgs, type Ask, type SendArgs } from "./send.js";
+/**
+ * Re-exported so existing callers keep working; the implementation now lives in
+ * `@tower/shared` so the CLI, the server and the hooks all normalize identically.
+ * Three copies of this function was how one team ended up in three partitions.
+ */
+export { normalizeRepoUrl } from "@tower/shared";
 export type { ServeArgs, ServeDeps } from "./serve.js";
 
 export type Writer = (line: string) => void;
@@ -701,83 +702,6 @@ export async function cmdStatus(
   const claims = service.listClaims({ status: "active" }).claims;
   out(renderClaimsTable(claims));
   service.store.close();
-}
-
-export interface SendArgs {
-  from: string;
-  to: string;
-  repo: string;
-  body: string;
-  /** Send as a task request instead of a plain message. */
-  task?: boolean;
-  replyTo?: string;
-}
-
-/**
- * Re-exported so existing callers keep working; the implementation now lives in
- * `@tower/shared` so the CLI, the server and the hooks all normalize identically.
- * Three copies of this function was how one team ended up in three partitions.
- */
-export { normalizeRepoUrl } from "@tower/shared";
-
-export type Ask = (question: string) => Promise<string>;
-
-/**
- * Interactive completion for `tower send`: derivable fields (from/repo) come from git,
- * everything else is asked — so the command can be just `tower send`.
- */
-export async function gatherSendArgs(
-  partial: Partial<SendArgs>,
-  ctx: { defaultFrom: string; defaultRepo: string; ask: Ask },
-): Promise<SendArgs> {
-  const required = async (given: string | undefined, question: string): Promise<string> => {
-    if (given) return given;
-    let answer = "";
-    while (!answer) answer = (await ctx.ask(question)).trim();
-    return answer;
-  };
-  const to = await required(partial.to, "To (agent id, or * for everyone): ");
-  const body = await required(partial.body, "Message: ");
-  let task = partial.task;
-  if (task === undefined) {
-    task = /^y(es)?$/i.test((await ctx.ask("Is this a task for them? [y/N]: ")).trim());
-  }
-  return {
-    from: partial.from ?? ctx.defaultFrom,
-    to,
-    repo: partial.repo ?? ctx.defaultRepo,
-    body,
-    task,
-    ...(partial.replyTo ? { replyTo: partial.replyTo } : {}),
-  };
-}
-
-/** Send an async message/task to another agent (the agent channel, from the terminal). */
-export async function cmdSend(
-  cwd: string,
-  args: SendArgs,
-  out: Writer = stdout,
-  build?: BuildOptions,
-): Promise<void> {
-  const input = {
-    fromAgentId: args.from,
-    toAgentId: args.to,
-    repo: args.repo,
-    ...repoIdentityFor(cwd, args.repo),
-    body: args.body,
-    kind: (args.task ? "task" : "message") as "task" | "message",
-    ...(args.replyTo ? { replyTo: args.replyTo } : {}),
-  };
-  const remote = remoteConfig();
-  const { id } = remote
-    ? ((await withRemote(remote, (call) => call("send_message", input))) as SendMessageOutput)
-    : (() => {
-        const service = buildService(cwd, build);
-        const r = service.sendMessage(input);
-        service.store.close();
-        return r;
-      })();
-  out(`📨 Sent ${args.task ? "task" : "message"} ${id.slice(0, 8)} → ${args.to}`);
 }
 
 /** Poll the active-claims table until interrupted. */

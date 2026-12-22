@@ -24,7 +24,8 @@ import { buildMcpServer } from "./mcp.js";
 import { compatOutput } from "./compat.js";
 import { createStreamHub, type StreamOptions } from "./stream.js";
 import { BOARD_HTML, BOARD_SW_JS } from "./board.js";
-import { ensureVapidKeys, sendApprovalPush, sendTaskDonePush } from "./push.js";
+import { registerPeopleRoutes } from "./people-routes.js";
+import { ensureVapidKeys, sendApprovalPush, sendNeedsHumanPush, sendTaskDonePush } from "./push.js";
 import { TowerService } from "./service.js";
 import { startUpkeep } from "./upkeep.js";
 
@@ -105,6 +106,9 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
   service.onTaskCompleted = (task) => {
     void sendTaskDonePush(service.store, vapidKeys, task);
   };
+  service.onThreadPaused = (thread) => {
+    void sendNeedsHumanPush(service.store, vapidKeys, thread);
+  };
 
   const clientIp = (req: express.Request): string =>
     req.ip ?? req.socket.remoteAddress ?? "unknown";
@@ -182,6 +186,8 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
     res.json(service.createTask({ ...parsed.data, fromAgentId }));
   });
 
+  registerPeopleRoutes(app, service, { authorize, limitWrites, accessFor });
+
   // Pin a team rule (or any decision) from the board — tagged "rule" entries are
   // prepended to every delegated task prompt by the workers.
   app.post("/api/decision", (req, res) => {
@@ -238,6 +244,7 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
     const version = req.header("x-tower-client");
     const access = accessFor(caller);
     const server = buildMcpServer(service, {
+      proven: access.proven(),
       refuse: (tool, args) => access.useTool(tool, args),
       redact: (tool, result) =>
         tool === "list_claims"

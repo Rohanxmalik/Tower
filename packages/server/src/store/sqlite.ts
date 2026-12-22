@@ -14,20 +14,19 @@ import type {
   Severity,
   Decision,
   DelegatedTask,
-  EventType,
   TowerEvent,
   ListClaimsInput,
   GetDecisionsInput,
   Message,
-  MessageKind,
   SymbolRef,
   Worker,
 } from "@tower/shared";
 import { normalizeRepoUrl, resolveRepoKey } from "@tower/shared";
 import { releaseNotice, type ReleaseKind } from "../engine/notices.js";
 import { EventStore, type Audience, type Batch } from "./events.js";
+import { MessageStore } from "./messages.js";
 import { migrate } from "./migrations.js";
-import { addressedTo, repoFilter, type RepoScope, type SqlValue } from "./scope.js";
+import type { RepoScope } from "./scope.js";
 import { SessionStore } from "./sessions.js";
 import { OfferStore, type Window } from "./offers.js";
 import { TaskStore, type AcceptResult, type TaskOutcome } from "./tasks.js";
@@ -103,55 +102,6 @@ interface ClaimRow {
   label: string | null;
 }
 
-// NOTE: the legacy `messages.readAt` column still exists in the schema for
-// compatibility with old DB files, but read state now lives in `message_reads`
-// (per-agent), so the column is neither read nor written anymore.
-interface MessageRow {
-  id: string;
-  repo: string;
-  fromAgentId: string;
-  toAgentId: string;
-  kind: string;
-  body: string;
-  replyTo: string | null;
-  createdAt: number;
-  expectsReply: number | null;
-}
-
-function rowToMessage(r: MessageRow): Message {
-  return {
-    id: r.id,
-    repo: r.repo,
-    fromAgentId: r.fromAgentId,
-    toAgentId: r.toAgentId,
-    kind: r.kind as MessageKind,
-    body: r.body,
-    ...(r.replyTo != null ? { replyTo: r.replyTo } : {}),
-    createdAt: r.createdAt,
-    ...(r.expectsReply != null ? { expectsReply: r.expectsReply === 1 } : {}),
-  };
-}
-
-/** What a message looks like on the stream. A task is offered through its own event. */
-function messageEvent(
-  m: Message,
-  type: EventType = m.kind === "task_update" ? "task_update" : "message",
-): TowerEvent {
-  return {
-    key: m.id,
-    type,
-    from: m.fromAgentId,
-    to: m.toAgentId,
-    repo: m.repo,
-    body: m.body,
-    createdAt: m.createdAt,
-    messageId: m.id,
-    ...(m.replyTo ? { replyTo: m.replyTo } : {}),
-    ...(m.kind === "task_update" && m.replyTo ? { taskId: m.replyTo } : {}),
-    ...(m.expectsReply !== undefined ? { expectsReply: m.expectsReply } : {}),
-  };
-}
-
 interface DecisionRow {
   id: string;
   title: string;
@@ -207,6 +157,7 @@ export class TowerStore {
   /** What the push stream sends, in order. */
   readonly events: EventStore;
   readonly offers: OfferStore;
+  readonly messages: MessageStore;
   /** The newest rows {@link adoptForeign} has looked at. */
   private adopted: Adopted;
   private readonly db: DatabaseSyncType;
@@ -230,6 +181,7 @@ export class TowerStore {
     this.tasks = new TaskStore(this.db, this.now, opts.sessionFirstMs);
     this.offers = new OfferStore(this.db, this.now);
     this.events = new EventStore(this.db, this.now);
+    this.messages = new MessageStore(this.db, this.now, this.events, (fn) => this.transaction(fn));
     this.adopted = this.readAdopted() ?? this.saveAdopted(this.newestRows());
   }
 
@@ -508,161 +460,23 @@ export class TowerStore {
     return rows.map(rowToClaim);
   }
 
-  // -- messages (agent inbox) -------------------------------------------------
+  // -- messages (agent inbox): kept in messages.ts ------------------------------
 
-  sendMessage(input: {
-    fromAgentId: string;
-    toAgentId: string;
-    repo: string;
-    repoId?: string;
-    projectId?: string;
-    /** Store-internal: file the message under this partition as-is. Not reachable from
-     * the wire — `SendMessageInput` has no such field and zod strips unknown keys. */
-    repoKey?: string;
-    /** Store-internal too: only this window of the agent should get it. */
-    toSessionId?: string;
-    /** The window that sent it, which doesn't need telling. */
-    sessionId?: string | undefined;
-    /** How the stream announces it, when that isn't simply what kind it is. */
-    eventType?: EventType;
-    kind: MessageKind;
-    body: string;
-    replyTo?: string;
-    expectsReply?: boolean | undefined;
-  }): Message {
-    const msg: Message = {
-      id: randomUUID(),
-      repo: input.repo,
-      fromAgentId: input.fromAgentId,
-      toAgentId: input.toAgentId,
-      kind: input.kind,
-      body: input.body,
-      ...(input.replyTo ? { replyTo: input.replyTo } : {}),
-      createdAt: this.now(),
-      ...(input.expectsReply !== undefined ? { expectsReply: input.expectsReply } : {}),
-    };
-    const repoKey = input.repoKey ?? resolveRepoKey(input.repoId, input.repo, input.projectId);
-    return this.transaction(() => {
-      this.db
-        .prepare(
-          `INSERT INTO messages (id,repo,repoKey,fromAgentId,fromSessionId,toAgentId,toSessionId,kind,body,replyTo,createdAt,expectsReply)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-        )
-        .run(
-          msg.id,
-          msg.repo,
-          repoKey,
-          msg.fromAgentId,
-          input.sessionId ?? null,
-          msg.toAgentId,
-          input.toSessionId ?? null,
-          msg.kind,
-          msg.body,
-          msg.replyTo ?? null,
-          msg.createdAt,
-          msg.expectsReply === undefined ? null : Number(msg.expectsReply),
-        );
-      // A task is announced once it exists as one: see offerTask.
-      if (msg.kind !== "task") {
-        this.events.append({
-          event: messageEvent(msg, input.eventType),
-          repoKey,
-          refId: msg.id,
-          toSessionId: input.toSessionId,
-          fromSessionId: input.sessionId,
-        });
-      }
-      return msg;
-    });
+  sendMessage(input: Parameters<MessageStore["send"]>[0]): Message {
+    return this.messages.send(input);
   }
 
-  /**
-   * Unread messages addressed to the agent (directly or broadcast), excluding their own.
-   * Read state is per-agent (message_reads), so a broadcast stays unread for each
-   * teammate until they fetch it themselves.
-   */
   unreadCount(agentId: string, scope?: RepoScope, sessionId?: string): number {
-    const repo = scope ? repoFilter(scope) : { sql: "1", params: [] };
-    const mine = addressedTo(agentId, "m.toAgentId");
-    const row = this.db
-      .prepare(
-        `SELECT COUNT(*) AS n FROM messages m
-         WHERE m.fromAgentId != ? AND ${mine.sql}
-           AND (m.toSessionId IS NULL OR ? IS NULL OR m.toSessionId = ?)
-           AND NOT EXISTS (
-             SELECT 1 FROM message_reads r WHERE r.messageId = m.id AND r.agentId = ?
-           )
-           AND ${repo.sql}`,
-      )
-      .get(
-        agentId,
-        ...mine.params,
-        sessionId ?? null,
-        sessionId ?? null,
-        agentId,
-        ...repo.params,
-      ) as unknown as { n: number };
-    return Number(row.n);
+    return this.messages.unreadCount(agentId, scope, sessionId);
   }
 
-  /**
-   * The agent's inbox. `unreadOnly` (default) also marks the fetched messages read —
-   * for this agent only, via a message_reads receipt — so a broadcast ("*") remains
-   * unread for every other teammate until they fetch it too.
-   */
-  fetchMessages(filter: {
-    agentId: string;
-    repo?: string;
-    repoId?: string;
-    projectId?: string;
-    unreadOnly?: boolean;
-    /** Leaves out what was meant for another window of this agent. */
-    sessionId?: string | undefined;
-  }): Message[] {
-    const unreadOnly = filter.unreadOnly ?? true;
-    const mine = addressedTo(filter.agentId);
-    const clauses = ["fromAgentId != ?", mine.sql];
-    const params: SqlValue[] = [filter.agentId, ...mine.params];
-    if (filter.sessionId) {
-      clauses.push("(toSessionId IS NULL OR toSessionId = ?)");
-      params.push(filter.sessionId);
-    }
-    if (unreadOnly) {
-      clauses.push(
-        `NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.messageId = messages.id AND r.agentId = ?)`,
-      );
-      params.push(filter.agentId);
-    }
-    if (filter.repo) {
-      const repo = repoFilter({ ...filter, repo: filter.repo });
-      clauses.push(repo.sql);
-      params.push(...repo.params);
-    }
-    const rows = this.db
-      .prepare(`SELECT * FROM messages WHERE ${clauses.join(" AND ")} ORDER BY createdAt ASC`)
-      .all(...params) as unknown as MessageRow[];
-    const messages = rows.map(rowToMessage);
-    if (unreadOnly && messages.length) {
-      const readAt = this.now();
-      const mark = this.db.prepare(
-        `INSERT OR IGNORE INTO message_reads (messageId, agentId, readAt) VALUES (?,?,?)`,
-      );
-      for (const m of messages) mark.run(m.id, filter.agentId, readAt);
-    }
-    return messages;
+  fetchMessages(filter: Parameters<MessageStore["fetch"]>[0]): Message[] {
+    return this.messages.fetch(filter);
   }
 
   /** Recent messages across all agents, newest first — the board's comms feed. */
-  listMessages(
-    filter: { repo?: string; repoId?: string; projectId?: string; limit?: number } = {},
-  ): Message[] {
-    const repo = filter.repo ? repoFilter({ ...filter, repo: filter.repo }) : undefined;
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM messages ${repo ? `WHERE ${repo.sql}` : ""} ORDER BY createdAt DESC LIMIT ?`,
-      )
-      .all(...(repo?.params ?? []), filter.limit ?? 50) as unknown as MessageRow[];
-    return rows.map(rowToMessage);
+  listMessages(filter?: Parameters<MessageStore["list"]>[0]): Message[] {
+    return this.messages.list(filter);
   }
 
   // -- delegated tasks: the rules are in tasks.ts --------------------------------
@@ -762,24 +576,19 @@ export class TowerStore {
   adoptForeign(): void {
     const top = this.newestRows();
     if (top.messages === this.adopted.messages && top.tasks === this.adopted.tasks) return;
-    const orphans = (table: "messages" | "tasks", from: number, extra: string) =>
+    const orphans = (from: number) =>
       this.db
         .prepare(
-          `SELECT * FROM ${table} WHERE rowid > ? AND ${extra}
-             AND NOT EXISTS (SELECT 1 FROM events WHERE refId = ${table}.id) ORDER BY rowid`,
+          `SELECT id FROM tasks WHERE rowid > ? AND status = 'open'
+             AND NOT EXISTS (SELECT 1 FROM events WHERE refId = tasks.id) ORDER BY rowid`,
         )
         .all(from);
     this.adopted = this.transaction(() => {
       // Read again under the lock: another server on this file may have been here already.
       const { messages, tasks } = this.readAdopted() ?? this.adopted;
       const now = this.newestRows();
-      const mail = orphans("messages", Math.min(messages, now.messages), "kind <> 'task'");
-      for (const row of mail as unknown as (MessageRow & { repoKey: string | null })[]) {
-        const msg = rowToMessage(row);
-        const repoKey = row.repoKey ?? normalizeRepoUrl(row.repo);
-        this.events.append({ event: messageEvent(msg), repoKey, refId: msg.id });
-      }
-      const work = orphans("tasks", Math.min(tasks, now.tasks), "status = 'open'");
+      this.messages.adopt(Math.min(messages, now.messages));
+      const work = orphans(Math.min(tasks, now.tasks));
       for (const row of work) this.offerTask(String(row.id));
       return this.saveAdopted(now);
     });
@@ -807,30 +616,7 @@ export class TowerStore {
   /** For an agent that just arrived: its unread mail, and the tasks it could take. Marks
    * nothing read, because sending is not the same as being heard. */
   waitingFor(to: Audience): TowerEvent[] {
-    const repo = repoFilter(to);
-    const mine = addressedTo(to.agentId);
     const session = to.sessionId ?? null;
-    const mail = this.db
-      .prepare(
-        `SELECT messages.*, (SELECT type FROM events WHERE refId = messages.id LIMIT 1) AS eventType
-         FROM messages
-         WHERE kind != 'task' AND ${mine.sql} AND ${repo.sql}
-           AND NOT (fromAgentId = ? AND (fromSessionId IS NULL OR ? IS NULL OR fromSessionId = ?))
-           AND (toSessionId IS NULL OR ? IS NULL OR toSessionId = ?)
-           AND NOT EXISTS (
-             SELECT 1 FROM message_reads r WHERE r.messageId = messages.id AND r.agentId = ?)
-         ORDER BY createdAt, rowid`,
-      )
-      .all(
-        ...mine.params,
-        ...repo.params,
-        to.agentId,
-        session,
-        session,
-        session,
-        session,
-        to.agentId,
-      ) as unknown as (MessageRow & { eventType: EventType | null })[];
     const offers = this.tasks.openTo(to, to);
     if (session !== null) {
       const window = { agentId: to.agentId, sessionId: session };
@@ -839,10 +625,7 @@ export class TowerStore {
         if (offeredAt !== undefined) this.offers.told(taskId!, window, offeredAt);
       }
     }
-    return [
-      ...mail.map((m) => messageEvent(rowToMessage(m), m.eventType ?? undefined)),
-      ...offers,
-    ].sort((a, b) => a.createdAt - b.createdAt);
+    return [...this.messages.waiting(to), ...offers].sort((a, b) => a.createdAt - b.createdAt);
   }
 
   // -- worker presence ------------------------------------------------------

@@ -3,7 +3,7 @@ import { normalizeRepoUrl, parseAddress } from "@tower/shared";
 import { transaction } from "./tx.js";
 
 /** Raise this with every change to the DDL or the steps below, or existing files skip it. */
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS claims (
@@ -152,6 +152,7 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db);
     rebuildWaiters(db);
     backfillRepoKeys(db);
+    removeLogins(db);
     backfillThreads(db);
     backfillMembers(db);
     db.exec(LATE_INDEXES);
@@ -257,6 +258,36 @@ function backfillRepoKeys(db: DatabaseSync): void {
     if (rows.length === 0) continue;
     const update = db.prepare(`UPDATE ${table} SET repoKey = ? WHERE rowid = ?`);
     for (const row of rows) update.run(normalizeRepoUrl(row.repo), row.rid);
+  }
+}
+
+/** 0.12 stored clone addresses as they came, with the password or token some of them carry,
+ * and showed them on the board. */
+function removeLogins(db: DatabaseSync): void {
+  db.exec("PRAGMA secure_delete = ON"); // or they stay readable in the file's free space
+  const tables = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all();
+  for (const table of tables.map((t) => String(t.name))) {
+    const columns = columnsOf(db, table);
+    if (!columns.includes("repo")) continue;
+    const found = db
+      .prepare(`SELECT DISTINCT repo FROM ${table} WHERE repo LIKE '%://%@%'`)
+      .all() as unknown as { repo: string }[];
+    for (const { repo } of found) {
+      const name = normalizeRepoUrl(repo);
+      if (columns.includes("repoKey")) {
+        // How 0.12 made a key of it.
+        const old = repo
+          .replace(/^https?:\/\//, "")
+          .replace(/\.git$/, "")
+          .toLowerCase();
+        db.prepare(`UPDATE ${table} SET repoKey = ? WHERE repo = ? AND repoKey = ?`).run(
+          name,
+          repo,
+          old,
+        );
+      }
+      db.prepare(`UPDATE ${table} SET repo = ? WHERE repo = ?`).run(name, repo);
+    }
   }
 }
 

@@ -8,6 +8,18 @@ import {
 } from "./repo.js";
 
 describe("normalizeRepoUrl", () => {
+  it("leaves out login details, which some clone addresses carry", () => {
+    for (const url of [
+      "https://alice:ghp_secret@github.com/Acme/App.git",
+      "https://ghp_secret@github.com/acme/app",
+      "HTTPS://alice:p@ss@github.com/acme/app",
+      "ssh://alice@github.com/acme/app.git",
+    ]) {
+      expect(normalizeRepoUrl(url), url).toBe("github.com/acme/app");
+    }
+    expect(normalizeRepoUrl("me@home")).toBe("me@home"); // a folder's name
+  });
+
   it("collapses every spelling of one remote to a single id", () => {
     // T3 — the field failure: one team split into isolated groups by URL spelling.
     const expected = "github.com/acme/app";

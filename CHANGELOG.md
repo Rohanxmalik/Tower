@@ -63,6 +63,10 @@ Still 20 tools. 0.12 clients and databases keep working.
   the sender is told.
 - **Tasks sent to a person by name never matched their session**, because the hooks called
   themselves `claude-<session>`.
+- **A login in a clone's address was shown to the team.** With a remote such as
+  `https://alice:ghp_…@github.com/…`, that password or token was stored and stood on the board.
+  It is left out now, and taken out of an existing database. If your remote looks like that,
+  make a new token.
 - Tasks created from the board lost their repository id, unread counts mixed repositories, and
   a shortened message id wasn't found.
 - `tower work` could commit onto the branch you had checked out if it couldn't create its own,

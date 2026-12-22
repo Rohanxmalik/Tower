@@ -21,6 +21,10 @@
  *   `repoId`, and the human-readable label on the board either way.
  */
 
+/** Clone addresses may carry a password or a token: `https://alice:ghp_…@github.com/…`. */
+export const withoutLogin = (url: string): string =>
+  url.replace(/^((?:https?|ssh|git):\/\/)[^/]*@/i, "$1");
+
 /**
  * Normalize a git remote URL to a stable `host/owner/repo` id.
  *
@@ -31,10 +35,9 @@
  * ```
  */
 export function normalizeRepoUrl(url: string): string {
-  return url
+  return withoutLogin(url)
     .replace(/^git@([^:]+):/, "$1/")
-    .replace(/^ssh:\/\/git@/, "")
-    .replace(/^https?:\/\//, "")
+    .replace(/^(?:https?|ssh|git):\/\//i, "")
     .replace(/\.git$/, "")
     .replace(/\/+$/, "")
     .toLowerCase();

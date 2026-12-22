@@ -40,7 +40,11 @@ function checkoutRoot(cwd) {
  * fork and its upstream share one coordination space. `repo` stays as the readable label.
  */
 export function repoContext(cwd) {
-  const origin = git("git config --get remote.origin.url", cwd);
+  // Without the login some clone addresses carry: the team sees this name on the board.
+  const origin = git("git config --get remote.origin.url", cwd).replace(
+    /^((?:https?|ssh|git):\/\/)[^/]*@/i,
+    "$1",
+  );
   const repo = origin || basename(checkoutRoot(cwd));
   const roots = git("git rev-list --max-parents=0 HEAD", cwd)
     .split("\n")

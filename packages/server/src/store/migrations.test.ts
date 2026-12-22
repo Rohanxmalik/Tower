@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -6,6 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { TowerService } from "../service.js";
+import { SCHEMA_VERSION } from "./migrations.js";
 import { TowerStore } from "./sqlite.js";
 
 const { DatabaseSync } = createRequire(import.meta.url)(
@@ -64,6 +66,50 @@ describe("a real 0.12.1 database file upgrades in place", () => {
     expect(
       raw("SELECT COUNT(*) AS n FROM messages WHERE replyTo IS NULL AND threadId IS NOT id")[0]!.n,
     ).toBe(0);
+  });
+
+  it("takes login details out of repository addresses", () => {
+    const db = new DatabaseSync(path);
+    const secret = "https://alice:ghp_secret@github.com/Acme/App.git";
+    const old = "alice:ghp_secret@github.com/acme/app"; // what 0.12 made of it
+    db.exec(`UPDATE messages SET repo = '${secret}', repoKey = '${old}';
+             UPDATE claims SET repo = '${secret}', repoKey = '${"a".repeat(40)}';`);
+    db.close();
+    open().close();
+    expect(raw("SELECT DISTINCT repo, repoKey FROM messages")).toEqual([
+      { repo: "github.com/acme/app", repoKey: "github.com/acme/app" },
+    ]);
+    expect(raw("SELECT DISTINCT repo, repoKey FROM claims")).toEqual([
+      { repo: "github.com/acme/app", repoKey: "a".repeat(40) },
+    ]);
+    expect(readFileSync(path).includes("ghp_secret")).toBe(false);
+  });
+
+  it("adds what an earlier build of the same version didn't have", () => {
+    open().close();
+    const db = new DatabaseSync(path);
+    for (const column of ["steppedInBy", "steppedInAt", "tooMuchBy"])
+      db.exec(`ALTER TABLE threads DROP COLUMN ${column}`);
+    db.exec("PRAGMA user_version = 8");
+    db.close();
+    const store = open();
+    new TowerService({ store }).boardSnapshot();
+    store.close();
+    expect(raw("PRAGMA table_info(threads)").map((c) => c.name)).toContain("tooMuchBy");
+  });
+
+  it("has a new version number whenever the tables change", () => {
+    const store = new TowerStore({ path: join(dir, "new.db") });
+    store.close();
+    const db = new DatabaseSync(join(dir, "new.db"));
+    const tables = db.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name");
+    const shape = createHash("sha256").update(JSON.stringify(tables.all())).digest("hex");
+    db.close();
+    // Different? Then raise SCHEMA_VERSION, or files that exist never get the change.
+    expect({ version: SCHEMA_VERSION, shape: shape.slice(0, 12) }).toEqual({
+      version: 9,
+      shape: "9599ec8123b7",
+    });
   });
 
   it("keeps people who already ran an agent here as members", () => {

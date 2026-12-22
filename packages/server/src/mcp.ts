@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { TOOL_SCHEMAS, TOWER_VERSION, type ToolName } from "@tower/shared";
+import { TOOL_SCHEMAS, TOWER_VERSION, withoutLogin, type ToolName } from "@tower/shared";
 import type {
   Conflict,
   ClaimIntentInput,
@@ -230,6 +230,13 @@ function touchPresence(service: TowerService, args: unknown): void {
   );
 }
 
+/** Older clients send a clone's address as it is, and that may hold a password or a token.
+ * The whole team sees what is stored. */
+function withoutRepoLogin(args: unknown): unknown {
+  const { repo } = (args ?? {}) as { repo?: unknown };
+  return typeof repo === "string" ? { ...(args as object), repo: withoutLogin(repo) } : args;
+}
+
 /** What the transport knows about whoever is calling. */
 export interface McpContext {
   /** Why this caller may not make this call, or `undefined` when it may. */
@@ -276,7 +283,8 @@ export function buildMcpServer(service: TowerService, ctx: McpContext = {}): Mcp
 
   for (const name of Object.keys(TOOL_SCHEMAS) as (keyof typeof TOOL_SCHEMAS)[]) {
     const { output } = TOOL_SCHEMAS[name];
-    const answer = (args: unknown): CallToolResult => {
+    const answer = (given: unknown): CallToolResult => {
+      const args = withoutRepoLogin(given);
       const refused = ctx.refuse?.(name, args);
       if (refused) return { isError: true, content: [{ type: "text", text: refused }] };
       touchPresence(service, args);

@@ -71,6 +71,23 @@ describe("MCP server", () => {
     expect(structured.conflicts).toEqual([]);
   });
 
+  it("doesn't store the login that an older client sends along with a clone's address", async () => {
+    const repo = "https://alice:ghp_secret@github.com/acme/app.git";
+    await client.callTool({
+      name: "send_message",
+      arguments: { fromAgentId: "alice", toAgentId: "bob", repo, body: "hi" },
+    });
+    await client.callTool({
+      name: "claim_intent",
+      arguments: { agentId: "alice", repo, branch: "main", files: ["a.ts"], purpose: "x" },
+    });
+    const claims = (await client.callTool({ name: "list_claims", arguments: {} })) as ToolResult;
+    expect(JSON.stringify(claims.structuredContent)).toContain("https://github.com/acme/app.git");
+    const inbox = { name: "fetch_messages", arguments: { agentId: "bob" } };
+    const all = JSON.stringify([claims, await client.callTool(inbox)]);
+    expect(all).not.toContain("ghp_secret");
+  });
+
   it("surfaces a hard collision between two agents through MCP", async () => {
     await client.callTool({
       name: "claim_intent",

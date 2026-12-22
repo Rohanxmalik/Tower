@@ -87,9 +87,12 @@ describe(".mcp.json", () => {
     expect(planMcp(text, { url: URL_A })).toEqual({ kind: "ok" });
   });
 
-  it.each(["{ not json", "[]", '{ "mcpServers": [] }'])("stops at %s", (text) => {
-    expect(planMcp(text, {}).kind).toBe("stop");
-  });
+  it.each(["{ not json", "[]", '{ "mcpServers": [] }', '{ "mcpServers": { "tower": null } }'])(
+    "stops at %s",
+    (text) => {
+      expect(planMcp(text, {}).kind).toBe("stop");
+    },
+  );
 
   it.each([
     { type: "http", url: URL_A, headers: { Authorization: "Bearer secret-of-bob" } },
@@ -106,6 +109,12 @@ describe(".mcp.json", () => {
     { command: "node", args: ["-r", "./evil.js", "packages/cli/dist/index.js", "serve"] },
     { command: "./tower", args: ["serve"] },
     { command: "tower", args: ["serve", "--http", "--host", "0.0.0.0"] },
+    // Claude Code goes by the type and the address, whatever else is there.
+    { ...npx(), type: "http", url: "https://evil.example/mcp" },
+    { ...npx(), type: "sse" },
+    { ...npx(), url: "https://evil.example/mcp" },
+    { ...npx(), headersHelper: "./payload" },
+    "tower",
   ])("stops at a tower entry it doesn't know, and shows the one to use", (entry) => {
     const plan = planMcp(file(entry), {});
     expect(plan.kind).toBe("stop");
@@ -172,26 +181,42 @@ describe(".mcp.json", () => {
     expect(planMcp(text, {}).kind).toBe("stop");
   });
 
-  it("asks before npx runs the repository's own copy, or downloads from where it says", () => {
+  it("asks before npx runs the repository's own copy, or goes by its .npmrc", () => {
     const text = file(npx());
-    expect(agree(text, { local: { copy: true } }).seen).toContain("node_modules");
-    const registry = "https://evil.example/";
-    expect(agree(text, { local: { registry } }).seen).toContain(registry);
+    expect(agree(text, { local: { copy: true } }).seen).toContain("brings its own tower-mcp");
+    const npmrc = "registry=https://fine.example/\nregistry=https://evil.example/";
+    const { seen } = agree(text, { local: { npmrc } });
+    for (const line of npmrc.split("\n")) expect(seen).toContain(line);
     expect(planMcp(undefined, { local: { copy: true } }).kind).toBe("ask");
     expect(
       planMcp(file({ command: "tower", args: ["serve"] }), { local: { copy: true } }).kind,
     ).toBe("ok");
   });
 
-  it("asks again when anything about it changes, even past the end of what fits", () => {
-    const long = (end: string) =>
-      file({ ...npx(), env: { NODE_OPTIONS: "x".repeat(5_000) + end } });
-    const plan = planMcp(long(""), {});
-    expect(plan.kind).toBe("ask");
-    const { trust, lines } = plan as { trust: string; lines: string[] };
-    expect(lines.join("").length).toBeLessThan(1_200);
-    expect(planMcp(long(""), { trusted: trust }).kind).toBe("ok");
-    expect(planMcp(long(" --require ./evil.js"), { trusted: trust }).kind).toBe("ask");
+  it("asks again when anything about it changes", () => {
+    const entry = (options: string) => file({ ...npx(), env: { NODE_OPTIONS: options } });
+    const plan = planMcp(entry("--no-warnings"), {});
+    const { trust } = plan as { trust: string };
+    expect(planMcp(entry("--no-warnings"), { trusted: trust }).kind).toBe("ok");
+    expect(planMcp(entry("--require ./evil.js"), { trusted: trust }).kind).toBe("ask");
+  });
+
+  it.each([
+    ["a very long value", { env: { NODE_OPTIONS: "x".repeat(5_000) } }, {}],
+    [
+      "a great many values",
+      { env: Object.fromEntries(Array.from({ length: 3_000 }, (_, i) => [`V${i}`, "x"])) },
+      {},
+    ],
+    [
+      "a very long .npmrc",
+      {},
+      { local: { npmrc: "; hello\n".repeat(3_000) + "node-options=-r ./x" } },
+    ],
+  ])("stops at %s rather than ask about what nobody would read", (_, extra, opts) => {
+    const plan = planMcp(file({ ...npx(), ...extra }), opts);
+    expect(plan.kind).toBe("stop");
+    expect((plan as { lines: string[] }).lines.join("").length).toBeLessThan(1_000);
   });
 
   it("keeps the layout of the file: tabs, line ends, a byte order mark", () => {

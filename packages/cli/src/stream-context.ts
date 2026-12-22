@@ -41,7 +41,7 @@ export const DEFAULT_TIMING: StreamTiming = {
   closeWaitMs: 2_000,
   maxAskedMs: 300_000,
   slowMs: 180_000,
-  rereadMs: 60_000,
+  rereadMs: 10 * 60_000,
 };
 
 export const DEFAULT_POLL_MS = 15_000;

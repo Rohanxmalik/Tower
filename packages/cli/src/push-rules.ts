@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { git } from "./programs.js";
 import { writeWhole } from "./user-config.js";
@@ -26,16 +26,21 @@ export function protectedBranches(root: string): { branches: string[]; guessed: 
   };
 }
 
+const FLAGS = ["-q", "--quiet", "-v", "--verbose", "-u", "--set-upstream"].concat(
+  ...["--no-verify", "--follow-tags", "--porcelain", "--progress"],
+);
+
 /** Pushes that don't say which branch: git decides, and it may be a protected one. */
 const UNNAMED = [
   "",
-  ...["origin", "upstream", "-q", "--quiet", "-u", "--no-verify", "--follow-tags"].map(
-    (w) => ` ${w}`,
-  ),
+  ...["origin", "upstream", ...FLAGS].map((word) => ` ${word}`),
+  ...FLAGS.map((flag) => ` origin ${flag}`),
   " * origin",
   " * upstream",
   " * HEAD",
   " * HEAD *",
+  " * @",
+  " * @ *",
   // Only the shell knows what will stand here.
   " *$*",
   " *`*",
@@ -72,12 +77,20 @@ export function pushDenials(branches: string[]): string[] {
   );
 }
 
+function contentOf(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
 /** Returns the path of a settings file with the rules for these branches. */
 export function writePushRules(home: string, branches: string[]): string {
   const text = JSON.stringify({ permissions: { deny: pushDenials(branches) } }, null, 2) + "\n";
   // Named by what it says, so windows on different repositories don't undo each other's.
   const name = createHash("sha256").update(text).digest("hex").slice(0, 12);
   const path = join(home, ".tower", "claude", `push-rules-${name}.json`);
-  if (!existsSync(path)) writeWhole(path, text);
+  if (contentOf(path) !== text) writeWhole(path, text);
   return path;
 }

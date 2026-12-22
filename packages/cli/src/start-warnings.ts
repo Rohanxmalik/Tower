@@ -38,6 +38,7 @@ function read<T extends z.ZodTypeAny>(path: string, schema: T): z.infer<T> | und
 }
 
 const MAX_RULES = 10;
+const MAX_SERVERS = 5;
 
 const settingsFiles = ({ home, root }: Places): [name: string, path: string][] => [
   ["~/.claude/settings.json", join(home, ".claude", "settings.json")],
@@ -117,7 +118,7 @@ export function secondServerWarnings(places: Places, url: string | undefined): s
     const address = z.object({ url: z.string() }).safeParse(server);
     return address.success && url !== undefined && serverUrl(address.data.url) === url;
   };
-  return sources.flatMap(([file, servers]) =>
+  const found = sources.flatMap(([file, servers]) =>
     Object.entries(servers)
       // Under the same name the project's own entry wins; a plugin's is always separate.
       .filter(([name]) => name !== "tower" || file.startsWith("plugin "))
@@ -127,6 +128,7 @@ export function secondServerWarnings(places: Places, url: string | undefined): s
           `"${shown(name)}" in ${shown(file)} is a second Tower server: every tool gets listed twice.`,
       ),
   );
+  return found.slice(0, MAX_SERVERS);
 }
 
 const WhoAmI = z.object({ person: z.string().optional() });

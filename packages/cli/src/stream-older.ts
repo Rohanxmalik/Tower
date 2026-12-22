@@ -11,7 +11,7 @@ import {
 } from "@tower/shared";
 import { idOnServer } from "./presence.js";
 import { isOlderServer, withRemote, type RemoteCall, type RemoteConfig } from "./remote.js";
-import { linked, type Context } from "./stream-context.js";
+import { isRefusal, linked, type Context } from "./stream-context.js";
 
 /**
  * A Tower from before 0.13 has no stream, so its tools are asked for what is new.
@@ -22,7 +22,8 @@ import { linked, type Context } from "./stream-context.js";
  * wasn't there the last time is new.
  */
 
-/** Whether it really is one. A router answers 404 as well, while the host behind it restarts. */
+/** Whether it really is one. A router answers 404 as well, while the host behind it restarts.
+ * Throws when the server refuses this client: asking on would lock its address out. */
 export async function isOlder(
   ctx: Context,
   remote: RemoteConfig,
@@ -33,7 +34,8 @@ export async function isOlder(
     return await withRemote(remote, async (_, version) => isOlderServer(version), {
       signal: attempt.signal,
     });
-  } catch {
+  } catch (err) {
+    if (isRefusal(err)) throw err;
     return false;
   } finally {
     attempt.done();

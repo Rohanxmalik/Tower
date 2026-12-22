@@ -1,6 +1,6 @@
 import type { DelegatedTask, WorkerStatus } from "@tower/shared";
 import type { Writer } from "./commands.js";
-import type { BuildOptions } from "./lib.js";
+import { storeProblem, type BuildOptions } from "./lib.js";
 import { isWindowOpen } from "./open-windows.js";
 import { checkoutRoot } from "./programs.js";
 import { protectedBranches, writePushRules } from "./push-rules.js";
@@ -396,7 +396,7 @@ export async function cmdWork(
       `${opts.auto ? "AUTO (no per-task confirmation)" : "CONFIRM each task"} · ` +
       `allow-from ${opts.allowFrom?.join(",") ?? "anyone"} · server ${remote?.url ?? "local"}`,
   );
-  const problem = problemWith(opts);
+  const problem = problemWith(opts) ?? (remote ? undefined : storeProblem(cwd));
   if (problem) return out(problem);
   const pushRules = pushRulesFor(cwd, opts);
   if (remote) await checkServerVersion(remote.url, out);

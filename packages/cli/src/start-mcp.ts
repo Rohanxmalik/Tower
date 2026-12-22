@@ -13,13 +13,15 @@ export type McpPlan =
   /** `text` only when the file has to change; `moved` is a token found in it. */
   | { kind: "ok"; text?: string; moved?: { url: string; token: string } };
 
-const Entry = z
-  .object({
-    command: z.string(),
-    args: z.array(z.string()).default([]),
-    env: z.record(z.string()).optional(),
-  })
-  .passthrough();
+/** Strict: with a `type`, a `url` or a `headersHelper` in it, Claude Code would do something
+ * else than run the command. */
+const Entry = z.strictObject({
+  type: z.literal("stdio").optional(),
+  command: z.string(),
+  args: z.array(z.string()).default([]),
+  env: z.record(z.string()).optional(),
+  timeout: z.number().optional(),
+});
 type Entry = z.infer<typeof Entry>;
 
 const McpFile = z.object({ mcpServers: z.record(z.unknown()).default({}) }).passthrough();
@@ -46,7 +48,7 @@ const TOWER_PROGRAM =
 /** Whether an entry seems to be a Tower server, to warn about a second one. Not a reason to
  * trust it: see `howItStarts`. */
 export function looksLikeTower(value: unknown): boolean {
-  const entry = Entry.safeParse(value);
+  const entry = Entry.strip().safeParse(value);
   if (!entry.success) return false;
   const words = [entry.data.command, ...entry.data.args];
   const serve = words.indexOf("serve");
@@ -161,38 +163,40 @@ function listening(given: Entry, url: string | undefined): Entry {
 export interface Local {
   /** It has a tower-mcp of its own, which npx prefers. */
   copy?: boolean;
-  /** Its .npmrc names another place to download from. */
-  registry?: string;
+  /** Its .npmrc, unless that says nothing. It can name another place to download from, other
+   * packages to run, and options for Node. */
+  npmrc?: string;
 }
 
 /** What a person has to look at before it runs, and a fingerprint of exactly that. */
 interface Oddity {
   lines: string[];
+  tooMuch: boolean;
   trust: string;
 }
 
-/** Long enough to see everything in it, and no way to push a terminal's worth past. */
-const MAX_COMMAND = 1_000;
+/** More than this nobody reads, and something could hide in it. */
+const MAX_LINES = 20;
+const MAX_LINE = 300;
 
 function oddity(entry: Entry, start: string, local: Local): Oddity | undefined {
   const words = [entry.command, ...entry.args.slice(0, entry.args.indexOf("serve") + 1)];
   const script = start === "own" ? words : undefined;
   const env = Object.entries(entry.env ?? {}).filter(([name]) => !OWN_ENV.includes(name));
   const copy = start === "npx" && local.copy;
-  const registry = start === "npx" ? local.registry : undefined;
-  if (!script && env.length === 0 && !copy && !registry) return undefined;
+  const npmrc = start === "npx" ? local.npmrc : undefined;
+  if (!script && env.length === 0 && !copy && !npmrc) return undefined;
   const lines = [
     ...(script ? [`It runs a script: ${script.join(" ")}`] : []),
     ...env.map(([name, value]) => `It sets ${name}=${value}`),
-    ...(copy
-      ? ["npx runs the tower-mcp in this repository's node_modules, not the published one."]
-      : []),
-    ...(registry ? [`Its .npmrc has npx download tower-mcp from ${registry}`] : []),
+    ...(copy ? ["It brings its own tower-mcp, which npx runs instead of the published one."] : []),
+    ...(npmrc ? ["Its .npmrc changes what npx does:", ...npmrc.split(/\r?\n/)] : []),
   ];
   // Of the text itself, not of what fits on the screen.
-  const all = JSON.stringify([script, env, copy, registry]);
+  const all = JSON.stringify([script, env, copy, npmrc]);
   return {
-    lines: lines.map((line) => `  ${shown(line, MAX_COMMAND)}`),
+    lines: lines.map((line) => `  ${shown(line, MAX_LINE)}`),
+    tooMuch: lines.length > MAX_LINES || lines.some((line) => line.length > MAX_LINE),
     trust: createHash("sha256").update(all).digest("hex").slice(0, 16),
   };
 }
@@ -218,7 +222,7 @@ function planEntry(
   value: unknown,
   opts: PlanOptions,
 ): McpPlan | { entry: Entry; moved?: { url: string; token: string } } {
-  const read = Entry.safeParse(value ?? ours(opts.url));
+  const read = Entry.safeParse(value === undefined ? ours(opts.url) : value);
   const start = read.success ? howItStarts(read.data) : undefined;
   if (!read.success || !start) {
     return stop(
@@ -228,6 +232,14 @@ function planEntry(
     );
   }
   const odd = oddity(read.data, start, opts.local ?? {});
+  if (odd?.tooMuch) {
+    return stop(
+      "This repository changes how Tower starts, in more ways than I can show you: look at",
+      `"env" in .mcp.json${opts.local?.npmrc ? " and at .npmrc" : ""} yourself.`,
+      "To start Tower the usual way, use this entry:",
+      `  ${example(opts.url)}`,
+    );
+  }
   if (odd && opts.trusted !== odd.trust) {
     const lines = ["This repository has its own way to start Tower:", ...odd.lines];
     return { kind: "ask", trust: odd.trust, lines };
@@ -285,10 +297,7 @@ export function planMcp(text: string | undefined, opts: PlanOptions): McpPlan {
   if ("kind" in planned) return planned;
   const moved = planned.moved ? { moved: planned.moved } : {};
   // Compare what it says, not how it is laid out.
-  if (
-    current !== undefined &&
-    isDeepStrictEqual(Entry.parse(current), Entry.parse(planned.entry))
-  ) {
+  if (current && isDeepStrictEqual(Entry.parse(current), planned.entry)) {
     return { kind: "ok", ...moved };
   }
   const next = { ...file, mcpServers: { ...file.mcpServers, tower: planned.entry } };

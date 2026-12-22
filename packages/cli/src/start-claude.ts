@@ -18,6 +18,12 @@ const ALLOWED = Object.keys(TOOL_SCHEMAS)
   .filter((tool) => tool !== "resolve_approval")
   .map((tool) => `mcp__tower__${tool}`);
 
+/** Or it would only learn that "git push" was denied, and try the next way to do it. */
+const ABOUT_PUSHES =
+  "Name the branch when you push: git push -u origin <your-branch>. Pushing to the default " +
+  "branch, force pushes and merging pull requests are blocked here on purpose. Leave those to " +
+  "a person, and don't look for another way.";
+
 /** Claude acts by itself in these, so what it may push needs rules. */
 export const isUnattended = (mode: Mode): boolean => mode === "auto" || mode === "bypass";
 
@@ -28,7 +34,7 @@ export function claudeArgs(mode: Mode, pushRules: string | undefined, rest: stri
     "server:tower",
     "--allowedTools",
     ...ALLOWED,
-    ...(pushRules ? ["--settings", pushRules] : []),
+    ...(pushRules ? ["--settings", pushRules, "--append-system-prompt", ABOUT_PUSHES] : []),
     // Last of ours: the list above takes any number of values, and would take a prompt.
     "--permission-mode",
     PERMISSION_MODE[mode],

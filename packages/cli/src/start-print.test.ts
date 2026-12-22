@@ -24,6 +24,7 @@ describe("quoting", () => {
     ["Bash(git push *:main*)", "'Bash(git push *:main*)'"],
     ["", "''"],
     ["it's $HOME", "'it'\\''s $HOME'"],
+    ["C:\\work\\app", "'C:\\work\\app'"],
   ])("for a POSIX shell: %s", (arg, quoted) => {
     expect(quoteArg(arg, "posix")).toBe(quoted);
   });
@@ -84,6 +85,7 @@ describe("quoting", () => {
 describe("what can be pasted", () => {
   const start = (folder: string) => ({
     folder,
+    claude: "C:\\Program Files\\claude.cmd",
     env: { TOWER_CHANNEL_LIVE: "1", TOWER_URL: "https://tower.example/mcp" },
     args: ["--permission-mode", "auto", "it's $HOME"],
   });
@@ -96,6 +98,8 @@ describe("what can be pasted", () => {
       'In Command Prompt:\n  cd /d "C:\\it\'s here"',
       "set TOWER_CHANNEL_LIVE=1",
       "In Git Bash:\n  cd 'C:\\it'\\''s here'",
+      // Only cmd.exe would look in the folder it was just sent to first.
+      '\n  "C:\\Program Files\\claude.cmd" --permission-mode',
       "export TOWER_URL=https://tower.example/mcp",
     ]) {
       expect(windows).toContain(part);

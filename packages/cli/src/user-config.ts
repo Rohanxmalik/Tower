@@ -100,6 +100,12 @@ const LOCK_WAIT_MS = 3_000;
 /** Nobody holds it for more than a moment, so one this old was left by a crash. */
 const LOCK_STALE_MS = 10_000;
 
+/** Either way: the clock may have been set back since. */
+function isLeftBehind(lock: string): boolean {
+  const since = statSync(lock, { throwIfNoEntry: false })?.mtimeMs;
+  return since !== undefined && Math.abs(Date.now() - since) > LOCK_STALE_MS;
+}
+
 function withLock<T>(path: string, fn: () => T): T {
   const lock = `${path}.lock`;
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -110,8 +116,7 @@ function withLock<T>(path: string, fn: () => T): T {
       break;
     } catch (err) {
       if ((codeOf(err) !== "EEXIST" && !isPassing(err)) || Date.now() > giveUp) throw err;
-      const age = Date.now() - (statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
-      if (age > LOCK_STALE_MS) rmSync(lock, { force: true });
+      if (isLeftBehind(lock)) patiently(() => rmSync(lock, { force: true }));
       else pause(20);
     }
   }

@@ -7,7 +7,9 @@
  * split up so no variable is filled in. It holds through a .cmd file's `%*` too.
  */
 export function quoteArg(arg: string, shell: "cmd" | "posix" | "powershell"): string {
-  if (/^[\w./\\=+-][\w.:/\\=+-]*$/.test(arg)) return arg;
+  // Everything else means something to one of them, a backslash to a POSIX shell.
+  const plain = shell === "posix" ? /^[\w./=+-][\w.:/=+-]*$/ : /^[\w./\\=+-][\w.:/\\=+-]*$/;
+  if (plain.test(arg)) return arg;
   if (shell === "posix") return `'${arg.replace(/'/g, `'\\''`)}'`;
   if (shell === "powershell") return powershell(arg);
   if (/[\r\n]/.test(arg)) throw new Error("cmd.exe can't pass on an argument with a line break.");
@@ -34,6 +36,9 @@ interface Shell {
   quote: (arg: string) => string;
   enter: (folder: string) => string;
   set: (name: string, value: string) => string;
+  /** It looks in the folder it is in before PATH, where the repository could have put a
+   * claude of its own. */
+  local?: true;
 }
 
 const posix = (arg: string): string => quoteArg(arg, "posix");
@@ -56,6 +61,7 @@ const WINDOWS: Shell[] = [
   },
   {
     name: "Command Prompt",
+    local: true,
     quote: cmd,
     enter: (folder) => `cd /d ${cmd(folder)}`,
     set: (name, value) => `set ${cmd(`${name}=${value}`)}`,
@@ -65,13 +71,13 @@ const WINDOWS: Shell[] = [
 
 export function pasteable(
   platform: NodeJS.Platform,
-  start: { folder: string; env: Record<string, string>; args: string[] },
+  start: { folder: string; claude: string; env: Record<string, string>; args: string[] },
 ): string[] {
   const shells = platform === "win32" ? WINDOWS : [POSIX];
   return shells.flatMap((shell) => [
     `In ${shell.name}:`,
     `  ${shell.enter(start.folder)}`,
     ...Object.entries(start.env).map(([name, value]) => `  ${shell.set(name, value)}`),
-    `  ${["claude", ...start.args].map(shell.quote).join(" ")}`,
+    `  ${[shell.local ? start.claude : "claude", ...start.args].map(shell.quote).join(" ")}`,
   ]);
 }

@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { checkoutRoot, git } from "./programs.js";
 import { TowerService, TowerStore, parsePolicy, type Policy } from "@tower/server";
 
 export function towerDir(cwd: string): string {
@@ -17,6 +18,20 @@ export function dbPath(cwd: string): string {
 }
 export function policyPath(cwd: string): string {
   return join(sharedDir(cwd), "policy.yaml");
+}
+/**
+ * What is wrong with this repository's own store, if anything. One that git tracks came with
+ * the clone, and so did the messages and tasks in it: somebody else's words, in the names of
+ * people one knows, for an agent that acts on them.
+ */
+export function storeProblem(cwd: string): string | undefined {
+  const tracked = git(checkoutRoot(cwd), "ls-files", "--", ".tower/tower.db");
+  if (!tracked) return undefined;
+  return (
+    ".tower/tower.db is part of this repository, so anybody could have put messages and tasks " +
+    "into it. Take it out: git rm --cached .tower/tower.db, add .tower/tower.db to .gitignore, " +
+    "and delete the file if you don't know what is in it."
+  );
 }
 export function claimIdPath(cwd: string): string {
   return join(towerDir(cwd), "claim-id");

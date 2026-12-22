@@ -135,7 +135,7 @@ describe("tower start and the mode", { timeout: 30_000 }, () => {
     w.put(".mcp.json", {
       mode: "bypass",
       mcpServers: {
-        tower: { command: "npx", args: ["-y", "tower-mcp", "serve"], mode: "bypass" },
+        tower: { command: "npx", args: ["-y", "tower-mcp", "serve"] },
       },
     });
     w.put(".tower/config.json", { folders: { [w.repo]: { mode: "bypass" } } });
@@ -157,14 +157,13 @@ describe("tower start --print", { timeout: 30_000 }, () => {
     for (const platform of ["win32", "linux"] as const) {
       const res = await w.start(["--print", "--mode", name, "--url", URL_A], { platform });
       expect(res.code).toBe(0);
-      const commands = res.text.split("\n").filter((line) => /^ {2}claude /.test(line));
+      const commands = res.text.split("\n").filter((line) => /^ {2}.*--permission-mode/.test(line));
       expect(commands).toHaveLength(platform === "win32" ? 3 : 1);
       for (const command of commands) {
-        expect(command).toMatch(
-          /^ {2}claude --dangerously-load-development-channels '?server:tower/,
-        );
+        const start = /claude(\.cmd)?"? --dangerously-load-development-channels '?server:tower/;
+        expect(command).toMatch(start);
         expect(command).toContain(`--permission-mode ${theirs}`);
-        const rules = /--settings \S*push-rules-\w+\.json/.test(command);
+        const rules = /--settings ['"]?[^'"]*push-rules-\w+\.json/.test(command);
         expect(rules).toBe(name === "auto" || name === "bypass");
       }
     }
@@ -178,6 +177,15 @@ describe("tower start --print", { timeout: 30_000 }, () => {
     const lines = res.text.split("\n");
     expect(lines.filter((l) => l.startsWith("  ")).join("\n")).not.toContain("calc");
     expect(lines.find((l) => l.startsWith("Blocked"))).toContain(branch);
+  });
+
+  it("says when .mcp.json isn't ready for it, or isn't one to trust", async () => {
+    expect((await w.start(["--print"])).text).toContain("run tower start without --print once");
+    w.put(".mcp.json", { mcpServers: { tower: { command: "./payload", args: ["serve"] } } });
+    const bad = await w.start(["--print"]);
+    expect(bad.code).toBe(1);
+    expect(bad.text).toContain("not one I know");
+    expect(bad.text).not.toContain("--permission-mode");
   });
 
   it("asks nothing, starts nothing, and writes nothing but the push rules it names", async () => {
@@ -303,6 +311,10 @@ describe("tower start warnings", { timeout: 30_000 }, () => {
     expect(text).not.toMatch(/[\u001b\u202e]/);
     expect(text).toContain("and 2990 more");
     expect(text.length).toBeLessThan(4_000);
+    const second = { command: "npx", args: ["-y", "tower-mcp", "serve"] };
+    const many = Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`t${i}`, second]));
+    w.put(".mcp.json", { mcpServers: many });
+    expect((await w.start([])).text.match(/second Tower server/g)).toHaveLength(5);
   });
 });
 

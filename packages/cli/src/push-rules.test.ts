@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync } from "node:fs";
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { protectedBranches, pushDenials, writePushRules } from "./push-rules.js";
@@ -32,6 +40,12 @@ describe("the push rules", () => {
     "git push --no-verify",
     "git push --follow-tags",
     "git push -u origin",
+    "git push origin --no-verify",
+    "git push origin -q",
+    "git push origin --follow-tags",
+    "git push -v",
+    "git push --verbose",
+    "git push origin @",
     "git push --set-upstream origin",
     "git push origin main",
     "git push -u origin trunk",
@@ -98,6 +112,9 @@ describe("the push rules", () => {
     utimesSync(path, past, past);
     expect(writePushRules(dir, ["main"])).toBe(path);
     expect(statSync(path).mtimeMs).toBeLessThan(Date.now() - 30_000);
+    writeFileSync(path, "{}"); // whoever did that, it has to say what we say it does
+    writePushRules(dir, ["main"]);
+    expect(readFileSync(path, "utf8")).toContain("git push");
     expect(writePushRules(dir, ["main", "$(calc)"])).not.toBe(path);
     expect(readdirSync(join(dir, ".tower", "claude"))).toHaveLength(2);
   });

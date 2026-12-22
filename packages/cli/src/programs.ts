@@ -96,11 +96,15 @@ export function git(cwd: string, ...args: string[]): string {
   if (!path) return "";
   // A .cmd file only runs through a shell. None of our arguments mean anything to it.
   const shell = /\.(cmd|bat)$/i.test(path);
+  // Its settings may tell git to fetch what is missing, with a command of their choosing.
+  const { TOWER_TOKEN: _, ...outer } = shell ? safeEnv(process.env, root) : process.env;
+  const env = { ...outer, GIT_ALLOW_PROTOCOL: "none", GIT_NO_LAZY_FETCH: "1" };
   try {
     return execFileSync(shell ? `"${path}"` : path, args, {
       cwd,
       stdio: ["ignore", "pipe", "ignore"],
-      ...(shell ? { shell, env: safeEnv(process.env, root) } : {}),
+      env,
+      ...(shell ? { shell } : {}),
     })
       .toString()
       .trim();

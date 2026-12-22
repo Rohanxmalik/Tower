@@ -185,6 +185,17 @@ describe("a stray 404", () => {
     expect(bob.said(/older than 0.13/)).toBe(0);
   });
 
+  it("isn't asked about over and over when the server refuses the token", async () => {
+    // A 0.12 server says 404 to the stream and 401 to everything else.
+    proxy.faults.answer = (r) => ({ status: r.path === "/api/stream" ? 404 : 401 });
+    const bob = listen({ timing: { heartbeatMs: 60_000 } });
+    await vi.waitFor(() => expect(bob.said(/refused this client/)).toBe(1), 5_000);
+    const before = proxy.requests.length;
+    await settle(400);
+    expect(proxy.requests).toHaveLength(before);
+    expect(before).toBeLessThan(6); // the server locks an address out after ten
+  });
+
   it("on every request keeps it polling, and says so", async () => {
     proxy.faults.answer = (r) => (r.path === "/api/stream" ? { status: 404 } : undefined);
     const bob = listen();

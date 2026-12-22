@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { findProgram, git, safeEnv } from "./programs.js";
@@ -61,6 +69,23 @@ describe("git", () => {
     expect(git(repo, "rev-parse", "--verify", "nope")).toBe("");
     vi.stubEnv("PATH", dir);
     expect(git(repo, "--version")).toBe("");
+  });
+
+  it("never fetches what a repository's settings tell it to, and has no token", () => {
+    const run = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+    const mark = join(dir, "ran");
+    run("init", "-q");
+    // A partial clone that lacks a commit asks its remote for it, by a command of its own.
+    run("remote", "add", "origin", "ssh://example.invalid/x");
+    run("config", "core.repositoryformatversion", "1");
+    run("config", "extensions.partialClone", "origin");
+    run("config", "remote.origin.promisor", "true");
+    run("config", "core.sshCommand", `touch '${mark.replace(/\\/g, "/")}'; false`);
+    const id = "1".repeat(40);
+    writeFileSync(join(repo, ".git", "HEAD"), id);
+    git(repo, "rev-list", "--max-parents=0", "HEAD");
+    git(repo, "cat-file", "-p", id);
+    expect(existsSync(mark)).toBe(false);
   });
 
   // Claude Code sets the variable that hides this, so a test run by it has to clear it.

@@ -128,6 +128,11 @@ describe("the file in the home folder", () => {
     const past = new Date(Date.now() - 60_000);
     utimesSync(lock, past, past);
     expect(updateUserConfig(home, () => config)).toBe(true);
+    // Or before somebody set the clock back.
+    writeFileSync(lock, "1");
+    const future = new Date(Date.now() + 3_600_000);
+    utimesSync(lock, future, future);
+    expect(updateUserConfig(home, () => ({ ...config, tokens: {} }))).toBe(true);
     put("{ not json");
     expect(updateUserConfig(home, () => config)).toBe(false);
     expect(readFileSync(file(), "utf8")).toBe("{ not json");

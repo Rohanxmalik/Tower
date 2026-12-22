@@ -74,13 +74,18 @@ export function createFallback(ctx: Context, remote: RemoteConfig, hooks: Hooks)
         if (more) wait = 0;
       } catch (err) {
         if (stop.aborted) return;
-        if (isRefusal(err)) {
-          fallback.stop();
-          return hooks.refused(err);
-        }
         const missing = kind === "poll" && err instanceof HttpError && err.status === 404;
-        if (missing && (await isOlder(ctx, remote, stop))) return fallback.use("older");
+        let refusal: unknown = isRefusal(err) ? err : undefined;
+        try {
+          if (missing && (await isOlder(ctx, remote, stop))) return fallback.use("older");
+        } catch (refused) {
+          refusal = refused;
+        }
         if (stop.aborted) return;
+        if (refusal) {
+          fallback.stop();
+          return hooks.refused(refusal);
+        }
         if (!failing) ctx.log(`polling failed, will keep trying — ${errorText(err)}`);
         failing = true;
         if (err instanceof HttpError) wait = Math.max(wait, err.retryAfterMs ?? 0);

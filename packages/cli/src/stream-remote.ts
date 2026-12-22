@@ -1,7 +1,14 @@
 import type { HeartbeatWorkerOutput } from "@tower/shared";
 import { withRemote, type RemoteConfig } from "./remote.js";
 import { openStream, streamUrl, type Outcome } from "./stream-connection.js";
-import { errorText, linked, sleep, type Context, type Source } from "./stream-context.js";
+import {
+  errorText,
+  isRefusal,
+  linked,
+  sleep,
+  type Context,
+  type Source,
+} from "./stream-context.js";
 import { createFallback } from "./stream-fallback.js";
 import { beatArgs, createHeartbeat } from "./stream-heartbeat.js";
 import { isOlder } from "./stream-older.js";
@@ -83,13 +90,15 @@ export function runRemote(ctx: Context, remote: RemoteConfig): Source {
     if (cuts === CUTS) ctx.log(`the stream keeps being cut right after it opens (${why})`);
   };
 
+  const turnedAway = (err: unknown): Promise<void> => {
+    fallback.stop();
+    failures = 0;
+    refused(err);
+    return sleep(timing.authRetryMs, ctx.closed);
+  };
+
   const afterwards = async ({ error, hello, replaced, why }: Outcome): Promise<void> => {
-    if (error?.status === 401 || error?.status === 403) {
-      fallback.stop();
-      failures = 0;
-      refused(error);
-      return sleep(timing.authRetryMs, ctx.closed);
-    }
+    if (isRefusal(error)) return turnedAway(error);
     if (error?.status === 404 && (await isOlder(ctx, remote, ctx.closed))) {
       fallback.use("older");
       return waitForProbe(timing.probeMs);
@@ -128,7 +137,10 @@ export function runRemote(ctx: Context, remote: RemoteConfig): Source {
         // What is still queued counts as received, so the next request mustn't ask for it.
         await ctx.delivery.idle();
         if (ctx.closed.aborted) return;
-        await afterwards(outcome);
+        await afterwards(outcome).catch((err: unknown) => {
+          if (isRefusal(err)) return turnedAway(err);
+          throw err;
+        });
       } catch (err) {
         ctx.log(`the stream client hit an error, carrying on — ${errorText(err)}`);
         await sleep(timing.maxBackoffMs, ctx.closed);

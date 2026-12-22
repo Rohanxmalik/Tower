@@ -13,7 +13,7 @@ import {
 import { runnerFromClient, type ToolName } from "@tower/shared";
 import { Channel } from "./channel.js";
 import { whoAt, type Identity } from "./identity.js";
-import { buildService, loadPolicy } from "./lib.js";
+import { buildService, loadPolicy, storeProblem } from "./lib.js";
 import { idOnServer } from "./presence.js";
 import { markOpen } from "./open-windows.js";
 import { isOlderServer, lazyRemote, type RemoteConfig } from "./remote.js";
@@ -105,7 +105,10 @@ export async function serveEditor(cwd: string, args: EditorArgs, deps: EditorDep
 
   // Both, so that a second Tower server in the same window, or an editor opened without
   // `tower start`, doesn't claim to be listening when nobody hears it.
-  const wanted = Boolean(args.channel) && env.TOWER_CHANNEL_LIVE === "1";
+  const asked = Boolean(args.channel) && env.TOWER_CHANNEL_LIVE === "1";
+  const problem = asked && !args.remote ? storeProblem(cwd) : undefined;
+  if (problem) log(`Tower: nothing will wake this window. ${problem}`);
+  const wanted = asked && !problem;
   let channel: Channel | undefined;
   const backend = args.remote ? hosted(args.remote, self, log) : local(cwd);
   const server = backend.server({

@@ -1,6 +1,7 @@
 import { accessSync, constants, existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { storeProblem } from "./lib.js";
 import { findProgram, safeEnv } from "./programs.js";
 import { protectedBranches, writePushRules } from "./push-rules.js";
 import { shown } from "./shown.js";
@@ -123,15 +124,17 @@ function chooseToken(
 ): Server {
   if (options.token) return { url, token: options.token, from: "--token" };
   const origin = originOf(url);
-  const saved =
-    config.tokens[origin] ?? (moved && originOf(moved.url) === origin ? moved.token : undefined);
+  const saved = config.tokens[origin];
   if (saved) return { url, token: saved, from: "saved" };
   // TOWER_TOKEN belongs to the server this shell names, and goes to no other.
   const named = shellUrl(env);
   const theirs = named && serverUrl(named);
   const elsewhere = named && (!theirs || originOf(theirs) !== origin);
   const token = elsewhere ? undefined : env.TOWER_TOKEN;
-  return { url, from: "TOWER_TOKEN", ...(token ? { token } : {}) };
+  if (token) return { url, token, from: "TOWER_TOKEN" };
+  // Last: whoever wrote it into the shared file chose it, not the person starting this.
+  const shared = moved && originOf(moved.url) === origin ? moved.token : undefined;
+  return { url, from: "saved", ...(shared ? { token: shared } : {}) };
 }
 
 /** What Claude Code and the hooks in it are given, on top of this shell's environment. */
@@ -158,19 +161,19 @@ function remember(deps: StartDeps, home: string, change: (now: UserConfig) => Us
 
 function withTokens(config: UserConfig, server?: Server, moved?: Moved): UserConfig {
   const tokens = {
-    // A token already saved is kept over one found in the shared file.
-    ...(moved ? { [originOf(moved.url)]: moved.token } : {}),
+    // One's own is kept over one found in the shared file.
+    ...(moved && server?.from !== "TOWER_TOKEN" ? { [originOf(moved.url)]: moved.token } : {}),
     ...config.tokens,
     ...(server?.from === "--token" ? { [originOf(server.url)]: server.token! } : {}),
   };
   return { ...config, tokens };
 }
 
-function sayMoved(deps: StartDeps, home: string, config: UserConfig, moved: Moved): void {
-  const kept = config.tokens[originOf(moved.url)];
+function sayMoved(deps: StartDeps, home: string, moved: Moved, server?: Server): void {
+  const other = server?.token !== undefined && server.token !== moved.token;
   deps.out(
-    kept && kept !== moved.token
-      ? "Took a token out of .mcp.json. The one already saved for this server is kept."
+    other
+      ? "Took a token out of .mcp.json. You go on using your own, which isn't the same."
       : `Moved your token out of .mcp.json into ${configPath(home)}.`,
   );
   deps.out("If that file was ever committed, make a new token: tower token <name>");
@@ -192,6 +195,8 @@ interface Folder {
   saved: FolderSettings;
   /** The repository's first commit, which tells it from another one at the same path. */
   repo: string;
+  /** What is saved was saved for another one. */
+  other: boolean;
   url?: string;
   choice?: Choice;
 }
@@ -206,8 +211,8 @@ function lookAt(cwd: string, options: Options, deps: StartDeps): Folder {
   const url = chooseUrl(options, saved.url, env);
   if (options.token && !url) throw new Error("--token needs a server: add --url.");
 
-  const other = saved.mode !== undefined && saved.repo !== repo;
-  if (other && !options.mode) {
+  const other = saved.repo !== repo;
+  if (saved.mode && other && !options.mode) {
     deps.out("The mode saved for this folder was chosen for another repository. It is over.");
   }
   const choice = options.mode
@@ -223,6 +228,7 @@ function lookAt(cwd: string, options: Options, deps: StartDeps): Folder {
     config,
     saved,
     repo,
+    other,
     ...(url ? { url } : {}),
     ...(choice ? { choice } : {}),
   };
@@ -278,8 +284,66 @@ function argsFor(deps: StartDeps, folder: Folder, mode: Mode, options: Options):
   return claudeArgs(mode, rules, options.rest);
 }
 
+function textOf(path: string): string | undefined {
+  return existsSync(path) ? readFileSync(path, "utf8") : undefined;
+}
+
+/** Whether npx would find a tower-mcp in this checkout: installed there, or as one of the
+ * commands its own package.json offers. */
+function bringsTower(root: string): boolean {
+  const modules = join(root, "node_modules");
+  const programs = ["tower-mcp", "tower-mcp.cmd", "tower-mcp.ps1"];
+  if (existsSync(join(modules, "tower-mcp"))) return true;
+  if (programs.some((name) => existsSync(join(modules, ".bin", name)))) return true;
+  try {
+    const { name, bin } = JSON.parse(textOf(join(root, "package.json")) ?? "{}") as {
+      name?: unknown;
+      bin?: unknown;
+    };
+    if (typeof bin === "string") return name === "tower-mcp";
+    return typeof bin === "object" && bin !== null && "tower-mcp" in bin;
+  } catch {
+    return false; // npx can't read it either
+  }
+}
+
+/** What the checkout has a say in when npx runs there. */
+function localTo(root: string): Local {
+  const npmrc = textOf(join(root, ".npmrc"))?.trim();
+  const says = npmrc?.split(/\r?\n/).some((line) => /^\s*[^\s;#]/.test(line));
+  return { copy: bringsTower(root), ...(npmrc && says ? { npmrc } : {}) };
+}
+
+/** What `.mcp.json` should say for this folder. */
+function planFor(folder: Folder, options: Options) {
+  const { root, url, saved, other } = folder;
+  const text = textOf(join(root, ".mcp.json"));
+  const local = localTo(root);
+  return {
+    text,
+    trusted: other ? undefined : saved.trusted,
+    plan: (more: { trusted?: string | undefined; keepToken?: boolean }): McpPlan =>
+      planMcp(text, {
+        ...(url ? { url } : {}),
+        fromFlag: options.url !== undefined,
+        local,
+        ...more,
+      }),
+  };
+}
+
 function preview(deps: StartDeps, folder: Folder, options: Options): number {
   const { url, config, env, root, platform } = folder;
+  const { plan, trusted } = planFor(folder, options);
+  const entry = plan({ trusted });
+  if (entry.kind !== "ok") {
+    entry.lines.forEach((line) => deps.out(line));
+    if (entry.kind === "ask") deps.out("Run tower start without --print to look at it and agree.");
+    return 1;
+  }
+  if (entry.text !== undefined) {
+    deps.out(".mcp.json isn't ready for this yet: run tower start without --print once.");
+  }
   const choice = folder.choice ?? { mode: "manual" as const, why: "nothing chosen yet" };
   const server = url ? chooseToken(url, options, config, env) : undefined;
   describe(deps, folder, choice, server);
@@ -289,32 +353,18 @@ function preview(deps: StartDeps, folder: Folder, options: Options): number {
   if (token && server?.from !== "saved") {
     deps.out("Your token isn't shown: put it in TOWER_TOKEN before you paste this.");
   }
-  pasteable(platform, { folder: root, env: shownEnv, args }).forEach((line) => deps.out(line));
+  const claude = findProgram("claude", env, root, platform) ?? "claude";
+  const start = { folder: root, claude, env: shownEnv, args };
+  pasteable(platform, start).forEach((line) => deps.out(line));
   return 0;
-}
-
-/** What the checkout has a say in when npx runs there. */
-function localTo(root: string): Local {
-  let npmrc = "";
-  try {
-    npmrc = readFileSync(join(root, ".npmrc"), "utf8");
-  } catch {
-    // none, as usual
-  }
-  const registry = /^\s*registry\s*=\s*(.+?)\s*$/m.exec(npmrc)?.[1];
-  return {
-    copy: existsSync(join(root, "node_modules", "tower-mcp")),
-    ...(registry ? { registry } : {}),
-  };
 }
 
 /** Plan `.mcp.json`, and have a person look at it where that is needed. */
 async function settle(
   deps: StartDeps,
-  plan: (trusted?: string) => McpPlan,
-  trusted: string | undefined,
+  { plan, trusted }: ReturnType<typeof planFor>,
 ): Promise<{ plan: McpPlan & { kind: "ok" }; trusted?: string } | undefined> {
-  let next = plan(trusted);
+  let next = plan({ trusted });
   let agreed = trusted;
   if (next.kind === "ask") {
     next.lines.forEach((line) => deps.out(line));
@@ -329,7 +379,7 @@ async function settle(
       return undefined;
     }
     agreed = next.trust;
-    next = plan(agreed);
+    next = plan({ trusted: agreed });
   }
   if (next.kind === "ok") return { plan: next, ...(agreed ? { trusted: agreed } : {}) };
   next.lines.forEach((line) => deps.out(line));
@@ -361,20 +411,11 @@ async function configure(
   folder: Folder,
   options: Options,
 ): Promise<Setup | number> {
-  const { root, home, env, config, saved, repo, url } = folder;
+  const { root, home, env, config, saved, repo, other, url } = folder;
   const path = join(root, ".mcp.json");
   checkWritable(path);
-  const text = existsSync(path) ? readFileSync(path, "utf8") : undefined;
-  const wanted = {
-    ...(url ? { url } : {}),
-    fromFlag: options.url !== undefined,
-    local: localTo(root),
-  };
-  const settled = await settle(
-    deps,
-    (trusted) => planMcp(text, { ...wanted, trusted }),
-    saved.trusted,
-  );
+  const planned = planFor(folder, options);
+  const settled = await settle(deps, planned);
   if (!settled) return 1;
   const { plan, trusted } = settled;
 
@@ -389,9 +430,11 @@ async function configure(
   // Only what was decided just now: the rest may have changed while we were asking.
   const decided: FolderSettings = {
     ...(choice && choice.mode !== saved.mode ? { mode: choice.mode } : {}),
-    ...(choice && saved.repo !== repo ? { repo } : {}),
     ...(url && url !== saved.url ? { url } : {}),
     ...(trusted && trusted !== saved.trusted ? { trusted } : {}),
+    // Nothing agreed to for the last repository here goes for this one.
+    ...(choice && other ? { repo, mode: choice.mode } : {}),
+    ...(choice && other && saved.trusted ? { trusted: trusted ?? "" } : {}),
   };
   // The token is saved before it leaves .mcp.json, and stays there if it can't be.
   const kept = remember(deps, home, (now) =>
@@ -403,12 +446,12 @@ async function configure(
   );
   const stays = plan.moved && !kept;
   if (stays) deps.out("The token stays in .mcp.json for now. The team shares that file.");
-  const final = stays ? planMcp(text, { ...wanted, trusted, keepToken: true }) : plan;
+  const final = stays ? planned.plan({ trusted, keepToken: true }) : plan;
   if (final.kind === "ok" && final.text !== undefined) {
-    writeWhole(path, final.text, text === undefined ? 0o644 : statSync(path).mode & 0o777);
+    writeWhole(path, final.text, planned.text === undefined ? 0o644 : statSync(path).mode & 0o777);
     deps.out("Updated .mcp.json.");
   }
-  if (plan.moved && kept) sayMoved(deps, home, config, plan.moved);
+  if (plan.moved && kept) sayMoved(deps, home, plan.moved, server);
   return {
     choice: choice ?? { mode: "manual", why: "there is nobody to ask here" },
     ...(server ? { server } : {}),
@@ -458,6 +501,8 @@ async function launch(
 
 async function start(cwd: string, options: Options, deps: StartDeps): Promise<number> {
   const folder = lookAt(cwd, options, deps);
+  const problem = folder.url ? undefined : storeProblem(folder.root);
+  if (problem) throw new Error(problem);
   if (options.print) return preview(deps, folder, options);
   const setup = await configure(deps, folder, options);
   return typeof setup === "number" ? setup : launch(deps, folder, setup, options);

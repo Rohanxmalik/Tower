@@ -669,6 +669,8 @@ export const FetchMessagesInput = z.object({
   projectId: z.string().optional(),
   /** Default true: only unread; fetching marks them read. */
   unreadOnly: z.boolean().default(true),
+  /** Leaves out what was meant for another window of the same agent. */
+  sessionId: actorFields.sessionId,
 });
 export type FetchMessagesInput = z.infer<typeof FetchMessagesInput>;
 
@@ -684,6 +686,7 @@ export const PendingInput = z.object({
   repoId: z.string().optional(),
   /** Hand-set team override from `.tower/policy.yaml`; beats `repoId`. */
   projectId: z.string().optional(),
+  sessionId: actorFields.sessionId,
 });
 export type PendingInput = z.infer<typeof PendingInput>;
 

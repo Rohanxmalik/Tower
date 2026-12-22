@@ -1,5 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
-import { parseAddress, resolveRepoKey, type SessionMode, type WorkerStatus } from "@tower/shared";
+import {
+  normalizeRepoUrl,
+  parseAddress,
+  resolveRepoKey,
+  type SessionMode,
+  type WorkerStatus,
+} from "@tower/shared";
 import type { RepoScope } from "./scope.js";
 
 /** Two people sharing an address are worth a warning only while both are around. */
@@ -8,6 +14,8 @@ const SAME_ADDRESS_WINDOW_MS = 24 * 60 * 60 * 1000;
 export interface Session {
   sessionId: string;
   repoKey: string;
+  /** The repo's remote name. Tasks from senders that know no more are filed under it. */
+  repoLabel: string | null;
   agentId: string;
   /** `null` for an old free-form id, which names no person. */
   person: string | null;
@@ -55,9 +63,9 @@ export class SessionStore {
     const person = parseAddress(input.agentId)?.person ?? null;
     this.db
       .prepare(
-        `INSERT INTO sessions (sessionId,repoKey,agentId,person,legacyId,personKey,mode,runner,status,maxConcurrent,startedAt,lastSeen)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-         ON CONFLICT(sessionId,repoKey) DO UPDATE SET agentId=excluded.agentId,
+        `INSERT INTO sessions (sessionId,repoKey,repoLabel,agentId,person,legacyId,personKey,mode,runner,status,maxConcurrent,startedAt,lastSeen)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(sessionId,repoKey) DO UPDATE SET repoLabel=excluded.repoLabel, agentId=excluded.agentId,
            person=excluded.person, legacyId=excluded.legacyId, personKey=excluded.personKey,
            mode=excluded.mode, runner=excluded.runner, status=excluded.status,
            maxConcurrent=excluded.maxConcurrent, lastSeen=excluded.lastSeen`,
@@ -65,6 +73,7 @@ export class SessionStore {
       .run(
         input.sessionId,
         repoKey,
+        normalizeRepoUrl(input.repo),
         input.agentId,
         person,
         input.legacyId ?? null,
@@ -104,8 +113,8 @@ export class SessionStore {
   /** A tool call came from this session, so its agent is doing something. */
   touch(sessionId: string): void {
     this.db
-      .prepare(`UPDATE sessions SET lastSeen = ?1, lastToolAt = ?1 WHERE sessionId = ?2`)
-      .run(this.now(), sessionId);
+      .prepare(`UPDATE sessions SET lastSeen = ?, lastToolAt = ? WHERE sessionId = ?`)
+      .run(this.now(), this.now(), sessionId);
   }
 
   end(sessionId: string): void {
@@ -116,29 +125,43 @@ export class SessionStore {
   list(windowMs: number): Session[] {
     return this.db
       .prepare(
-        `SELECT sessionId, repoKey, agentId, person, legacyId, mode, runner, status,
+        `SELECT sessionId, repoKey, repoLabel, agentId, person, legacyId, mode, runner, status,
                 maxConcurrent, startedAt, lastSeen, lastToolAt
          FROM sessions WHERE lastSeen >= ? ORDER BY lastSeen DESC`,
       )
       .all(this.now() - windowMs) as unknown as Session[];
   }
 
-  /** Running an agent on a repo is what makes its person known there. */
+  /** Running an agent on a repo is what makes its person known there. Known by the repo's
+   * id and by its name, because a message may be filed under either. */
   join(scope: RepoScope, agentId: string): void {
-    this.db
-      .prepare(`INSERT OR IGNORE INTO members (repoKey, person, joinedAt) VALUES (?,?,?)`)
-      .run(
-        resolveRepoKey(scope.repoId, scope.repo, scope.projectId),
-        personOf(agentId),
-        this.now(),
-      );
+    const add = this.db.prepare(
+      `INSERT INTO members (repoKey, person, joinedAt) VALUES (?,?,?)
+       ON CONFLICT(repoKey, person) DO UPDATE SET joinedAt = excluded.joinedAt`,
+    );
+    const key = resolveRepoKey(scope.repoId, scope.repo, scope.projectId);
+    for (const repoKey of new Set([key, normalizeRepoUrl(scope.repo)])) {
+      add.run(repoKey, personOf(agentId), this.now());
+    }
   }
 
   isMember(repoKey: string, agentId: string): boolean {
-    return (
-      this.db
-        .prepare(`SELECT 1 FROM members WHERE repoKey = ? AND person = ?`)
-        .get(repoKey, personOf(agentId)) !== undefined
-    );
+    // A 0.12 process sharing this file only ever writes to `workers`.
+    const known = this.db
+      .prepare(
+        `SELECT 1 FROM members WHERE repoKey = ? AND person = ?
+         UNION ALL SELECT 1 FROM workers WHERE repoKey = ? AND agentId = ? AND runner <> ''`,
+      )
+      .get(repoKey, personOf(agentId), repoKey, agentId);
+    return known !== undefined;
+  }
+
+  /** People stay known. The names 0.12 hooks gave themselves were good for one editor
+   * start each, and would otherwise pile up for ever. */
+  prune(cutoff: number): void {
+    this.db.prepare(`DELETE FROM sessions WHERE lastSeen < ?`).run(cutoff);
+    const hookName = "GLOB 'claude-????????'";
+    this.db.prepare(`DELETE FROM members WHERE person ${hookName} AND joinedAt < ?`).run(cutoff);
+    this.db.prepare(`DELETE FROM workers WHERE agentId ${hookName} AND lastSeen < ?`).run(cutoff);
   }
 }

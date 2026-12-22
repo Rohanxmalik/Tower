@@ -7,6 +7,7 @@ import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 const nodeRequire = createRequire(import.meta.url);
 const { DatabaseSync } = nodeRequire("node:sqlite") as typeof import("node:sqlite");
 import type {
+  Actor,
   Claim,
   ClaimStatus,
   ConflictKind,
@@ -334,8 +335,8 @@ export class TowerStore {
         `DELETE FROM waiters WHERE claimId NOT IN (SELECT id FROM claims WHERE status = 'active')`,
       )
       .run();
-    // Members stay: having once run an agent here is what makes someone known.
-    this.db.prepare(`DELETE FROM sessions WHERE lastSeen < ?`).run(cutoff);
+    this.sessions.prune(cutoff);
+    this.db.prepare(`DELETE FROM reads WHERE createdAt < ?`).run(cutoff);
     this.db.prepare(`DELETE FROM events WHERE createdAt < ?`).run(cutoff);
     this.db.prepare(`DELETE FROM threads WHERE updatedAt < ?`).run(cutoff);
     this.db.prepare(`DELETE FROM task_holds WHERE until < ?`).run(this.now());
@@ -456,8 +457,13 @@ export class TowerStore {
    */
   private notifyWaiters(claimId: string, how: ReleaseKind, commitSha?: string): void {
     const waiters = this.db
-      .prepare(`SELECT agentId, repo, repoKey FROM waiters WHERE claimId = ?`)
-      .all(claimId) as unknown as { agentId: string; repo: string; repoKey: string | null }[];
+      .prepare(`SELECT agentId, sessionId, repo, repoKey FROM waiters WHERE claimId = ?`)
+      .all(claimId) as unknown as {
+      agentId: string;
+      sessionId: string;
+      repo: string;
+      repoKey: string | null;
+    }[];
     if (waiters.length === 0) return;
     const claim = this.getClaim(claimId);
     this.db.prepare(`DELETE FROM waiters WHERE claimId = ?`).run(claimId);
@@ -467,6 +473,7 @@ export class TowerStore {
       this.sendMessage({
         fromAgentId: "tower",
         toAgentId: w.agentId,
+        ...(w.sessionId ? { toSessionId: w.sessionId } : {}),
         repo: w.repo,
         ...(w.repoKey ? { repoKey: w.repoKey } : {}),
         kind: "message",
@@ -500,6 +507,8 @@ export class TowerStore {
     /** Store-internal: file the message under this partition as-is. Not reachable from
      * the wire — `SendMessageInput` has no such field and zod strips unknown keys. */
     repoKey?: string;
+    /** Store-internal too: only this window of the agent should get it. */
+    toSessionId?: string;
     kind: MessageKind;
     body: string;
     replyTo?: string;
@@ -516,8 +525,8 @@ export class TowerStore {
     };
     this.db
       .prepare(
-        `INSERT INTO messages (id,repo,repoKey,fromAgentId,toAgentId,kind,body,replyTo,createdAt)
-         VALUES (?,?,?,?,?,?,?,?,?)`,
+        `INSERT INTO messages (id,repo,repoKey,fromAgentId,toAgentId,toSessionId,kind,body,replyTo,createdAt)
+         VALUES (?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         msg.id,
@@ -525,6 +534,7 @@ export class TowerStore {
         input.repoKey ?? resolveRepoKey(input.repoId, input.repo, input.projectId),
         msg.fromAgentId,
         msg.toAgentId,
+        input.toSessionId ?? null,
         msg.kind,
         msg.body,
         msg.replyTo ?? null,
@@ -538,18 +548,26 @@ export class TowerStore {
    * Read state is per-agent (message_reads), so a broadcast stays unread for each
    * teammate until they fetch it themselves.
    */
-  unreadCount(agentId: string, scope?: RepoScope): number {
+  unreadCount(agentId: string, scope?: RepoScope, sessionId?: string): number {
     const repo = scope ? repoFilter(scope) : { sql: "1", params: [] };
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS n FROM messages m
          WHERE m.fromAgentId != ? AND (m.toAgentId = ? OR m.toAgentId = '*')
+           AND (m.toSessionId IS NULL OR ? IS NULL OR m.toSessionId = ?)
            AND NOT EXISTS (
              SELECT 1 FROM message_reads r WHERE r.messageId = m.id AND r.agentId = ?
            )
            AND ${repo.sql}`,
       )
-      .get(agentId, agentId, agentId, ...repo.params) as unknown as { n: number };
+      .get(
+        agentId,
+        agentId,
+        sessionId ?? null,
+        sessionId ?? null,
+        agentId,
+        ...repo.params,
+      ) as unknown as { n: number };
     return Number(row.n);
   }
 
@@ -564,10 +582,16 @@ export class TowerStore {
     repoId?: string;
     projectId?: string;
     unreadOnly?: boolean;
+    /** Leaves out what was meant for another window of this agent. */
+    sessionId?: string | undefined;
   }): Message[] {
     const unreadOnly = filter.unreadOnly ?? true;
     const clauses = [`fromAgentId != ?`, `(toAgentId = ? OR toAgentId = '*')`];
     const params: (string | number)[] = [filter.agentId, filter.agentId];
+    if (filter.sessionId) {
+      clauses.push("(toSessionId IS NULL OR toSessionId = ?)");
+      params.push(filter.sessionId);
+    }
     if (unreadOnly) {
       clauses.push(
         `NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.messageId = messages.id AND r.agentId = ?)`,
@@ -902,10 +926,10 @@ export class TowerStore {
     // claims must be allowed to lapse.
     const res = this.db
       .prepare(
-        `UPDATE claims SET expiresAt = ?1 WHERE agentId = ?2 AND status = 'active'
-           AND (sessionId IS NULL OR ?3 IS NULL OR sessionId = ?3)`,
+        `UPDATE claims SET expiresAt = ? WHERE agentId = ? AND status = 'active'
+           AND (sessionId IS NULL OR ? IS NULL OR sessionId = ?)`,
       )
-      .run(this.now() + this.ttlMs, agentId, sessionId ?? null);
+      .run(this.now() + this.ttlMs, agentId, sessionId ?? null, sessionId ?? null);
     return Number(res.changes ?? 0);
   }
 
@@ -1078,62 +1102,66 @@ export class TowerStore {
   }
 
   /**
-   * Record declarations an agent has read. Upserted per (agent, repo, file, symbol), so
-   * re-reading a file replaces rather than accumulates — the latest read is the version
-   * the agent is actually working from.
+   * Record declarations an agent has read. Re-reading a file replaces rather than
+   * accumulates — the latest read is the version the agent is actually working from.
    */
-  recordReads(
-    agentId: string,
-    repoKey: string | undefined,
-    reads: SymbolRef[],
-    sessionId?: string,
-  ): void {
+  recordReads(actor: Actor, repoKey: string | undefined, reads: SymbolRef[]): void {
+    const who = [actor.agentId, repoKey ?? null, actor.sessionId ?? null, actor.label ?? null];
     const del = this.db.prepare(
-      `DELETE FROM reads WHERE agentId = ? AND ifnull(repoKey,'') = ifnull(?,'')
-         AND file = ? AND symbol = ? AND ifnull(sessionId,'') = ifnull(?,'')`,
+      `DELETE FROM reads WHERE agentId = ? AND repoKey IS ? AND sessionId IS ? AND label IS ?
+         AND file = ? AND symbol = ?`,
     );
     const ins = this.db.prepare(
-      `INSERT INTO reads (id, agentId, repoKey, file, symbol, sig, sigText, createdAt, sessionId)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO reads (agentId, repoKey, sessionId, label, file, symbol, id, sig, sigText, createdAt)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`,
     );
-    const now = Date.now();
     for (const r of reads) {
       if (r.symbol === "") continue; // file granularity is too coarse to be worth a row
-      del.run(agentId, repoKey ?? null, r.file, r.symbol, sessionId ?? null);
-      ins.run(
-        randomUUID(),
-        agentId,
-        repoKey ?? null,
-        r.file,
-        r.symbol,
-        r.sig ?? null,
-        r.sigText ?? null,
-        now,
-        sessionId ?? null,
-      );
+      del.run(...who, r.file, r.symbol);
+      ins.run(...who, r.file, r.symbol, randomUUID(), r.sig ?? null, r.sigText ?? null, this.now());
     }
   }
 
-  /** The declarations this agent has read in this repo — in this window, when known. */
-  takeReads(agentId: string, repoKey?: string, sessionId?: string): SymbolRef[] {
+  /**
+   * The declarations this agent has read in this repo, each as it last saw it. A read
+   * recorded without a session or label may be the caller's own (the hook that watches
+   * reads knows no label), so it counts, but never over a more recent one.
+   */
+  takeReads(agentId: string, repoKey?: string, sessionId?: string, label?: string): SymbolRef[] {
     const rows = this.db
       .prepare(
         `SELECT file, symbol, sig, sigText FROM reads
-         WHERE agentId = ?1 AND ifnull(repoKey,'') = ifnull(?2,'')
-           AND (sessionId IS NULL OR ?3 IS NULL OR sessionId = ?3)`,
+         WHERE agentId = ? AND repoKey IS ?
+           AND (sessionId IS NULL OR ? IS NULL OR sessionId = ?)
+           AND (label IS NULL OR ? IS NULL OR label = ?)
+         ORDER BY createdAt, rowid`,
       )
-      .all(agentId, repoKey ?? null, sessionId ?? null) as unknown as {
+      .all(
+        agentId,
+        repoKey ?? null,
+        sessionId ?? null,
+        sessionId ?? null,
+        label ?? null,
+        label ?? null,
+      ) as unknown as {
       file: string;
       symbol: string;
       sig: string | null;
       sigText: string | null;
     }[];
-    return rows.map((r) => ({
+    // Oldest first, so the last one written to each key is the newest.
+    const latest = new Map(rows.map((r) => [`${r.file}#${r.symbol}`, r]));
+    return [...latest.values()].map((r) => ({
       file: r.file,
       symbol: r.symbol,
       ...(r.sig ? { sig: r.sig } : {}),
       ...(r.sigText ? { sigText: r.sigText } : {}),
     }));
+  }
+
+  /** A closed window is not coming back to build on what it read. */
+  forgetReads(sessionId: string): void {
+    this.db.prepare(`DELETE FROM reads WHERE sessionId = ?`).run(sessionId);
   }
 
   close(): void {

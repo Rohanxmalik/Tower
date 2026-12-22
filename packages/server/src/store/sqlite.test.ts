@@ -602,7 +602,7 @@ describe("conflict stats — counts only, never content", () => {
 describe("recorded reads — what the hook saw", () => {
   it("records reads and hands them to the next claim", () => {
     const s = new TowerStore();
-    s.recordReads("bob", "k", [
+    s.recordReads({ agentId: "bob" }, "k", [
       { file: "src/auth.ts", symbol: "AuthService.verify", sig: "c1:old", sigText: "verify(t)" },
     ]);
     const reads = s.takeReads("bob", "k");
@@ -614,8 +614,8 @@ describe("recorded reads — what the hook saw", () => {
   it("keeps one row per symbol — re-reading a file does not pile up duplicates", () => {
     const s = new TowerStore();
     const r = { file: "a.ts", symbol: "f", sig: "c1:one" };
-    s.recordReads("bob", "k", [r]);
-    s.recordReads("bob", "k", [{ ...r, sig: "c1:two" }]);
+    s.recordReads({ agentId: "bob" }, "k", [r]);
+    s.recordReads({ agentId: "bob" }, "k", [{ ...r, sig: "c1:two" }]);
     const reads = s.takeReads("bob", "k");
     expect(reads).toHaveLength(1);
     // Latest read wins: it is the version the agent is actually working from.
@@ -625,14 +625,14 @@ describe("recorded reads — what the hook saw", () => {
 
   it("does not leak one agent's reads to another", () => {
     const s = new TowerStore();
-    s.recordReads("bob", "k", [{ file: "a.ts", symbol: "f", sig: "c1:x" }]);
+    s.recordReads({ agentId: "bob" }, "k", [{ file: "a.ts", symbol: "f", sig: "c1:x" }]);
     expect(s.takeReads("alice", "k")).toHaveLength(0);
     s.close();
   });
 
   it("scopes reads to the repo", () => {
     const s = new TowerStore();
-    s.recordReads("bob", "a", [{ file: "x.ts", symbol: "f", sig: "c1:x" }]);
+    s.recordReads({ agentId: "bob" }, "a", [{ file: "x.ts", symbol: "f", sig: "c1:x" }]);
     expect(s.takeReads("bob", "b")).toHaveLength(0);
     s.close();
   });

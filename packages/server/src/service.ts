@@ -152,7 +152,7 @@ export class TowerService {
     // still gets covered, which matters because agents are unreliable narrators.
     const reads = input.reads?.length
       ? input.reads
-      : this.store.takeReads(input.agentId, repoKey, input.sessionId);
+      : this.store.takeReads(input.agentId, repoKey, input.sessionId, input.label);
 
     // Two passes over the same active set. The write-write pass cannot see an
     // antidependency — different file, different symbol, so it exits on its first
@@ -164,7 +164,7 @@ export class TowerService {
 
     // "You've got mail" rides along on every claim, so agents notice their inbox
     // without polling (MCP has no push channel).
-    const unread = this.store.unreadCount(input.agentId, input);
+    const unread = this.store.unreadCount(input.agentId, input, input.sessionId);
     const mail = unread > 0 ? { unreadMessages: unread } : {};
     const split = this.forkSplitWarning(repoKey, input.repo);
 
@@ -356,7 +356,7 @@ export class TowerService {
   recordReads(input: RecordReadsInput): RecordReadsOutput {
     const repoKey = resolveRepoKey(input.repoId, input.repo, input.projectId);
     const named = input.reads.filter((r) => r.symbol !== "");
-    this.store.recordReads(input.agentId, repoKey, named, input.sessionId);
+    this.store.recordReads(input, repoKey, named);
     // Warn now. This is the cheapest moment an agent can learn that someone is changing
     // what it just read — before a plan has been built on it. Before 0.12.0 the read was
     // stored silently and the agent found out at its next claim, after spending the
@@ -449,6 +449,7 @@ export class TowerService {
         this.store.sendMessage({
           fromAgentId: "tower",
           toAgentId: reader.agentId,
+          ...(reader.sessionId ? { toSessionId: reader.sessionId } : {}),
           repo: reader.repo,
           ...(reader.repoKey ? { repoKey: reader.repoKey } : {}),
           kind: "message",
@@ -510,7 +511,10 @@ export class TowerService {
   endSession(actor: Actor): number {
     const mine = this.store.listClaims({ status: "active" }).filter((c) => sameActor(c, actor));
     for (const c of mine) this.store.releaseClaim(c.id);
-    if (actor.sessionId) this.store.sessions.end(actor.sessionId);
+    if (actor.sessionId) {
+      this.store.forgetReads(actor.sessionId);
+      this.store.sessions.end(actor.sessionId);
+    }
     return mine.length;
   }
 
@@ -543,6 +547,7 @@ export class TowerService {
     const unreadMessages = this.store.unreadCount(
       input.agentId,
       repo ? { ...input, repo } : undefined,
+      input.sessionId,
     );
     const openTasks = this.store.listTasks({
       ...(repo ? { repo } : {}),

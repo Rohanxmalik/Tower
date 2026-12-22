@@ -1,8 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
-import { normalizeRepoUrl } from "@tower/shared";
+import { normalizeRepoUrl, parseAddress } from "@tower/shared";
+import { transaction } from "./tx.js";
 
 /** Raise this with every change to the DDL or the steps below, or existing files skip it. */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS claims (
@@ -76,7 +77,7 @@ CREATE TABLE IF NOT EXISTS kv (
 -- One row per running agent. An address like bob/claude can be open in several windows
 -- and a worker at once, which the workers table (one row per agent) cannot tell apart.
 CREATE TABLE IF NOT EXISTS sessions (
-  sessionId TEXT NOT NULL, repoKey TEXT NOT NULL, agentId TEXT NOT NULL, person TEXT,
+  sessionId TEXT NOT NULL, repoKey TEXT NOT NULL, repoLabel TEXT, agentId TEXT NOT NULL, person TEXT,
   legacyId TEXT, personKey TEXT, mode TEXT NOT NULL, runner TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'ok', maxConcurrent INTEGER NOT NULL DEFAULT 1,
   startedAt INTEGER NOT NULL, lastSeen INTEGER NOT NULL, lastToolAt INTEGER,
@@ -131,23 +132,17 @@ export function migrate(db: DatabaseSync): void {
   const version = (): number =>
     Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
   if (version() >= SCHEMA_VERSION) return;
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    if (version() < SCHEMA_VERSION) {
-      db.exec(DDL);
-      addMissingColumns(db);
-      rebuildWaiters(db);
-      backfillRepoKeys(db);
-      backfillThreads(db);
-      backfillMembers(db);
-      db.exec(LATE_INDEXES);
-      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-    }
-    db.exec("COMMIT");
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
+  transaction(db, () => {
+    if (version() >= SCHEMA_VERSION) return;
+    db.exec(DDL);
+    addMissingColumns(db);
+    rebuildWaiters(db);
+    backfillRepoKeys(db);
+    backfillThreads(db);
+    backfillMembers(db);
+    db.exec(LATE_INDEXES);
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  });
 }
 
 function columnsOf(db: DatabaseSync, table: string): string[] {
@@ -194,6 +189,8 @@ function addMissingColumns(db: DatabaseSync): void {
   add("messages", "origin");
   add("messages", "expectsReply", "INTEGER");
   add("messages", "heldAt", "INTEGER");
+  add("messages", "toSessionId");
+  add("sessions", "repoLabel");
 }
 
 /** The session is part of who is waiting, and SQLite cannot alter a primary key. */
@@ -229,10 +226,18 @@ function backfillRepoKeys(db: DatabaseSync): void {
   }
 }
 
-/** Old replies pointed straight at what they answered, so that message is their thread. */
+/** A thread is named after the message that started it, so follow each reply up to there.
+ * The parent may have been pruned; the oldest id still known is then as good a name. */
 function backfillThreads(db: DatabaseSync): void {
   db.exec(`
-    UPDATE messages SET threadId = COALESCE(replyTo, id) WHERE threadId IS NULL;
+    WITH RECURSIVE thread (id, root) AS (
+      SELECT m.id, COALESCE(m.replyTo, m.id) FROM messages m
+        WHERE m.replyTo IS NULL OR m.replyTo NOT IN (SELECT id FROM messages)
+      UNION
+      SELECT m.id, thread.root FROM messages m JOIN thread ON m.replyTo = thread.id
+    )
+    UPDATE messages SET threadId = (SELECT root FROM thread WHERE thread.id = messages.id)
+      WHERE threadId IS NULL;
     UPDATE tasks SET offeredAt = createdAt WHERE offeredAt IS NULL;
   `);
 }
@@ -240,8 +245,14 @@ function backfillThreads(db: DatabaseSync): void {
 /** Anyone who ran a worker or an editor hook here before the upgrade is already known.
  * Rows with no runner only mean someone made a call, which is not joining. */
 function backfillMembers(db: DatabaseSync): void {
-  db.exec(`
-    INSERT OR IGNORE INTO members (repoKey, person, joinedAt)
-      SELECT repoKey, agentId, lastSeen FROM workers WHERE runner <> '' AND repoKey IS NOT NULL;
-  `);
+  const rows = db
+    .prepare(
+      `SELECT repoKey, agentId, lastSeen FROM workers WHERE runner <> '' AND repoKey IS NOT NULL`,
+    )
+    .all() as unknown as { repoKey: string; agentId: string; lastSeen: number }[];
+  const add = db.prepare(
+    `INSERT OR IGNORE INTO members (repoKey, person, joinedAt) VALUES (?,?,?)`,
+  );
+  for (const r of rows)
+    add.run(r.repoKey, parseAddress(r.agentId)?.person ?? r.agentId, r.lastSeen);
 }

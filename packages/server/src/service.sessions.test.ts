@@ -131,7 +131,70 @@ describe("ending and extending a session", () => {
     const held = claim({ agentId: "alice/claude", sessionId: "a1" });
     claim({ sessionId: "s1" });
     claim({ sessionId: "s2" });
-    expect(svc.store.waitersFor(held.claimId!)).toHaveLength(2);
+    svc.releaseClaim({ claimId: held.claimId! });
+    const mail = (sessionId: string) =>
+      svc.fetchMessages({ agentId: "bob/claude", sessionId, unreadOnly: true }).messages.length;
+    expect(svc.pending({ agentId: "bob/claude", sessionId: "s1" }).unreadMessages).toBe(1);
+    expect(mail("s1")).toBe(1);
+    expect(mail("s2")).toBe(1);
+    expect(mail("s2")).toBe(0);
+  });
+
+  it("both windows that read a declaration are told how it landed", () => {
+    const sym = (sig: string) => ({ file: "src/auth.ts", symbol: "verify", sig, sigText: sig });
+    const alice = claim({ agentId: "alice/claude", files: [], symbols: [sym("c1:old")] });
+    claim({ sessionId: "s1", files: ["a.ts"], reads: [sym("c1:old")] });
+    claim({ sessionId: "s2", files: ["b.ts"], reads: [sym("c1:old")] });
+    svc.completeClaim({ claimId: alice.claimId!, symbols: [sym("c1:new")] });
+    for (const sessionId of ["s1", "s2"]) {
+      const got = svc.fetchMessages({ agentId: "bob/claude", sessionId, unreadOnly: true });
+      expect(got.messages).toHaveLength(1);
+    }
+  });
+
+  it("a client that sends no session still sees everything sent to its agent", () => {
+    const held = claim({ agentId: "alice/claude", sessionId: "a1" });
+    claim({ sessionId: "s1" });
+    svc.releaseClaim({ claimId: held.claimId! });
+    expect(svc.fetchMessages({ agentId: "bob/claude", unreadOnly: true }).messages).toHaveLength(1);
+  });
+});
+
+describe("what a window has read", () => {
+  const verify = (sig: string) => ({ file: "src/auth.ts", symbol: "verify", sig, sigText: sig });
+  const read = (sig: string, extra: { sessionId?: string; label?: string } = {}) =>
+    svc.recordReads({ agentId: "bob/claude", repo, reads: [verify(sig)], ...extra });
+  const aliceMoves = () =>
+    claim({ agentId: "alice/claude", files: [], symbols: [verify("c1:new")] });
+  const bobClaims = (extra: Partial<ClaimIntentInput>) => claim({ files: ["other.ts"], ...extra });
+
+  it("the latest read wins, even over one recorded without a session", () => {
+    read("c1:old"); // a 0.12 hook, or from before the upgrade
+    clock.t += 1;
+    read("c1:new", { sessionId: "s1" });
+    aliceMoves();
+    expect(bobClaims({ sessionId: "s1" }).blocking).toBe(false);
+  });
+
+  it("a closed window takes its reads with it", () => {
+    read("c1:old", { sessionId: "s1" });
+    svc.endSession({ agentId: "bob/claude", sessionId: "s1" });
+    aliceMoves();
+    expect(bobClaims({}).blocking).toBe(false);
+  });
+
+  it("one helper isn't refused over something another helper read", () => {
+    read("c1:old", { sessionId: "s1", label: "api" });
+    aliceMoves();
+    expect(bobClaims({ sessionId: "s1", label: "ui" }).blocking).toBe(false);
+    expect(bobClaims({ sessionId: "s1", label: "api", files: ["third.ts"] }).blocking).toBe(true);
+  });
+
+  it("old reads are pruned", () => {
+    read("c1:old", { sessionId: "s1" });
+    clock.t += 8 * DAY;
+    svc.store.prune();
+    expect(svc.store.takeReads("bob/claude", repo)).toEqual([]);
   });
 });
 
@@ -191,11 +254,20 @@ describe("who is here", () => {
     expect(svc.store.sessions.list(DAY)).toEqual([]);
   });
 
+  it("knows a member by the repo's name as well as its id", () => {
+    const repoId = "a".repeat(40);
+    beat({ repoId });
+    expect(svc.store.sessions.isMember(repoId, "bob/claude")).toBe(true);
+    expect(svc.store.sessions.isMember(repo, "bob/claude")).toBe(true);
+  });
+
   it("forgets sessions after the retention window, and keeps members", () => {
     beat({});
+    beat({ agentId: "claude-1111aaaa", sessionId: "old-hook" }); // one per editor start
     clock.t += 8 * DAY;
     svc.store.prune();
     expect(svc.store.sessions.list(30 * DAY)).toEqual([]);
     expect(svc.store.sessions.isMember(repo, "bob/claude")).toBe(true);
+    expect(svc.store.sessions.isMember(repo, "claude-1111aaaa")).toBe(false);
   });
 });

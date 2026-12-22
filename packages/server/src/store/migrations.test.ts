@@ -73,6 +73,35 @@ describe("a real 0.12.1 database file upgrades in place", () => {
     store.close();
   });
 
+  it("reads the person out of an old worker id that already looks like an address", () => {
+    const old = new DatabaseSync(path);
+    old.exec(`INSERT INTO workers (agentId, repo, runner, status, lastSeen, repoKey)
+              VALUES ('dana/claude', 'r', 'claude', 'ok', 1, 'github.com/acme/app')`);
+    old.close();
+    const store = open();
+    expect(store.sessions.isMember("github.com/acme/app", "dana/codex")).toBe(true);
+    store.close();
+  });
+
+  it("puts a chain of replies in one thread", () => {
+    const old = new DatabaseSync(path);
+    const add = old.prepare(
+      `INSERT INTO messages (id,repo,repoKey,fromAgentId,toAgentId,kind,body,replyTo,createdAt)
+       VALUES (?,'r','r','a','b','message','x',?,?)`,
+    );
+    add.run("m1", null, 1);
+    add.run("m2", "m1", 2);
+    add.run("m3", "m2", 3);
+    add.run("m4", "pruned-long-ago", 4);
+    old.close();
+    open().close();
+    expect(
+      raw("SELECT id, threadId FROM messages WHERE id LIKE 'm_' ORDER BY id").map(
+        (m) => m.threadId,
+      ),
+    ).toEqual(["m1", "m1", "m1", "pruned-long-ago"]);
+  });
+
   it("still tells an agent that was already waiting", () => {
     const store = open();
     const claim = store.listClaims({ status: "active" })[0]!;
@@ -162,6 +191,9 @@ describe("a real 0.12.1 database file upgrades in place", () => {
     expect(store.fetchMessages({ agentId: "dana" }).some((m) => m.fromAgentId === "tower")).toBe(
       true,
     );
+    // A 0.12 worker sharing this file registers itself the only way it knows.
+    store.heartbeatWorker({ agentId: "erin", repo: REPO.repo, runner: "claude" });
+    expect(store.sessions.isMember(REPO.repo, "erin")).toBe(true);
     store.close();
   });
 });

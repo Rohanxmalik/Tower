@@ -30,4 +30,20 @@ export function transaction<T>(db: DatabaseSync, fn: () => T): T {
   }
 }
 
+/**
+ * Run several reads as one, so they agree with each other and wait for other processes only
+ * once. Writing in here is a mistake: see above for why it could be refused.
+ */
+export function snapshot<T>(db: DatabaseSync, fn: () => T): T {
+  if (open.has(db)) return fn();
+  db.exec("BEGIN");
+  open.add(db);
+  try {
+    return fn();
+  } finally {
+    open.delete(db);
+    db.exec("COMMIT");
+  }
+}
+
 export const inTransaction = (db: DatabaseSync): boolean => open.has(db);

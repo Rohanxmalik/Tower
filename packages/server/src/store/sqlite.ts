@@ -31,7 +31,7 @@ import { addressedTo, repoFilter, type RepoScope, type SqlValue } from "./scope.
 import { SessionStore } from "./sessions.js";
 import { OfferStore, type Window } from "./offers.js";
 import { TaskStore, type AcceptResult, type TaskOutcome } from "./tasks.js";
-import { inTransaction, transaction } from "./tx.js";
+import { inTransaction, snapshot, transaction } from "./tx.js";
 
 export type { RepoScope } from "./scope.js";
 
@@ -733,7 +733,10 @@ export class TowerStore {
 
   /** Events since `seq` that are still worth sending to this agent. */
   eventsAfter(seq: number, to: Audience): Batch {
-    const batch = this.events.after(seq, to);
+    return snapshot(this.db, () => this.worthSending(this.events.after(seq, to), to));
+  }
+
+  private worthSending(batch: Batch, to: Audience): Batch {
     const { agentId, sessionId } = to;
     const window = sessionId ? { agentId, sessionId } : undefined;
     return {

@@ -10,6 +10,8 @@ export interface Window {
 
 /** How long a window gets to think about one broadcast before the next is put to it. */
 const OFFER_GAP_MS = 60_000;
+/** How long an offer may still get an answer: the agent may be busy with its user. */
+const ANSWER_MS = 10 * 60_000;
 /** The stream has just told everyone about a new broadcast, or is about to. */
 const FRESH_MS = 10_000;
 /** Each time an offer has to be repeated, wait this much longer before the next time. */
@@ -69,17 +71,19 @@ export class OfferStore {
   }
 
   /**
-   * The agent has just filled up. What it was offered in the last minute it had no time to
-   * answer, so that will be asked again. What it left alone for longer, it doesn't want.
+   * The agent has just filled up. What it was offered lately it had no time to answer, so
+   * that will be asked again, and so will a task it `asked` for in vain, however old. What
+   * it left alone for longer, it doesn't want.
    */
-  filledUp(agentId: string): void {
+  filledUp(agentId: string, asked?: string): void {
     this.write();
     this.db
       .prepare(
         `UPDATE window_offers SET again = 1
-         WHERE agentId = ? AND at > ? AND taskId IN (SELECT id FROM tasks WHERE status = 'open')`,
+         WHERE agentId = ? AND (at > ? OR taskId = ?)
+           AND taskId IN (SELECT id FROM tasks WHERE status = 'open')`,
       )
-      .run(agentId, this.now() - OFFER_GAP_MS);
+      .run(agentId, this.now() - ANSWER_MS, asked ?? null);
   }
 
   /** This agent's windows that could be woken now, `first` before the others. */

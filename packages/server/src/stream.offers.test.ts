@@ -335,12 +335,47 @@ describe("GET /api/stream — nobody is forgotten", () => {
     await vi.waitFor(() => expect(offersOf(today, x)).toHaveLength(1));
   });
 
+  it("an agent that answers late still hears about the rest", async () => {
+    beat("bob/claude", "b1");
+    const bob = await connect("bob/claude", "b1");
+    const [w, x] = [broadcast("w"), broadcast("x")];
+    await bob.waitFor(2);
+    minutes(2, ["bob/claude", "b1"]); // it was busy with its user
+    expect(take(w, "bob/claude", "b1").ok).toBe(true);
+    finish(w, "bob/claude", "b1");
+    await vi.waitFor(() => expect(offersOf(bob, x)).toHaveLength(2));
+  });
+
+  it("asking for a task it has no room for brings that one back, however old", async () => {
+    beat("bob/claude", "b1");
+    const bob = await connect("bob/claude", "b1");
+    const [w, x] = [broadcast("w"), broadcast("x")];
+    await bob.waitFor(2);
+    minutes(30, ["bob/claude", "b1"]);
+    take(w, "bob/claude", "b1");
+    expect(take(x, "bob/claude", "b1").reason).toBe("at_capacity");
+    finish(w, "bob/claude", "b1");
+    await vi.waitFor(() => expect(offersOf(bob, x)).toHaveLength(2));
+  });
+
+  it("finding work for many idle windows is one write, not one each", () => {
+    broadcast("x");
+    for (let i = 0; i < 20; i++) beat(`agent${i}/claude`, `s${i}`);
+    clock.t += 15_000;
+    for (let i = 0; i < 20; i++) beat(`agent${i}/claude`, `s${i}`);
+    const announce = vi.spyOn(service.store.events, "announce");
+    const before = service.store.events.latest();
+    service.sweep();
+    expect(service.store.events.latest() - before).toBe(20);
+    expect(announce).toHaveBeenCalledTimes(1);
+  });
+
   it("offers it once ignored don't come back every time it does something else", async () => {
     beat("bob/claude", "b1");
     const bob = await connect("bob/claude", "b1");
     const unwanted = [1, 2, 3, 4, 5].map((n) => broadcast(`unwanted ${n}`));
     await bob.waitFor(5);
-    minutes(2, ["bob/claude", "b1"]);
+    minutes(11, ["bob/claude", "b1"]);
     for (let i = 0; i < 10; i++) {
       const id = send("bob", `ordinary ${i}`, { kind: "task" });
       take(id, "bob/claude", "b1");

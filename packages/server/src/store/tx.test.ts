@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createRequire } from "node:module";
-import { transaction } from "./tx.js";
+import { snapshot, transaction } from "./tx.js";
 
 const { DatabaseSync } = createRequire(import.meta.url)(
   "node:sqlite",
@@ -55,5 +55,30 @@ describe("transaction", () => {
     ).toThrow("disk full");
     transaction(db, add);
     expect(count()).toBe(1);
+  });
+});
+
+describe("snapshot", () => {
+  it("returns what it read, lets errors out, and leaves the database usable", () => {
+    const { db, add, count } = table();
+    add();
+    expect(snapshot(db, count)).toBe(1);
+    expect(() =>
+      snapshot(db, () => {
+        throw new Error("no");
+      }),
+    ).toThrow("no");
+    transaction(db, add);
+    expect(count()).toBe(2);
+  });
+
+  it("joins a transaction that is already open, and sees what it wrote", () => {
+    const { db, add, count } = table();
+    transaction(db, () => {
+      add();
+      expect(snapshot(db, count)).toBe(1);
+      add();
+    });
+    expect(count()).toBe(2);
   });
 });

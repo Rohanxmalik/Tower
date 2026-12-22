@@ -94,7 +94,7 @@ export class Delegation {
   private tryAccept({ taskId, ...caller }: AcceptTaskInput): AcceptTaskOutput {
     const { ok, reason, retryAfterMs } = this.store.tasks.accept(taskId, caller);
     if (!ok) {
-      if (reason === "at_capacity") this.filledUp(caller);
+      if (reason === "at_capacity") this.filledUp(caller, this.store.tasks.resolveId(taskId));
       // Someone else got there first, so there may be something else for this one.
       if (reason === "already_accepted") this.offerNext(caller.agentId, caller.sessionId);
       return {
@@ -109,8 +109,8 @@ export class Delegation {
     return { ok, task: this.store.getTask(id, caller.agentId) ?? null };
   }
 
-  private filledUp(caller: Omit<AcceptTaskInput, "taskId">): void {
-    if (this.store.tasks.room(caller) <= 0) this.store.offers.filledUp(caller.agentId);
+  private filledUp(caller: Omit<AcceptTaskInput, "taskId">, asked?: string): void {
+    if (this.store.tasks.room(caller) <= 0) this.store.offers.filledUp(caller.agentId, asked);
   }
 
   complete(input: CompleteTaskInput): boolean {
@@ -193,10 +193,15 @@ export class Delegation {
         }
       });
     }
-    for (const window of this.store.offers.idle()) {
-      const next = this.store.offers.nextFor(window, { settled: true });
-      if (next) this.store.offerTask(next, { to: window });
-    }
+    const idle = this.store.offers.idle();
+    if (idle.length === 0) return;
+    // Together: every commit wakes every stream to look for something new.
+    this.store.transaction(() => {
+      for (const window of idle) {
+        const next = this.store.offers.nextFor(window, { settled: true });
+        if (next) this.store.offerTask(next, { to: window });
+      }
+    });
   }
 
   /** The editor closed. No need to wait for its leases to run out. */

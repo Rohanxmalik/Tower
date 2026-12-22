@@ -27,12 +27,18 @@ import { cmdWork, type WorkerOptions } from "./worker.js";
 import { cmdDemo } from "./demo.js";
 import { cmdDoctor } from "./doctor.js";
 import { cmdToken } from "./token.js";
+import { cmdStart } from "./start.js";
+import { terminalAsk } from "./start-mode.js";
 
 const HELP = `Tower — multiplayer for AI coding agents: delegate across machines, never collide.
 
 Usage: tower <command> [options]
 
 Commands:
+  start [--url u] [--token t] [--mode manual|accept-edits|auto|bypass] [--print] [-- <claude args>]
+                             Set this folder up and open Claude Code so Tower can wake it.
+                             --mode: how much Claude may do while nobody is watching; asked
+                             once per folder. --print: only show the command, change nothing.
   demo                       30-second live demo: two agents collide, a task round-trips,
                              the board opens in your browser. In-memory, zero setup.
   doctor [--url u] [--token t]
@@ -136,7 +142,9 @@ export async function run(argv: string[]): Promise<number> {
 
   // `tower work --help` is the first thing a new user types, and every command handed it
   // to parseArgs, which threw "Unknown option" and exited 1.
-  if (rest.includes("--help") || rest.includes("-h")) {
+  // What follows `--` belongs to the program being started, its --help included.
+  const own = rest.includes("--") ? rest.slice(0, rest.indexOf("--")) : rest;
+  if (own.includes("--help") || own.includes("-h")) {
     process.stdout.write(HELP + "\n");
     return 0;
   }
@@ -160,6 +168,14 @@ export async function run(argv: string[]): Promise<number> {
       await cmdDemo((l) => process.stdout.write(l + "\n"));
       // The demo server keeps the process alive until Ctrl+C.
       return 0;
+    }
+
+    case "start": {
+      const terminal = process.stdin.isTTY && process.stdout.isTTY;
+      return cmdStart(cwd, rest, {
+        out: (l) => process.stdout.write(l + "\n"),
+        ...(terminal ? { ask: terminalAsk() } : {}),
+      });
     }
 
     case "doctor": {

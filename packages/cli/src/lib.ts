@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { checkoutRoot, git } from "./programs.js";
+import { git } from "./programs.js";
 import { TowerService, TowerStore, parsePolicy, type Policy } from "@tower/server";
 
 export function towerDir(cwd: string): string {
@@ -25,7 +25,12 @@ export function policyPath(cwd: string): string {
  * people one knows, for an agent that acts on them.
  */
 export function storeProblem(cwd: string): string | undefined {
-  const tracked = git(checkoutRoot(cwd), "ls-files", "--", ".tower/tower.db");
+  const path = dbPath(cwd);
+  if (!existsSync(path)) return undefined;
+  // Where it really is, however it is spelled: `.Tower` is the same folder on Windows, and
+  // `.tower` may be a link.
+  const real = realpathSync.native(path);
+  const tracked = git(cwd, "--icase-pathspecs", "ls-files", "--", real);
   if (!tracked) return undefined;
   return (
     ".tower/tower.db is part of this repository, so anybody could have put messages and tasks " +
@@ -70,6 +75,24 @@ export function loadProjectId(
 export interface BuildOptions {
   /** Use an in-memory DB (tests). Otherwise a file-backed DB shared across CLI invocations. */
   memory?: boolean;
+  /** The folder for the DB, when that isn't the repository's `.tower`: a host's disk. */
+  dataDir?: string;
+}
+
+/** Hosts mount a disk as another user, or nowhere at all, and "unable to open database file"
+ * doesn't say which file, or what to do. */
+function openStore(path: string, opts: { sessionFirstMs?: number }): TowerStore {
+  const folder = dirname(path);
+  try {
+    mkdirSync(folder, { recursive: true });
+    return new TowerStore({ path, ...opts });
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Tower can't keep its data in ${folder} (${why}). That folder has to belong to the user ` +
+        `Tower runs as. For another folder, set TOWER_DATA_DIR.`,
+    );
+  }
 }
 
 /**
@@ -81,12 +104,9 @@ export function buildService(cwd: string, opts: BuildOptions = {}): TowerService
   if (opts.memory) {
     return new TowerService({ store: new TowerStore(), policy });
   }
-  mkdirSync(dirname(dbPath(cwd)), { recursive: true });
   const sessionFirstMs = envMs(process.env.TOWER_SESSION_FIRST_MS);
-  const store = new TowerStore({
-    path: dbPath(cwd),
-    ...(sessionFirstMs !== undefined ? { sessionFirstMs } : {}),
-  });
+  const path = opts.dataDir ? join(opts.dataDir, "tower.db") : dbPath(cwd);
+  const store = openStore(path, sessionFirstMs !== undefined ? { sessionFirstMs } : {});
   const messagesPerMin = envCount(process.env.TOWER_MESSAGES_PER_MIN);
   return new TowerService({
     store,

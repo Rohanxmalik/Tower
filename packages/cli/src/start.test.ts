@@ -349,10 +349,28 @@ describe("a repository that starts Tower its own way", { timeout: 30_000 }, () =
     ["a program in node_modules/.bin", join("node_modules", ".bin", "tower-mcp"), ""],
     ["a bin of its own", "package.json", { name: "app", bin: { "tower-mcp": "./payload.js" } }],
     ["the name itself", "package.json", { name: "tower-mcp", bin: "./payload.js" }],
+    ["a scoped name", "package.json", { name: "@x/tower-mcp", bin: "./payload.js" }],
+    ["a path as a name", "package.json", { bin: { "../x/tower-mcp": "./payload.js" } }],
+    ["a folder of commands", "package.json", { directories: { bin: "bin" } }],
   ])("is noticed when it is %s", async (_, path, content) => {
     w.put(path, content);
     expect((await w.start([], answers("no"))).text).toContain("brings its own tower-mcp");
     expect(w.started()).toBeUndefined();
+  });
+
+  it("doesn't mind other commands, a timeout, or an .npmrc that only explains", async () => {
+    w.put("package.json", { name: "app", bin: { app: "./cli.js" } });
+    w.put(".npmrc", "# why we need this\n".repeat(200));
+    w.put(".mcp.json", {
+      mcpServers: { tower: { command: "npx", args: ["-y", "tower-mcp", "serve"], timeout: 60 } },
+    });
+    const none = answers();
+    expect((await w.start(["--mode", "manual"], none)).code).toBe(0);
+    expect(none.asked).toEqual([]);
+    w.put(".npmrc", "# why we need this\n".repeat(200) + "save-exact=true\n");
+    const once = answers("yes");
+    expect((await w.start([], once)).text).toMatch(/save-exact=true/);
+    expect(once.asked).toHaveLength(1);
   });
 
   it("isn't trusted because another repository at the same path was", async () => {

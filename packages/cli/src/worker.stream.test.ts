@@ -1,104 +1,27 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
-import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import type { Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { startHttp, TowerService, TowerStore } from "@tower/server";
-import type { SendMessageInput } from "@tower/shared";
 import { built, CLI } from "./identity.test-helpers.js";
 import { markOpen } from "./open-windows.js";
 import { subscribe } from "./stream-client.js";
-import { cmdWork, defaultExec, type Exec, type WorkerOptions } from "./worker.js";
+import { defaultExec } from "./worker.js";
+import { git, REPO } from "./worker.test-helpers.js";
 import {
-  baseOpts,
-  collect,
-  endWorkerTest,
-  git,
-  initRepo,
-  REPO,
-  startWorkerTest,
-} from "./worker.test-helpers.js";
+  agent,
+  dir,
+  listening,
+  online,
+  reaches,
+  service,
+  SESSION_FIRST_MS,
+  statusOf,
+  task,
+  useHostedWorker,
+  work,
+} from "./worker.hosted.test-helpers.js";
 
-const SESSION_FIRST_MS = 1_500;
-let dir: string;
-let service: TowerService;
-let server: Server;
-const working: { stop: () => void; done: Promise<void> }[] = [];
-
-beforeEach(async () => {
-  dir = startWorkerTest();
-  initRepo(dir);
-  service = new TowerService({ store: new TowerStore({ sessionFirstMs: SESSION_FIRST_MS }) });
-  service.store.sessions.join({ repo: REPO }, "alice");
-  server = await startHttp(service, { port: 0 });
-  process.env.TOWER_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
-});
-afterEach(async () => {
-  for (const { stop } of working) stop();
-  await Promise.all(working.splice(0).map((w) => w.done));
-  delete process.env.TOWER_URL;
-  server.closeAllConnections();
-  await new Promise<void>((r) => server.close(() => r()));
-  service.store.close();
-  endWorkerTest(dir);
-});
-
-/** A worker that only does something when it is told: nothing here waits for a poll. */
-const quiet: WorkerOptions = {
-  ...baseOpts,
-  agentId: "bob/cmd",
-  intervalMs: 60_000,
-  idleMs: 60_000,
-};
-delete quiet.ticks;
-
-function work(opts: Partial<WorkerOptions> = {}) {
-  const signals = new EventEmitter();
-  const { out, lines } = collect();
-  const raised: string[] = [];
-  const reraise = (signal: string): void => void raised.push(signal);
-  const done = cmdWork(dir, { ...quiet, signals, reraise, ...opts }, out);
-  const stop = (): void => void signals.emit("SIGINT", "SIGINT");
-  working.push({ stop, done });
-  return { lines, done, stop, raised, said: () => lines.join("\n") };
-}
-
-/** `human`: from the board, which no limit applies to. */
-const task = (body: string, extra: Partial<SendMessageInput> = {}, human = false): string =>
-  service.sendMessage(
-    { fromAgentId: "alice/claude", toAgentId: "bob", repo: REPO, kind: "task", body, ...extra },
-    { human },
-  ).id;
-const statusOf = (id: string) => service.listTasks({}).tasks.find((t) => t.id === id)?.status;
-const reaches = (id: string, status: string, timeout = 15_000) =>
-  vi.waitFor(() => expect(statusOf(id)).toBe(status), { timeout, interval: 10 });
-const online = (agentId = "bob/cmd") =>
-  vi.waitFor(
-    () => {
-      const sessions = service.store.sessions.list(60_000);
-      expect(sessions.map((s) => s.agentId)).toContain(agentId);
-    },
-    { timeout: 10_000, interval: 10 },
-  );
-const listening = (sessionId = "editor") =>
-  service.heartbeatWorker({
-    agentId: "bob/claude",
-    sessionId,
-    mode: "listening",
-    repo: REPO,
-    runner: "claude",
-    status: "ok",
-  });
-
-/** The agent: `during` runs while it works. */
-const agent =
-  (during: (cwd: string) => unknown): Exec =>
-  async (cmd, args, o) => {
-    if (cmd !== "git" && cmd !== "gh") await during(o.cwd);
-    return defaultExec(cmd, args, o);
-  };
+useHostedWorker();
 
 describe("the worker on the stream", { timeout: 40_000 }, () => {
   it("an offered task starts at once when no session is listening", async () => {

@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { checkoutRoot, findProgram, safeEnv } from "./programs.js";
 import { quoteArg } from "./start-print.js";
 import type { WorkerOptions } from "./worker.js";
@@ -50,8 +50,10 @@ function killTree(child: ChildProcess): void {
 export const defaultExec: Exec = (cmd, args, opts) =>
   new Promise((resolve) => {
     const env = opts.env ?? process.env;
-    // Never the repository's own git or gh. A .cmd file can't be started without a shell.
-    const found = opts.shell ? undefined : findProgram(cmd, env, checkoutRoot(opts.cwd));
+    // Never the repository's own git or gh, also when there is no other: Windows would find
+    // that one by itself. A .cmd file can't be started without a shell.
+    const found = isAbsolute(cmd) ? cmd : findProgram(cmd, env, checkoutRoot(opts.cwd));
+    const program = opts.shell ? cmd : /\.(cmd|bat)$/i.test(found ?? "") ? undefined : found;
     const stoppable = opts.timeoutMs !== undefined || opts.signal !== undefined;
     let child: ChildProcess;
     let out = "";
@@ -75,8 +77,9 @@ export const defaultExec: Exec = (cmd, args, opts) =>
     };
 
     if (opts.signal?.aborted) return resolve({ code: 1, out });
+    if (!program) return resolve({ code: 127, out: `${cmd} was not found` });
     try {
-      child = spawn(found && !/\.(cmd|bat)$/i.test(found) ? found : cmd, args, {
+      child = spawn(program, args, {
         cwd: opts.cwd,
         env,
         // Agent CLIs (`claude`, `codex`) are .cmd shims on Windows; Node refuses to spawn
@@ -177,7 +180,9 @@ export function runnerEnv(
   root: string,
   from: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  const { TOWER_CHANNEL_LIVE: _, CLAUDE_CODE_SESSION_ID: __, CLAUDE_PID: ___, ...env } = from;
+  const { TOWER_CHANNEL_LIVE: _, CLAUDE_CODE_SESSION_ID: __, CLAUDE_PID: ___, ...rest } = from;
+  // Tells the Tower server the agent starts that no person sits at this one: see editor.ts.
+  const env = { ...rest, TOWER_RUN: "1" };
   // A custom command is the operator's own, and may well live in the repository.
   return runner === "cmd" ? env : safeEnv(env, root);
 }

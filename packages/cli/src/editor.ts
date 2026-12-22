@@ -156,7 +156,8 @@ export async function serveEditor(cwd: string, args: EditorArgs, deps: EditorDep
     for (const event of ["end", "close"]) stdin.once(event, () => resolve());
     server.server.onclose = () => resolve();
   });
-  const unmark = markOpen(cwd);
+  // In a task that `tower work` runs there is nobody whose work it could disturb.
+  const unmark = env.TOWER_RUN ? () => {} : markOpen(cwd);
   await server.connect(new StdioServerTransport(stdin, deps.stdout ?? process.stdout));
   await gone;
   unmark();

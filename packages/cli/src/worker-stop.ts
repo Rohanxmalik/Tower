@@ -3,7 +3,8 @@ import { join } from "node:path";
 
 /**
  * Stopping a worker. After a file called `.tower/STOP` it takes nothing new, and stops when
- * the task it is on is done. After Ctrl+C or SIGTERM the agent it runs is stopped as well,
+ * the task it is on is done. After Ctrl+C, SIGTERM or a closed terminal the agent it runs is
+ * stopped as well,
  * and Tower is told, so the task goes back to the others at once. A second Ctrl+C doesn't
  * wait for any of that.
  */
@@ -11,6 +12,9 @@ import { join } from "node:path";
 /** How long all of it may take. */
 export const GOODBYE_MS = 3_000;
 const LOOK_MS = 1_000;
+/** The last is a terminal that was closed. The agent has a process group of its own, so
+ * nothing else would stop it. */
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 
 export interface StopDeps {
   /** Tests: where Ctrl+C comes from, and how it is passed on. */
@@ -46,8 +50,7 @@ export function createStop(cwd: string, say: (line: string) => void, deps: StopD
   };
   const quiet = (): void => {
     clearInterval(looking);
-    signals.off("SIGINT", onSignal);
-    signals.off("SIGTERM", onSignal);
+    for (const name of SIGNALS) signals.off(name, onSignal);
   };
   const onSignal = (signal: NodeJS.Signals): void => {
     if (now.signal.aborted) return;
@@ -64,8 +67,7 @@ export function createStop(cwd: string, say: (line: string) => void, deps: StopD
     enough.abort();
   };
   const looking = setInterval(look, LOOK_MS);
-  signals.once("SIGINT", onSignal);
-  signals.once("SIGTERM", onSignal);
+  for (const name of SIGNALS) signals.once(name, onSignal);
   look();
 
   return {

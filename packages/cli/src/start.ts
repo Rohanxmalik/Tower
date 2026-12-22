@@ -296,12 +296,17 @@ function bringsTower(root: string): boolean {
   if (existsSync(join(modules, "tower-mcp"))) return true;
   if (programs.some((name) => existsSync(join(modules, ".bin", name)))) return true;
   try {
-    const { name, bin } = JSON.parse(textOf(join(root, "package.json")) ?? "{}") as {
+    const { name, bin, directories } = JSON.parse(textOf(join(root, "package.json")) ?? "{}") as {
       name?: unknown;
       bin?: unknown;
+      directories?: { bin?: unknown };
     };
-    if (typeof bin === "string") return name === "tower-mcp";
-    return typeof bin === "object" && bin !== null && "tower-mcp" in bin;
+    // npm goes by the last part of a name, and offers every file in a folder of commands.
+    const isTower = (given: unknown): boolean =>
+      typeof given === "string" && given.split(/[\\/:]/).pop() === "tower-mcp";
+    if (directories?.bin !== undefined) return true;
+    if (typeof bin === "string") return isTower(name);
+    return typeof bin === "object" && bin !== null && Object.keys(bin).some(isTower);
   } catch {
     return false; // npx can't read it either
   }
@@ -309,9 +314,12 @@ function bringsTower(root: string): boolean {
 
 /** What the checkout has a say in when npx runs there. */
 function localTo(root: string): Local {
-  const npmrc = textOf(join(root, ".npmrc"))?.trim();
-  const says = npmrc?.split(/\r?\n/).some((line) => /^\s*[^\s;#]/.test(line));
-  return { copy: bringsTower(root), ...(npmrc && says ? { npmrc } : {}) };
+  // Only the lines that say something: many are mostly explanation.
+  const npmrc = (textOf(join(root, ".npmrc")) ?? "")
+    .split(/\r?\n/)
+    .filter((line) => /^\s*[^\s;#]/.test(line))
+    .join("\n");
+  return { copy: bringsTower(root), ...(npmrc ? { npmrc } : {}) };
 }
 
 /** What `.mcp.json` should say for this folder. */

@@ -3,8 +3,9 @@ import type { Mode } from "./user-config.js";
 
 /** How much Claude may do while nobody is there: the one question `tower start` asks. */
 
-/** Asks at the terminal. `undefined` means they gave up with Ctrl+C. */
-export type AskMode = (question: string) => Promise<string | undefined>;
+/** Asks at the terminal. `undefined` means they gave up with Ctrl+C. Aborting takes the
+ * question back. */
+export type AskMode = (question: string, signal?: AbortSignal) => Promise<string | undefined>;
 
 const QUESTION = [
   "How much may Claude do here when nobody is watching?",
@@ -34,7 +35,7 @@ export function terminalAsk(
   input: NodeJS.ReadableStream = process.stdin,
   output: NodeJS.WritableStream = process.stdout,
 ): AskMode {
-  return (question) =>
+  return (question, signal) =>
     new Promise((done) => {
       const rl = createInterface({ input, output });
       const answer = (value: string | undefined): void => {
@@ -44,6 +45,7 @@ export function terminalAsk(
       rl.on("SIGINT", () => answer(undefined));
       // Ctrl+D: an empty answer, not a wait that never ends.
       rl.on("close", () => done(""));
+      signal?.addEventListener("abort", () => answer(""), { once: true });
       rl.question(question, answer);
     });
 }

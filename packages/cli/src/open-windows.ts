@@ -3,12 +3,11 @@ import { join } from "node:path";
 import { checkoutRoot } from "./programs.js";
 
 /**
- * Whether an editor window is open on a checkout. The server beside each window leaves
- * `.tower/windows/server-<pid>`, and takes it away when it stops. `tower work` looks for
- * them: somebody may be editing there, so it does its work elsewhere.
+ * Who else is in a checkout. The server beside each editor window leaves
+ * `.tower/windows/server-<pid>`, and `tower work` leaves `worker-<pid>-<session>`; both take
+ * it away when they stop. A worker looks for them: somebody may be editing there, or another
+ * task may be running, so it does its work elsewhere.
  */
-
-const PREFIX = "server-";
 
 const folderOf = (cwd: string): string => join(checkoutRoot(cwd), ".tower", "windows");
 
@@ -29,15 +28,15 @@ function isAlive(pid: number): boolean {
   }
 }
 
-/** Is this the mark of a window that still exists? */
-export function isLiveMark(name: string): boolean {
-  const pid = name.startsWith(PREFIX) ? Number(name.slice(PREFIX.length)) : NaN;
+/** Is this the mark of a process that still exists? */
+export function isLiveMark(name: string, kind = "server|worker"): boolean {
+  const pid = Number(new RegExp(`^(?:${kind})-(\\d+)(?:-|$)`).exec(name)?.[1]);
   return Number.isSafeInteger(pid) && pid > 0 && isAlive(pid);
 }
 
 /** Returns a function that takes the mark away. Never throws: a window works without. */
-export function markOpen(cwd: string, pid = process.pid): () => void {
-  const path = join(folderOf(cwd), `${PREFIX}${pid}`);
+function mark(cwd: string, name: string): () => void {
+  const path = join(folderOf(cwd), name);
   try {
     makeIgnoredFolder(folderOf(cwd));
     writeFileSync(path, "");
@@ -53,10 +52,27 @@ export function markOpen(cwd: string, pid = process.pid): () => void {
   };
 }
 
-export function isWindowOpen(cwd: string): boolean {
+export const markOpen = (cwd: string, pid = process.pid): (() => void) =>
+  mark(cwd, `server-${pid}`);
+
+const workerMark = (sessionId: string, pid = process.pid): string =>
+  `worker-${pid}-${sessionId.slice(0, 8)}`;
+
+export const markWorking = (cwd: string, sessionId: string): (() => void) =>
+  mark(cwd, workerMark(sessionId));
+
+function marks(cwd: string): string[] {
   try {
-    return readdirSync(folderOf(cwd)).some(isLiveMark);
+    return readdirSync(folderOf(cwd));
   } catch {
-    return false; // no window has ever been here
+    return []; // nobody has ever been here
   }
 }
+
+/** Is an editor window open here? */
+export const isWindowOpen = (cwd: string): boolean =>
+  marks(cwd).some((name) => isLiveMark(name, "server"));
+
+/** Is any worker here but this one? */
+export const isOtherWorkerHere = (cwd: string, sessionId: string): boolean =>
+  marks(cwd).some((name) => name !== workerMark(sessionId) && isLiveMark(name, "worker"));

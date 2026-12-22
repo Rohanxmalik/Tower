@@ -129,11 +129,14 @@ function serverOf(entry: Entry): string | undefined {
   return takeFlag(entry.args, "--remote").value ?? TOWER_PROXY_URL ?? TOWER_URL;
 }
 
-const example = (url: string | undefined): string =>
+const example = (url: string | undefined, installed = false): string =>
   JSON.stringify({
     tower: {
-      command: "npx",
-      args: ["-y", "tower-mcp", "serve", ...(url ? ["--remote", url] : []), "--channel"],
+      command: installed ? "tower" : "npx",
+      args: [
+        ...(installed ? [] : ["-y", "tower-mcp"]),
+        ...["serve", ...(url ? ["--remote", url] : []), "--channel"],
+      ],
     },
   });
 
@@ -236,8 +239,8 @@ function planEntry(
     return stop(
       "This repository changes how Tower starts, in more ways than I can show you: look at",
       `"env" in .mcp.json${opts.local?.npmrc ? " and at .npmrc" : ""} yourself.`,
-      "To start Tower the usual way, use this entry:",
-      `  ${example(opts.url)}`,
+      "To start Tower in a way no repository has a say in: npm install -g tower-mcp, and then",
+      `  ${example(opts.url, true)}`,
     );
   }
   if (odd && opts.trusted !== odd.trust) {

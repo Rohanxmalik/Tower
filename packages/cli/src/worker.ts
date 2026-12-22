@@ -1,7 +1,7 @@
-import type { DelegatedTask, WorkerStatus } from "@tower/shared";
+import { isAddressedTo, type DelegatedTask, type WorkerStatus } from "@tower/shared";
 import type { Writer } from "./commands.js";
 import { storeProblem, type BuildOptions } from "./lib.js";
-import { isWindowOpen } from "./open-windows.js";
+import { isOtherWorkerHere, isWindowOpen, markWorking } from "./open-windows.js";
 import { checkoutRoot } from "./programs.js";
 import { protectedBranches, writePushRules } from "./push-rules.js";
 import { remoteConfig } from "./remote.js";
@@ -9,7 +9,7 @@ import { subscribe } from "./stream-client.js";
 import { homeDir } from "./user-config.js";
 import { checkServerVersion, taskApi, workerSelf, type TaskApi } from "./worker-api.js";
 import { defaultExec, needsPushRules, type Exec, type PermissionMode } from "./worker-exec.js";
-import { isDirty } from "./worker-place.js";
+import { isDirty, leftCopies } from "./worker-place.js";
 import { DIRTY, runTask } from "./worker-run.js";
 import { createStop, type Stop, type StopDeps } from "./worker-stop.js";
 
@@ -49,7 +49,7 @@ export interface WorkerOptions extends StopDeps {
   intervalMs?: number;
   /** Skip per-task confirmation. Required to run without a TTY. */
   auto?: boolean;
-  /** Only accept tasks sent by these agent ids. */
+  /** Only accept tasks sent by these agents: `alice/claude`, or `alice` for all of hers. */
   allowFrom?: string[];
   /** Park each task for approval from the board/phone instead of the terminal. */
   remoteApprove?: boolean;
@@ -67,8 +67,8 @@ export interface WorkerOptions extends StopDeps {
   /** Ask anyway after this long without hearing anything. */
   idleMs?: number;
   exec?: Exec;
-  /** Asks at the terminal. `undefined` means Ctrl+C at the question. */
-  ask?: (q: string) => Promise<string | undefined>;
+  /** Asks at the terminal. `undefined` means Ctrl+C at the question. Aborting takes it back. */
+  ask?: (q: string, signal?: AbortSignal) => Promise<string | undefined>;
   /** Injectable clock (tests). */
   now?: () => number;
   subscribe?: typeof subscribe;
@@ -206,6 +206,7 @@ class Worker {
     private readonly bell: Doorbell,
     private readonly capacity: Capacity,
     private readonly stop: Stop,
+    private readonly sessionId: string,
     private readonly pushRules: string | undefined,
     private readonly warn: (warning: string) => void,
     private readonly out: Writer,
@@ -278,7 +279,7 @@ class Worker {
     const { allowFrom } = this.opts;
     const open = (await this.api.listOpen()).filter((t) => !this.unsure.has(t.id));
     return [...this.unsure.values(), ...open]
-      .filter((t) => !allowFrom || allowFrom.includes(t.fromAgentId))
+      .filter((t) => !allowFrom || allowFrom.some((a) => isAddressedTo(a, t.fromAgentId)))
       .filter((t) => !t.held && !this.running.has(t.id) && !this.declined.has(t.id))
       .filter((t) => !t.unknownSender || Boolean(allowFrom) || this.skipStranger(t))
       .sort((a, b) => a.createdAt - b.createdAt);
@@ -297,18 +298,31 @@ class Worker {
 
   /** Somebody may be editing here, or another task may be running. */
   private apart(): boolean {
-    return this.max > 1 || isWindowOpen(this.root);
+    return this.max > 1 || isWindowOpen(this.root) || isOtherWorkerHere(this.root, this.sessionId);
+  }
+
+  /** Can nothing be run here right now? */
+  private async blocked(task: DelegatedTask): Promise<boolean> {
+    return !this.apart() && (await this.blockedByDirtyTree(task));
   }
 
   /** Returns how long until this one is worth another try, "leave" when no other task has a
    * chance here either, or "ran". */
   private async attempt(task: DelegatedTask): Promise<number | "leave" | "ran" | undefined> {
+    const { ask, auto, remoteApprove } = this.opts;
+    if (ask && !auto && !remoteApprove && !this.agreed.has(task.id)) {
+      if (await this.blocked(task)) return "leave"; // no use asking
+      if (!(await this.confirmed(task, ask))) return undefined;
+    }
+    // After the question: people think about it for as long as they like, and open a window
+    // or a file meanwhile.
+    if (await this.blocked(task)) return "leave";
+    if (this.enough) return undefined;
     const apart = this.apart();
-    if (!apart && (await this.blockedByDirtyTree(task))) return "leave";
-    if (!(await this.confirmed(task)) || this.enough) return undefined;
 
+    const again = this.unsure.has(task.id);
     this.unsure.set(task.id, task);
-    const answer = await this.api.accept(task.id);
+    const answer = await this.api.accept(task.id, again);
     this.unsure.delete(task.id);
     // Someone else won, or it is reserved or not ours. The next one may not be.
     if (!answer.ok) return answer.retryAfterMs === undefined ? undefined : answer.retryAfterMs + 50;
@@ -347,9 +361,10 @@ class Worker {
     return dirty;
   }
 
-  private async confirmed(task: DelegatedTask): Promise<boolean> {
-    const { ask, auto, remoteApprove } = this.opts;
-    if (auto || remoteApprove || !ask || this.agreed.has(task.id)) return true;
+  private async confirmed(
+    task: DelegatedTask,
+    ask: NonNullable<WorkerOptions["ask"]>,
+  ): Promise<boolean> {
     const question =
       `Run task ${id8(task)} from ${task.fromAgentId}: ` + `"${task.body.slice(0, 80)}"? [y/N]: `;
     let leave = (): void => {};
@@ -357,7 +372,7 @@ class Worker {
       leave = () => resolve("stopped");
       this.stop.enough.addEventListener("abort", leave, { once: true });
     });
-    const answer = await Promise.race([ask(question), stopped]);
+    const answer = await Promise.race([ask(question, this.stop.enough), stopped]);
     this.stop.enough.removeEventListener("abort", leave);
     if (answer === undefined) this.stop.interrupt();
     if (answer === undefined || this.enough) return false;
@@ -434,10 +449,19 @@ export async function cmdWork(
       bell.ring();
     },
   );
-  const worker = new Worker(cwd, opts, api, bell, capacity, stop, pushRules, warn, out);
+  const { sessionId } = self.identity;
+  const worker = new Worker(
+    ...([cwd, opts, api, bell, capacity, stop, sessionId, pushRules, warn, out] as const),
+  );
+  if (!isOtherWorkerHere(cwd, sessionId)) {
+    for (const path of leftCopies(cwd))
+      out(`⚠ left by a worker that didn't get to tidy up: ${path}`);
+  }
+  const unmark = markWorking(cwd, sessionId);
   try {
     if (!stop.enough.aborted) await worker.work();
   } finally {
+    unmark();
     await subscription.close();
     await api.end().catch((err: unknown) => out(`could not end the session: ${textOf(err)}`));
     stop.finish();

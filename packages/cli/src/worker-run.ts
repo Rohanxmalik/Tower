@@ -1,9 +1,20 @@
+import { rmSync } from "node:fs";
+import { resolve } from "node:path";
 import type { DelegatedTask } from "@tower/shared";
 import type { Writer } from "./commands.js";
 import { checkoutRoot } from "./programs.js";
+import { ToolRefused } from "./remote.js";
 import type { TaskApi } from "./worker-api.js";
 import { defaultExec, runnerCommand, runnerEnv } from "./worker-exec.js";
-import { isDirty, openApart, openHere, tail, type Opened, type Place } from "./worker-place.js";
+import {
+  isDirty,
+  openApart,
+  openHere,
+  putAside,
+  tail,
+  type Opened,
+  type Place,
+} from "./worker-place.js";
 import type { WorkerOptions } from "./worker.js";
 
 export const DIRTY = "working tree dirty";
@@ -45,6 +56,26 @@ const promptFor = (task: DelegatedTask, rules: string, place: Place): string =>
   `Tower's worker commits and pushes your changes on a fresh branch automatically when ` +
   `you finish — do NOT run git add / commit / push yourself.)`;
 
+/** Hooks may run a whole test suite. */
+const COMMIT_MS = 10 * 60_000;
+const PUSH_MS = 2 * 60_000;
+const PR_MS = 60_000;
+const FIRST_RETRY_MS = 1_000;
+const MAX_RETRY_MS = 30_000;
+
+const sleep = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((done) => {
+    const timer = setTimeout(done, ms);
+    const end = (): void => {
+      clearTimeout(timer);
+      done();
+    };
+    if (signal.aborted) end();
+    else signal.addEventListener("abort", end, { once: true });
+  });
+
+const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
 interface Published {
   notes: string[];
   commitSha?: string;
@@ -56,76 +87,170 @@ interface Published {
   unpublished?: boolean;
 }
 
+/** Commit what is there. Throws when that fails, with the changes put aside. */
+async function commitAll(deps: RunDeps, place: Place, title: string): Promise<void> {
+  const exec = deps.opts.exec ?? defaultExec;
+  const { cwd } = place;
+  await exec("git", ["add", "-A"], { cwd });
+  if ((await exec("git", ["diff", "--cached", "--quiet"], { cwd })).code === 0) return;
+  const limits = { cwd, timeoutMs: COMMIT_MS, signal: deps.stop };
+  const commit = await exec("git", ["commit", "-m", title], limits);
+  if (commit.code === 0) return;
+  if (commit.timedOut || deps.stop.aborted) {
+    // We stopped it, so its lock is left, and every later git command would trip over it.
+    const lock = await exec("git", ["rev-parse", "--git-path", "index.lock"], { cwd });
+    if (lock.code === 0) rmSync(resolve(cwd, lock.out.trim()), { force: true });
+  }
+  if (deps.stop.aborted) return;
+  // Often a hook that found something. The work is worth keeping, but not in the way.
+  const { where } = await putAside(exec, cwd, title);
+  const why = commit.timedOut ? "it took more than 10 minutes" : tail(commit.out);
+  throw new Error(`could not commit — ${why}.${where ? ` ${where}` : ""}`);
+}
+
 /** Commit what the agent did, and hand it over: push, then a pull request. */
 async function publish(deps: RunDeps, task: DelegatedTask, place: Place): Promise<Published> {
   const { opts, stop } = deps;
   const exec = opts.exec ?? defaultExec;
-  const git = (...args: string[]) => exec("git", args, { cwd: place.cwd });
-  const title = `tower task ${task.id.slice(0, 8)}: ${task.body.split("\n")[0]!.slice(0, 60)}`;
+  const { cwd, start, branch } = place;
+  const git = (...args: string[]) => exec("git", args, { cwd });
+  const title = titleOf(task);
 
-  await git("add", "-A");
-  if ((await git("diff", "--cached", "--quiet")).code === 0) {
+  await commitAll(deps, place, title);
+  if (stop.aborted) return { notes: [], filesChanged: 0, unpublished: true };
+  // Not what was just committed: the agent may have done that itself, whatever it was told.
+  const commitSha = (await git("rev-parse", "HEAD")).out.trim();
+  if (commitSha === start) {
     return { notes: ["runner finished with no file changes"], filesChanged: 0 };
   }
-  const numstat = await git("diff", "--cached", "--numstat");
+  const numstat = await git("diff", "--numstat", start, "HEAD");
   const filesChanged = numstat.out.split("\n").filter((l) => l.trim() !== "").length;
-  const commit = await git("commit", "-m", title);
-  if (commit.code !== 0) {
-    // Often a hook that found something. The work is worth keeping, but not in the way.
-    const kept = (await git("stash", "push", "-u", "-m", title)).code === 0;
-    const where = kept ? ` The changes are in git stash, as "${title}".` : "";
-    throw new Error(`could not commit — ${tail(commit.out)}.${where}`);
-  }
-  const commitSha = (await git("rev-parse", "HEAD")).out.trim();
   const done = { notes: [] as string[], commitSha, filesChanged };
   if (!(opts.push ?? true)) return done;
-  if (stop.aborted) return { ...done, unpublished: true };
 
-  const push = await git("push", "-u", "origin", place.branch);
+  const limits = { cwd, timeoutMs: PUSH_MS, signal: stop };
+  const push = await exec("git", ["push", "-u", "origin", branch], limits);
   if (push.code !== 0) {
     if (stop.aborted) return { ...done, unpublished: true };
-    return { ...done, notes: [`push failed: ${tail(push.out).slice(0, 200)}`] };
+    const why = push.timedOut ? "no answer in 2 minutes" : tail(push.out).slice(0, 200);
+    return { ...done, notes: [`push failed: ${why}`] };
   }
   if (!(opts.pr ?? true) || stop.aborted) return done;
   const body = `Delegated via Tower by ${task.fromAgentId}. Task ${task.id}.`;
-  const args = ["pr", "create", "--title", title, "--body", body, "--head", place.branch];
-  const pr = await exec("gh", args, { cwd: place.cwd, timeoutMs: 60_000, signal: stop });
+  const args = ["pr", "create", "--title", title, "--body", body, "--head", branch];
+  const pr = await exec("gh", args, { cwd, timeoutMs: PR_MS, signal: stop });
   const prUrl = pr.code === 0 ? /https:\/\/\S+/.exec(pr.out)?.[0] : undefined;
   return { ...done, ...(prUrl ? { prUrl } : {}) };
 }
 
+const titleOf = (task: DelegatedTask): string =>
+  `tower task ${task.id.slice(0, 8)}: ${task.body.split("\n")[0]!.slice(0, 60)}`;
+
+type Outcome = Omit<Parameters<TaskApi["complete"]>[0], "taskId">;
+
+/** What this worker says about one task: to Tower, and to whoever reads its output. */
+class Report {
+  private readonly id8: string;
+
+  constructor(
+    private readonly deps: RunDeps,
+    private readonly task: DelegatedTask,
+  ) {
+    this.id8 = task.id.slice(0, 8);
+  }
+
+  /**
+   * Tower has to hear how it ended. Until then the task counts as this worker's, whose
+   * heartbeats keep it so, and nobody else gets it: so go on until there is an answer.
+   * `where` is where to find the work. Returns whether it was recorded.
+   */
+  private async tell(outcome: Outcome, where: string): Promise<boolean> {
+    const { api, out, stop } = this.deps;
+    const taskId = this.task.id;
+    for (let wait = FIRST_RETRY_MS, failed = false; ; wait = Math.min(2 * wait, MAX_RETRY_MS)) {
+      try {
+        // After a lost answer "no" can mean that it is recorded already.
+        if (await api.complete({ taskId, ...outcome })) return true;
+        if (failed && (await api.isRecorded(taskId))) return true;
+        out(
+          `⚠ task ${this.id8}: Tower had given it back before it finished, so the result was ` +
+            `not recorded. ${where}`,
+        );
+        return false;
+      } catch (err) {
+        const refused = err instanceof ToolRefused;
+        if (!failed || refused) {
+          const next = refused ? "" : ", and will go on trying";
+          out(
+            `⚠ task ${this.id8}: could not tell Tower the result (${messageOf(err)})${next}. ${where}`,
+          );
+        }
+        if (refused || stop.aborted) return false;
+        failed = true;
+        await sleep(wait, stop);
+      }
+    }
+  }
+
+  async failed(result: string, where = "Nothing was committed."): Promise<void> {
+    await this.tell({ success: false, result }, where);
+    this.deps.out(`❌ task ${this.id8} failed — ${result}`);
+  }
+
+  async done(place: Place, done: Published, output: string): Promise<void> {
+    const { commitSha, prUrl, filesChanged } = done;
+    const notes = [...done.notes, ...(place.note ? [place.note] : [])];
+    const result = [...notes, tail(output)].filter(Boolean).join(" — ") || "done";
+    const refs = { ...(commitSha ? { commitSha } : {}), ...(prUrl ? { prUrl } : {}) };
+    const where = `${workIn(place, done)}${prUrl ? ` (${prUrl})` : ""}.`;
+    if (!(await this.tell({ success: true, result, filesChanged, ...refs }, where))) return;
+    this.deps.out(
+      `✅ task ${this.id8} ${filesChanged === 0 ? "done (no file changes)" : "done"} — branch ${place.branch}` +
+        (commitSha ? ` @ ${commitSha.slice(0, 7)}` : "") +
+        (prUrl ? ` · ${prUrl}` : ""),
+    );
+  }
+
+  /** Nothing is reported as failed: Tower gives the task back when the worker says goodbye. */
+  stopped(where: string): void {
+    this.deps.out(`⏹ task ${this.id8} was stopped. ${where}`);
+  }
+}
+
+const workIn = (place: Place, { commitSha }: Published): string =>
+  commitSha
+    ? `The work is commit ${commitSha.slice(0, 7)} on branch ${place.branch}`
+    : `Nothing was committed`;
+
 /** One accepted task, end to end: branch → run agent → commit → push/PR → complete. */
 export async function runTask(deps: RunDeps, task: DelegatedTask): Promise<void> {
-  const { cwd, opts, api, out, stop } = deps;
+  const report = new Report(deps, task);
+  try {
+    await run(deps, task, report);
+  } catch (err) {
+    // Whatever it was, the task must not stay this worker's.
+    await report.failed(`the worker hit an error — ${messageOf(err)}`, "Look at its branch.");
+  }
+}
+
+async function run(deps: RunDeps, task: DelegatedTask, report: Report): Promise<void> {
+  const { cwd, opts, api, stop } = deps;
   const exec = opts.exec ?? defaultExec;
-  const id8 = task.id.slice(0, 8);
-  /** Said when the server no longer counts the task as ours, so nobody is told the outcome. */
-  const lost = (where: string): void =>
-    out(
-      `⚠ task ${id8}: Tower had given it back before it finished, so the result was not ` +
-        `recorded. ${where}`,
-    );
-  const fail = async (result: string): Promise<void> => {
-    const recorded = await api.complete({ taskId: task.id, success: false, result });
-    if (!recorded) lost("Nothing was committed.");
-    out(`❌ task ${id8} failed — ${result}`);
-  };
-  /** Nothing is reported as failed: Tower gives the task back when the worker says goodbye. */
-  const stopped = (where: string): void => out(`⏹ task ${id8} was stopped. ${where}`);
 
   // Checked before accepting too; this catches an edit made in between.
   if (!deps.apart && (await isDirty(exec, cwd))) {
-    return fail(`${DIRTY} — refusing to run (commit or stash first)`);
+    return report.failed(`${DIRTY} — refusing to run (commit or stash first)`);
   }
-  if (stop.aborted) return stopped("It hadn't started yet.");
-  const base = `${opts.branchPrefix ?? "tower/task-"}${id8}`;
-  const place: Opened = await (deps.apart ? openApart : openHere)(exec, cwd, base);
-  if ("problem" in place) return fail(place.problem);
+  if (stop.aborted) return report.stopped("It hadn't started yet.");
+  const base = `${opts.branchPrefix ?? "tower/task-"}${task.id.slice(0, 8)}`;
+  const open = deps.apart ? openApart : openHere;
+  const place: Opened = await open(exec, cwd, base, titleOf(task));
+  if ("problem" in place) return report.failed(place.problem);
 
   const prompt = promptFor(task, await rulesHeader(api), place);
-  if (stop.aborted) return stopped(await place.abandon());
+  if (stop.aborted) return report.stopped(await place.abandon());
   const runner = runnerCommand(opts, prompt, process.platform, deps.pushRules);
-  const run = await exec(runner.cmd, runner.args, {
+  const ran = await exec(runner.cmd, runner.args, {
     cwd: place.cwd,
     timeoutMs: (opts.maxMinutes ?? 15) * 60_000,
     env: runnerEnv(opts.runner, checkoutRoot(cwd)),
@@ -134,45 +259,40 @@ export async function runTask(deps: RunDeps, task: DelegatedTask): Promise<void>
     ...(runner.shell ? { shell: true } : {}),
   });
 
-  if (stop.aborted) return stopped(await place.abandon());
-  if (run.timedOut || run.code !== 0) {
-    await place.discard();
-    deps.onFailure(run.out);
-    const what = run.timedOut
+  if (stop.aborted) return report.stopped(await place.abandon());
+  if (ran.timedOut || ran.code !== 0) {
+    const left = await place.discard();
+    deps.onFailure(ran.out);
+    const what = ran.timedOut
       ? `runner timed out after ${opts.maxMinutes ?? 15}m`
-      : `runner exited ${run.code}`;
-    return fail(`${what} — ${tail(run.out)}`);
+      : `runner exited ${ran.code}`;
+    if (left) deps.out(`task ${task.id.slice(0, 8)}: ${left}`);
+    return report.failed(`${what} — ${tail(ran.out)}`, left);
+  }
+  if (place.isShared()) {
+    const left = await place.abandon();
+    return report.failed(
+      `the agent finished, but its changes are not committed: somebody opened a window in the ` +
+        `same checkout meanwhile, and theirs can't be told from its own. ${left}`,
+      left,
+    );
   }
 
-  let done: Published;
+  let published: Published;
   try {
-    done = await publish(deps, task, place);
+    published = await publish(deps, task, place);
   } catch (err) {
-    await place.discard();
-    return fail(err instanceof Error ? err.message : String(err));
+    const left = await place.discard();
+    return report.failed([messageOf(err), left].filter(Boolean).join(" "), left);
+  }
+  if (published.unpublished) {
+    // Nobody else can get at it, so it isn't done as far as they are concerned.
+    const left = published.commitSha
+      ? `${workIn(place, published)}. It was not pushed.`
+      : undefined;
+    if (left) await place.close();
+    return report.stopped(left ?? (await place.abandon()));
   }
   await place.close();
-  const { commitSha, prUrl, filesChanged } = done;
-  const where = commitSha
-    ? `The work is commit ${commitSha.slice(0, 7)} on branch ${place.branch}`
-    : `Nothing was committed`;
-  // Nobody else can get at it, so it isn't done as far as they are concerned.
-  if (done.unpublished) return stopped(`${where}. It was not pushed.`);
-
-  const notes = [...done.notes, ...(place.note ? [place.note] : [])];
-  const result = [...notes, tail(run.out)].filter(Boolean).join(" — ") || "done";
-  const recorded = await api.complete({
-    taskId: task.id,
-    success: true,
-    result,
-    filesChanged,
-    ...(commitSha ? { commitSha } : {}),
-    ...(prUrl ? { prUrl } : {}),
-  });
-  if (!recorded) return lost(`${where}${prUrl ? ` (${prUrl})` : ""}.`);
-  out(
-    `✅ task ${id8} ${filesChanged === 0 ? "done (no file changes)" : "done"} — branch ${place.branch}` +
-      (commitSha ? ` @ ${commitSha.slice(0, 7)}` : "") +
-      (prUrl ? ` · ${prUrl}` : ""),
-  );
+  return report.done(place, published, ran.out);
 }

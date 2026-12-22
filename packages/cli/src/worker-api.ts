@@ -44,7 +44,8 @@ export async function checkServerVersion(
 
 export interface TaskApi {
   listOpen(): Promise<DelegatedTask[]>;
-  accept(taskId: string): Promise<AcceptTaskOutput>;
+  /** `again` when an earlier answer got lost, so the task may be this worker's already. */
+  accept(taskId: string, again?: boolean): Promise<AcceptTaskOutput>;
   requestApproval(taskId: string): Promise<boolean>;
   /** Returns the server's warning, if it has one. */
   heartbeat(status: WorkerStatus): Promise<string | undefined>;
@@ -58,6 +59,8 @@ export interface TaskApi {
     prUrl?: string;
     filesChanged?: number;
   }): Promise<boolean>;
+  /** Has Tower written down how this task of ours ended? */
+  isRecorded(taskId: string): Promise<boolean>;
   /** The worker is stopping: give back what it holds, and don't offer it any more. */
   end(): Promise<void>;
 }
@@ -92,6 +95,9 @@ export function workerSelf(cwd: string, opts: WorkerOptions): WorkerSelf {
   };
 }
 
+const hasEnded = (tasks: DelegatedTask[], taskId: string): boolean =>
+  tasks.some((t) => t.id === taskId && (t.status === "done" || t.status === "failed"));
+
 /** The first list wins: a task approved for this worker is not approved for its old name. */
 const merged = (lists: DelegatedTask[][]): DelegatedTask[] =>
   lists.flat().filter((t, i, all) => all.findIndex((other) => other.id === t.id) === i);
@@ -119,6 +125,10 @@ export function taskApi(
     ...(personKey ? { personKey } : {}),
   };
   const goodbye = { ...beat, status: "ok" as const, ended: true };
+  const ours = (status?: "accepted") => ({
+    assigneeAgentId: caller.agentId,
+    ...(status ? { status } : {}),
+  });
   const query = (forAgentId: string) => ({ status: "open" as const, forAgentId, ...scope });
 
   if (remote) {
@@ -147,10 +157,22 @@ export function taskApi(
           // It knows the old name and the bare person from the heartbeat.
           return ((await call("list_tasks", query(caller.agentId))) as ListTasksOutput).tasks;
         }),
-      async accept(taskId) {
-        const answer = await send<AcceptTaskOutput>("accept_task", { taskId, ...caller });
-        if (answer.ok) holding.add(taskId);
-        return answer;
+      accept: (taskId, again = false) =>
+        withRemote(remote, async (call, version) => {
+          const given = { taskId, ...caller };
+          let answer = (await call("accept_task", given)) as AcceptTaskOutput;
+          // A newer server says yes again to whoever holds it.
+          if (!answer.ok && again && isOlderServer(version)) {
+            const { tasks } = (await call("list_tasks", ours("accepted"))) as ListTasksOutput;
+            const task = tasks.find((t) => t.id === taskId);
+            if (task) answer = { ok: true, task };
+          }
+          if (answer.ok) holding.add(taskId);
+          return answer;
+        }),
+      async isRecorded(taskId) {
+        const { tasks } = await send<ListTasksOutput>("list_tasks", ours());
+        return hasEnded(tasks, taskId);
       },
       requestApproval: async (taskId) =>
         (await send<OkOutput>("request_approval", { taskId, ...caller })).ok,
@@ -189,6 +211,7 @@ export function taskApi(
       local((svc) => svc.requestApproval({ taskId, ...caller })).ok,
     heartbeat: async (status) => local((svc) => svc.heartbeatWorker({ ...beat, status })).warning,
     rules: async () => local((svc) => svc.getDecisions({ tags: ["rule"] })).decisions,
+    isRecorded: async (taskId) => local((svc) => hasEnded(svc.listTasks(ours()).tasks, taskId)),
     complete: async (input) => local((svc) => svc.completeTask({ ...input, ...caller })).ok,
     end: async () => void local((svc) => svc.heartbeatWorker(goodbye)),
   };

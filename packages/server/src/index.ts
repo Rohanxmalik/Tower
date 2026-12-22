@@ -22,3 +22,4 @@ export {
 } from "./mcp.js";
 export { startStdio, connectStdio, startHttp } from "./transport.js";
 export type { HttpOptions } from "./transport.js";
+export { parseMembers, type Member } from "./auth.js";

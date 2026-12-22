@@ -8,6 +8,7 @@ import {
   startHttp,
   buildProxyMcpServer,
   SymbolExtractor,
+  parseMembers,
 } from "@tower/server";
 import type {
   SymbolRef,
@@ -935,15 +936,22 @@ export async function cmdServe(
   const service = buildService(cwd);
   if (args.http) {
     const port = resolvePort(args.port);
-    const token = args.token ?? process.env.TOWER_TOKEN;
+    const token = args.token ?? env.TOWER_TOKEN;
     const host = args.host ?? "127.0.0.1";
+    const members = parseMembers(env.TOWER_MEMBERS, token);
     const server = await startHttp(service, {
       port,
       host,
       ...(token ? { token } : {}),
+      members,
     });
     server.on("close", () => service.store.close());
-    log(`Tower listening on http://${host}:${port}/mcp${token ? " (token required)" : ""}`);
+    const locked = token || members.length > 0;
+    log(`Tower listening on http://${host}:${port}/mcp${locked ? " (token required)" : ""}`);
+    if (members.length > 0) {
+      const people = [...new Set(members.map((m) => m.person))].join(", ");
+      log(`Own tokens:      ${people}`);
+    }
     log(`Live board:      http://${host}:${port}/board`);
     return server;
   }

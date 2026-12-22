@@ -187,6 +187,8 @@ function touchPresence(service: TowerService, args: unknown): void {
 
 /** What the transport knows about whoever is calling. */
 export interface McpContext {
+  /** Why this caller may not make this call, or `undefined` when it may. */
+  refuse?: (tool: ToolName, args: unknown) => string | undefined;
   /** Cuts a reply down for a client that may be too old to take all of it. */
   legacyOutput?: (tool: ToolName, result: unknown) => unknown;
 }
@@ -230,6 +232,8 @@ export function buildMcpServer(service: TowerService, ctx: McpContext = {}): Mcp
         outputSchema: output,
       },
       (args: unknown): CallToolResult => {
+        const refused = ctx.refuse?.(name, args);
+        if (refused) return { isError: true, content: [{ type: "text", text: refused }] };
         touchPresence(service, args);
         const result = handlers[name](args);
         // The words come from the full reply, so a stripped one still says what happened.

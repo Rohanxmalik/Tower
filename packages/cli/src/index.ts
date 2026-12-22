@@ -24,6 +24,7 @@ import {
 import { cmdWork, type WorkerOptions } from "./worker.js";
 import { cmdDemo } from "./demo.js";
 import { cmdDoctor } from "./doctor.js";
+import { cmdToken } from "./token.js";
 
 const HELP = `Tower — multiplayer for AI coding agents: delegate across machines, never collide.
 
@@ -46,6 +47,8 @@ Commands:
                              0.0.0.0 exposes it on your network). --remote runs it as a local
                              proxy to a hosted Tower, stamping this repo's identity onto
                              every call so forks and the upstream coordinate together.
+  token <name>... [--url u]  Make a token per person for a shared server, so only bob's
+                             token can act as bob. Prints them; keeps no copy.
   status                     Show active claims
   stats                      How often each kind of collision has actually fired
                              (counts only; no file or symbol names are stored)
@@ -196,6 +199,16 @@ export async function run(argv: string[]): Promise<number> {
         ...(values["keep-going"] ? { keepGoing: true } : {}),
       });
       return 0;
+    }
+
+    case "token": {
+      const { values, positionals } = parseArgs({
+        args: rest,
+        options: { url: { type: "string" } },
+        allowPositionals: true,
+      });
+      const url = values.url ?? process.env.TOWER_URL;
+      return cmdToken(positionals, url ? { url } : {}, (l) => process.stdout.write(l + "\n"));
     }
 
     case "status":

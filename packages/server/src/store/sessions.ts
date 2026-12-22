@@ -117,6 +117,12 @@ export class SessionStore {
       .run(this.now(), this.now(), sessionId);
   }
 
+  /** The agent a session introduced itself as. */
+  ownerOf(sessionId: string): string | undefined {
+    const row = this.db.prepare(`SELECT agentId FROM sessions WHERE sessionId = ?`).get(sessionId);
+    return row && String(row.agentId);
+  }
+
   end(sessionId: string): void {
     this.db.prepare(`DELETE FROM sessions WHERE sessionId = ?`).run(sessionId);
   }

@@ -29,3 +29,5 @@ export function transaction<T>(db: DatabaseSync, fn: () => T): T {
     open.delete(db);
   }
 }
+
+export const inTransaction = (db: DatabaseSync): boolean => open.has(db);

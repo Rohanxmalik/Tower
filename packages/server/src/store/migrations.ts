@@ -3,7 +3,7 @@ import { normalizeRepoUrl, parseAddress } from "@tower/shared";
 import { transaction } from "./tx.js";
 
 /** Raise this with every change to the DDL or the steps below, or existing files skip it. */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS claims (
@@ -92,7 +92,7 @@ CREATE TABLE IF NOT EXISTS members (
 -- The push stream, in order. AUTOINCREMENT, so a number is never reused after pruning
 -- and a client can resume from the last one it saw.
 CREATE TABLE IF NOT EXISTS events (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT, repoKey TEXT, type TEXT NOT NULL,
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, repoKey TEXT, repo TEXT, type TEXT NOT NULL, eventKey TEXT,
   toAgentId TEXT NOT NULL, toSessionId TEXT, fromAgentId TEXT NOT NULL, fromSessionId TEXT,
   refId TEXT, payload TEXT NOT NULL, createdAt INTEGER NOT NULL
 );
@@ -115,6 +115,7 @@ const LATE_INDEXES = `
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages (threadId, createdAt);
 CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks (assigneeAgentId, status);
 CREATE INDEX IF NOT EXISTS idx_events_repo ON events (repoKey, seq);
+CREATE INDEX IF NOT EXISTS idx_events_ref ON events (refId);
 CREATE INDEX IF NOT EXISTS idx_sessions_live ON sessions (repoKey, mode, lastSeen);
 `;
 
@@ -191,6 +192,8 @@ function addMissingColumns(db: DatabaseSync): void {
   add("messages", "heldAt", "INTEGER");
   add("messages", "toSessionId");
   add("sessions", "repoLabel");
+  add("events", "repo");
+  add("events", "eventKey");
 }
 
 /** The session is part of who is waiting, and SQLite cannot alter a primary key. */

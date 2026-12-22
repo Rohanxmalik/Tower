@@ -524,25 +524,18 @@ export class TowerService {
   }
 
   sendMessage(input: SendMessageInput): SendMessageOutput {
-    const msg = this.store.sendMessage(input);
-    // A task message is also a lifecycle object (same id) the worker can accept/complete.
-    if (input.kind === "task") {
-      this.store.createTask({
-        id: msg.id,
-        repo: input.repo,
-        ...(input.repoId ? { repoId: input.repoId } : {}),
-        ...(input.projectId ? { projectId: input.projectId } : {}),
-        fromAgentId: input.fromAgentId,
-        toAgentId: input.toAgentId,
-        body: input.body,
-        ...(input.size ? { size: input.size } : {}),
-        files: input.files,
-      });
-      if (input.toAgentId === "*" && input.files?.length) {
-        this.preferWellPlaced(msg.id, input, input.files);
+    return this.store.transaction(() => {
+      const { id } = this.store.sendMessage(input);
+      // A task message is also a lifecycle object (same id) the worker can accept/complete.
+      if (input.kind === "task") {
+        this.store.createTask({ ...input, id });
+        if (input.toAgentId === "*" && input.files?.length) {
+          this.preferWellPlaced(id, input, input.files);
+        }
+        this.store.offerTask(id, { fromSessionId: input.sessionId });
       }
-    }
-    return { id: msg.id };
+      return { id };
+    });
   }
 
   /** Give agents who could start on these files at once a head start on the others. */
@@ -600,6 +593,13 @@ export class TowerService {
   sweep(): void {
     this.store.sweepExpired();
     this.reclaimLapsed({ tellHolder: true });
+    if (!this.store.tasks.hasHoldsToRelease()) return;
+    // They were not even offered it while someone better placed had first call.
+    this.store.transaction(() => {
+      for (const { taskId, agentId } of this.store.tasks.releaseHolds()) {
+        this.store.offerTask(taskId, { toAgentId: agentId });
+      }
+    });
   }
 
   private reclaimLapsed({ tellHolder }: { tellHolder: boolean }): void {
@@ -629,6 +629,7 @@ export class TowerService {
           ? `[FAILED] ${task.result} — ${title}`
           : `[REOPENED] ${agentId} stopped responding, so this is open again — ${title}`,
     });
+    if (task.status === "open") this.store.offerTask(task.id);
     if (!tellHolder) return;
     // A laptop that slept wakes up still believing the task is its own.
     this.store.sendMessage({
@@ -660,36 +661,55 @@ export class TowerService {
       ...(input.prUrl ? { prUrl: input.prUrl } : {}),
       ...(input.filesChanged != null ? { filesChanged: input.filesChanged } : {}),
     };
-    const ok = this.store.tasks.complete(input.taskId, input.agentId, outcome, input.sessionId);
-    if (ok) {
-      // Close the loop on the COMMS channel so the delegator hears the outcome.
+    const done = this.store.transaction(() => {
+      if (!this.store.tasks.complete(input.taskId, input.agentId, outcome, input.sessionId)) {
+        return undefined;
+      }
       const id = this.store.tasks.resolveId(input.taskId)!;
       const task = this.store.getTask(id)!;
-      const repoKey = this.store.tasks.repoKey(id);
-      // A "done" run that changed nothing isn't really a success — call it out so the
-      // delegator doesn't read a green update as "work landed".
-      const verdict = !input.success
-        ? "FAILED"
-        : input.filesChanged === 0
-          ? "done · no changes"
-          : "done";
-      const refs = [input.commitSha, input.prUrl].filter(Boolean).join(" · ");
-      const files =
-        input.filesChanged != null && input.filesChanged > 0
-          ? ` · ${input.filesChanged} file${input.filesChanged === 1 ? "" : "s"} changed`
-          : "";
-      this.store.sendMessage({
-        fromAgentId: input.agentId,
-        toAgentId: task.fromAgentId,
-        repo: task.repo,
-        ...(repoKey ? { repoKey } : {}),
-        kind: "task_update",
-        body: `[${verdict}] ${input.result || task.body}${refs ? ` (${refs})` : ""}${files}`,
-        replyTo: task.id,
-      });
-      this.onTaskCompleted?.(task);
-    }
-    return { ok };
+      this.announceResult(task, input);
+      this.offerNext(task, input);
+      return task;
+    });
+    if (done) this.onTaskCompleted?.(done);
+    return { ok: done !== undefined };
+  }
+
+  /** Close the loop on the COMMS channel so the delegator hears the outcome. */
+  private announceResult(task: DelegatedTask, input: CompleteTaskInput): void {
+    const repoKey = this.store.tasks.repoKey(task.id);
+    // A "done" run that changed nothing isn't really a success — call it out so the
+    // delegator doesn't read a green update as "work landed".
+    const verdict = !input.success
+      ? "FAILED"
+      : input.filesChanged === 0
+        ? "done · no changes"
+        : "done";
+    const refs = [input.commitSha, input.prUrl].filter(Boolean).join(" · ");
+    const files =
+      input.filesChanged != null && input.filesChanged > 0
+        ? ` · ${input.filesChanged} file${input.filesChanged === 1 ? "" : "s"} changed`
+        : "";
+    this.store.sendMessage({
+      fromAgentId: input.agentId,
+      sessionId: input.sessionId,
+      toAgentId: task.fromAgentId,
+      repo: task.repo,
+      ...(repoKey ? { repoKey } : {}),
+      kind: "task_update",
+      body: `[${verdict}] ${input.result || task.body}${refs ? ` (${refs})` : ""}${files}`,
+      replyTo: task.id,
+    });
+  }
+
+  /** This agent has room again. It was not woken for broadcasts while it was busy, so
+   * offer it the one that has waited longest. */
+  private offerNext(finished: DelegatedTask, { agentId, sessionId }: CompleteTaskInput): void {
+    if (!sessionId) return;
+    const next = this.store.tasks
+      .openTo({ agentId, sessionId }, { repo: finished.repo })
+      .find((offer) => offer.to === "*");
+    if (next?.taskId) this.store.offerTask(next.taskId, { toAgentId: agentId });
   }
 
   listTasks(input: ListTasksInput): ListTasksOutput {
@@ -720,11 +740,16 @@ export class TowerService {
   }
 
   resolveApproval(input: ResolveApprovalInput): OkOutput {
-    const ok = this.store.resolveApproval(input.taskId, input.approved);
-    if (ok && !input.approved) {
+    return this.store.transaction(() => {
+      const ok = this.store.resolveApproval(input.taskId, input.approved);
+      if (!ok) return { ok };
+      const id = this.store.tasks.resolveId(input.taskId)!;
+      if (input.approved) {
+        this.store.offerTask(id);
+        return { ok };
+      }
       // Rejection is terminal (the store marks the task failed) — tell the delegator
       // instead of leaving them waiting on a task that will never run.
-      const id = this.store.tasks.resolveId(input.taskId)!;
       const task = this.store.getTask(id)!;
       const repoKey = this.store.tasks.repoKey(id);
       this.store.sendMessage({
@@ -736,8 +761,8 @@ export class TowerService {
         body: `[FAILED] rejected by a human on the board — ${task.body.slice(0, 120)}`,
         replyTo: task.id,
       });
-    }
-    return { ok };
+      return { ok };
+    });
   }
 
   nextTask(input: NextTaskInput): NextTaskOutput {

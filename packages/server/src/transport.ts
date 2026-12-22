@@ -13,6 +13,7 @@ import {
 } from "@tower/shared";
 import { buildMcpServer } from "./mcp.js";
 import { compatOutput } from "./compat.js";
+import { createStreamHub, type StreamOptions } from "./stream.js";
 import { BOARD_HTML, BOARD_SW_JS } from "./board.js";
 import { ensureVapidKeys, sendApprovalPush, sendTaskDonePush } from "./push.js";
 import { TowerService } from "./service.js";
@@ -87,6 +88,8 @@ class AuthThrottle {
 
 /** How often the server looks for agents that went quiet. */
 const SWEEP_INTERVAL_MS = 5_000;
+/** How often to look for events written by another process: a CLI beside a local server. */
+const WATCH_INTERVAL_MS = 1_000;
 
 /** Per-IP cap on authenticated writes (task/rule creation, push subscribe) — a token
  * holder can't flood the DB or spam workers by scripting the board endpoints. */
@@ -124,7 +127,7 @@ export async function connectStdio(server: McpServer): Promise<void> {
   await server.connect(transport);
 }
 
-export interface HttpOptions {
+export interface HttpOptions extends StreamOptions {
   port: number;
   /** Optional bearer token; when set, requests must send `Authorization: Bearer <token>`. */
   token?: string;
@@ -226,6 +229,11 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
   app.get("/api/board", (req, res) => {
     if (!authorize(req, res)) return;
     res.json(service.boardSnapshot());
+  });
+
+  const streams = createStreamHub(service, opts);
+  app.get("/api/stream", (req, res) => {
+    if (authorize(req, res)) streams.handle(req, res);
   });
 
   // Create a delegated task from the board (incl. mobile) — a worker picks it up.
@@ -334,9 +342,19 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
       }
     }, opts.sweepMs ?? SWEEP_INTERVAL_MS);
     reclaim.unref();
+    const watch = setInterval(() => {
+      service.store.events.announce();
+    }, opts.sweepMs ?? WATCH_INTERVAL_MS);
+    watch.unref();
     httpServer.on("close", () => {
-      clearInterval(sweeper);
-      clearInterval(reclaim);
+      for (const timer of [sweeper, reclaim, watch]) clearInterval(timer);
     });
+    // close() waits for every connection to end, and a stream only ends when told to.
+    const close = httpServer.close.bind(httpServer);
+    httpServer.close = (done) => {
+      for (const timer of [reclaim, watch]) clearInterval(timer);
+      streams.closeAll();
+      return close(done);
+    };
   });
 }

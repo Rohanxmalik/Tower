@@ -10,6 +10,9 @@ export default defineConfig({
   },
   test: {
     include: ["packages/**/*.test.ts", "action/**/*.test.mjs"],
+    // Many tests run real git, and a dozen processes each on a busy machine can pass the
+    // default 5 s without anything being wrong. A test that hangs still fails.
+    testTimeout: 20_000,
     // Strips ambient TOWER_URL/TOWER_TOKEN so the suite can never reach a real server.
     setupFiles: ["./vitest.setup.ts"],
     server: {

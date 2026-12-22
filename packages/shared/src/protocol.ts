@@ -698,6 +698,54 @@ export const PendingOutput = z.object({
 });
 export type PendingOutput = z.infer<typeof PendingOutput>;
 
+// ---------------------------------------------------------------------------
+// The push stream (HTTP only, not an MCP tool): GET /api/stream
+// ---------------------------------------------------------------------------
+
+export const EventType = z.enum(["message", "task_offered", "task_update", "claim_freed"]);
+export type EventType = z.infer<typeof EventType>;
+
+/** Something that should wake an agent. */
+export const TowerEvent = z.object({
+  /** The same thing twice has the same key: after a reconnect it can arrive again. */
+  key: z.string(),
+  type: EventType,
+  from: z.string(),
+  to: z.string(),
+  repo: z.string(),
+  body: z.string(),
+  createdAt: z.number().int(),
+  /** Pass this as `replyTo` to answer. Absent on an offer. */
+  messageId: z.string().optional(),
+  taskId: z.string().optional(),
+  replyTo: z.string().optional(),
+  threadId: z.string().optional(),
+  expectsReply: z.boolean().optional(),
+  files: z.array(z.string()).optional(),
+  size: TaskSize.optional(),
+});
+export type TowerEvent = z.infer<typeof TowerEvent>;
+
+export const StreamQuery = z.object({
+  agent: z.string().min(1),
+  session: z.string().min(1).optional(),
+  repo: z.string().min(1),
+  repoId: z.string().optional(),
+  projectId: z.string().optional(),
+  /** Answer once with JSON instead of holding the connection open. */
+  poll: z.enum(["1"]).optional(),
+});
+export type StreamQuery = z.infer<typeof StreamQuery>;
+
+/** The `poll=1` answer. Send `id` back as `Last-Event-ID` to carry on from there. */
+export const StreamPage = z.object({
+  id: z.string(),
+  /** Everything that is waiting, because the server couldn't tell where you were. */
+  reset: z.boolean(),
+  events: z.array(TowerEvent),
+});
+export type StreamPage = z.infer<typeof StreamPage>;
+
 /** Registry consumed by the MCP server to declare tools. */
 export const TOOL_SCHEMAS = {
   claim_intent: { input: ClaimIntentInput, output: ClaimIntentOutput },

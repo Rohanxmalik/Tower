@@ -6,6 +6,7 @@ import {
   type DelegatedTask,
   type SessionMode,
   type TaskStatus,
+  type TowerEvent,
 } from "@tower/shared";
 import { addressedTo, repoFilter, type RepoScope, type SqlPart, type SqlValue } from "./scope.js";
 
@@ -36,6 +37,7 @@ interface TaskRow {
   createdAt: number;
   updatedAt: number;
   leaseUntil: number | null;
+  offeredAt: number | null;
   attempts: number;
   files: string | null;
 }
@@ -60,6 +62,24 @@ function rowToTask(r: TaskRow): DelegatedTask {
     ...(r.attempts > 0 ? { attempts: r.attempts } : {}),
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
+  };
+}
+
+/** Names one offer. Offering the task again gives it a new key, so an old one is stale. */
+const offerKey = (r: TaskRow): string => `task:${r.id}:${r.offeredAt ?? r.createdAt}`;
+
+function offerOf(r: TaskRow): TowerEvent {
+  return {
+    key: offerKey(r),
+    type: "task_offered",
+    from: r.fromAgentId,
+    to: r.toAgentId,
+    repo: r.repo,
+    body: r.body,
+    createdAt: r.createdAt,
+    taskId: r.id,
+    ...(r.files != null ? { files: JSON.parse(r.files) as string[] } : {}),
+    ...(r.size != null ? { size: r.size as NonNullable<TowerEvent["size"]> } : {}),
   };
 }
 
@@ -185,20 +205,28 @@ export class TaskStore {
   private availableTo(caller: TaskCaller): SqlPart {
     const now = this.now();
     const mine = addressedTo(caller.agentId);
+    const held = this.notHeld(caller.agentId);
     const worker = caller.mode === "worker";
     return {
       sql:
-        `${mine.sql} AND NOT EXISTS (
-           SELECT 1 FROM task_holds h WHERE h.taskId = tasks.id AND h.agentId = ? AND h.until > ?)` +
+        `${mine.sql} AND ${held.sql}` +
         (worker
           ? ` AND (COALESCE(offeredAt, createdAt) <= ? OR NOT ${SESSION_COULD_TAKE_IT})`
           : ""),
       params: [
         ...mine.params,
-        caller.agentId,
-        now,
+        ...held.params,
         ...(worker ? [now - this.sessionFirstMs, now - SESSION_LIVE_MS] : []),
       ],
+    };
+  }
+
+  /** Nobody better placed has first call on it. */
+  private notHeld(agentId: string): SqlPart {
+    return {
+      sql: `NOT EXISTS (
+        SELECT 1 FROM task_holds h WHERE h.taskId = tasks.id AND h.agentId = ? AND h.until > ?)`,
+      params: [agentId, this.now()],
     };
   }
 
@@ -293,6 +321,81 @@ export class TaskStore {
       `INSERT OR REPLACE INTO task_holds (taskId, agentId, until) VALUES (?,?,?)`,
     );
     for (const agentId of agentIds) insert.run(taskId, agentId, this.now() + this.sessionFirstMs);
+  }
+
+  /** Agents whose wait is over while the task is still there. Forgets the wait. */
+  releaseHolds(): { taskId: string; agentId: string }[] {
+    const now = this.now();
+    const over = this.db
+      .prepare(
+        `SELECT h.taskId, h.agentId FROM task_holds h JOIN tasks t ON t.id = h.taskId
+         WHERE h.until <= ? AND t.status = 'open'`,
+      )
+      .all(now) as unknown as { taskId: string; agentId: string }[];
+    this.db.prepare(`DELETE FROM task_holds WHERE until <= ?`).run(now);
+    return over;
+  }
+
+  hasHoldsToRelease(): boolean {
+    const row = this.db.prepare(`SELECT 1 FROM task_holds WHERE until <= ? LIMIT 1`);
+    return row.get(this.now()) !== undefined;
+  }
+
+  // -- offers ---------------------------------------------------------------------
+
+  /** The event that offers this task, and where it is filed. */
+  offer(id: string): { event: TowerEvent; repoKey: string } | undefined {
+    const row = this.row(id);
+    return (
+      row && { event: offerOf(row), repoKey: row.repoKey ?? resolveRepoKey(undefined, row.repo) }
+    );
+  }
+
+  /**
+   * Is this offer still worth waking the agent for? Not if the task is gone or has been
+   * offered again since, and not if the agent would only be told to wait: it would give
+   * up, and it is sent an offer of its own when the time comes.
+   */
+  stillOffered(id: string, key: string, caller: TaskCaller): boolean {
+    const held = this.notHeld(caller.agentId);
+    const cap = this.withinCap(caller);
+    const row = this.db
+      .prepare(
+        `SELECT * FROM tasks WHERE id = ? AND status = 'open'
+           AND (approval IS NULL OR approval = 'approved') AND ${held.sql} AND ${cap.sql}`,
+      )
+      .get(id, ...held.params, ...cap.params) as unknown as TaskRow | undefined;
+    return row !== undefined && offerKey(row) === key;
+  }
+
+  /** What an agent that just arrived should be offered, oldest first. All that is sent to
+   * it by name, but no more broadcasts than it has room for: each one wakes it. */
+  openTo(caller: TaskCaller, scope: RepoScope): TowerEvent[] {
+    const repo = repoFilter(scope);
+    const mine = addressedTo(caller.agentId);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM tasks WHERE status = 'open' AND ${repo.sql} AND ${mine.sql}
+         ORDER BY createdAt, rowid`,
+      )
+      .all(...repo.params, ...mine.params) as unknown as TaskRow[];
+    let room = this.room(caller);
+    return rows
+      .filter((r) => !(r.toAgentId === "*" && r.fromAgentId === caller.agentId))
+      .filter((r) => this.stillOffered(r.id, offerKey(r), caller))
+      .filter((r) => r.toAgentId !== "*" || room-- > 0)
+      .map(offerOf);
+  }
+
+  private room({ agentId, sessionId, maxConcurrent }: TaskCaller): number {
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(?, (SELECT MAX(maxConcurrent) FROM sessions WHERE sessionId = ?), 1) - (
+           SELECT COUNT(*) FROM tasks WHERE status = 'accepted' AND assigneeAgentId = ?
+             AND leaseUntil IS NOT NULL) AS room`,
+      )
+      .get(maxConcurrent ?? null, sessionId ?? null, agentId);
+    return Number(row!.room);
   }
 
   /** Park an open task for human approval (remote-approve worker mode). Only an

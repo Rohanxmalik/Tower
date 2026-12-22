@@ -14,6 +14,8 @@ import type {
   Severity,
   Decision,
   DelegatedTask,
+  EventType,
+  TowerEvent,
   ListClaimsInput,
   GetDecisionsInput,
   Message,
@@ -23,11 +25,12 @@ import type {
 } from "@tower/shared";
 import { normalizeRepoUrl, resolveRepoKey } from "@tower/shared";
 import { releaseNotice, type ReleaseKind } from "../engine/notices.js";
+import { EventStore, type Audience, type Batch } from "./events.js";
 import { migrate } from "./migrations.js";
 import { addressedTo, repoFilter, type RepoScope, type SqlValue } from "./scope.js";
 import { SessionStore } from "./sessions.js";
 import { TaskStore, type AcceptResult, type TaskOutcome } from "./tasks.js";
-import { transaction } from "./tx.js";
+import { inTransaction, transaction } from "./tx.js";
 
 export type { RepoScope } from "./scope.js";
 
@@ -105,6 +108,7 @@ interface MessageRow {
   body: string;
   replyTo: string | null;
   createdAt: number;
+  expectsReply: number | null;
 }
 
 function rowToMessage(r: MessageRow): Message {
@@ -117,6 +121,27 @@ function rowToMessage(r: MessageRow): Message {
     body: r.body,
     ...(r.replyTo != null ? { replyTo: r.replyTo } : {}),
     createdAt: r.createdAt,
+    ...(r.expectsReply != null ? { expectsReply: r.expectsReply === 1 } : {}),
+  };
+}
+
+/** What a message looks like on the stream. A task is offered through its own event. */
+function messageEvent(
+  m: Message,
+  type: EventType = m.kind === "task_update" ? "task_update" : "message",
+): TowerEvent {
+  return {
+    key: m.id,
+    type,
+    from: m.fromAgentId,
+    to: m.toAgentId,
+    repo: m.repo,
+    body: m.body,
+    createdAt: m.createdAt,
+    messageId: m.id,
+    ...(m.replyTo ? { replyTo: m.replyTo } : {}),
+    ...(m.kind === "task_update" && m.replyTo ? { taskId: m.replyTo } : {}),
+    ...(m.expectsReply !== undefined ? { expectsReply: m.expectsReply } : {}),
   };
 }
 
@@ -172,6 +197,8 @@ export class TowerStore {
   /** Who is running, and who belongs to each repo. */
   readonly sessions: SessionStore;
   readonly tasks: TaskStore;
+  /** What the push stream sends, in order. */
+  readonly events: EventStore;
   private readonly db: DatabaseSyncType;
   private readonly now: () => number;
   private readonly ttlMs: number;
@@ -191,6 +218,7 @@ export class TowerStore {
     migrate(this.db);
     this.sessions = new SessionStore(this.db, this.now);
     this.tasks = new TaskStore(this.db, this.now, opts.sessionFirstMs);
+    this.events = new EventStore(this.db, this.now);
   }
 
   // -- claims ---------------------------------------------------------------
@@ -255,22 +283,40 @@ export class TowerStore {
    */
   sweepExpired(): number {
     const now = this.now();
-    // Collected before the update so their waiters can be told. Expiry is the release
-    // nobody calls anything for, which is exactly why it has to notify from here.
-    const expiring = (
-      this.db
-        .prepare(`SELECT id FROM claims WHERE status = 'active' AND expiresAt < ?`)
-        .all(now) as unknown as { id: string }[]
-    ).map((r) => r.id);
-    const res = this.db
-      .prepare(`UPDATE claims SET status = 'expired' WHERE status = 'active' AND expiresAt < ?`)
-      .run(now);
-    for (const id of expiring) this.notifyWaiters(id, "expired");
+    const expired = this.expiredClaims(now).length > 0 ? this.expireClaims(now) : 0;
     if (now - this.lastPruneAt >= PRUNE_INTERVAL_MS) {
       this.lastPruneAt = now;
       this.prune();
     }
-    return Number(res.changes);
+    return expired;
+  }
+
+  private expiredClaims(now: number): { id: string }[] {
+    return this.db
+      .prepare(`SELECT id FROM claims WHERE status = 'active' AND expiresAt < ?`)
+      .all(now) as unknown as { id: string }[];
+  }
+
+  /** Expiry is the release nobody calls anything for, which is exactly why it has to
+   * notify from here. Looks again inside the lock: another process may have done it. */
+  private expireClaims(now: number): number {
+    return this.transaction(() => {
+      const expiring = this.expiredClaims(now);
+      for (const { id } of expiring) this.endClaim(id, "expired");
+      return expiring.length;
+    });
+  }
+
+  /** End a claim and tell whoever was waiting for it: both, or neither. */
+  private endClaim(id: string, how: ReleaseKind, commitSha?: string): boolean {
+    return this.transaction(() => {
+      const res = this.db
+        .prepare(`UPDATE claims SET status = ?, commitSha = ? WHERE id = ? AND status = 'active'`)
+        .run(how, commitSha ?? null, id);
+      const changed = Number(res.changes) > 0;
+      if (changed) this.notifyWaiters(id, how, commitSha);
+      return changed;
+    });
   }
 
   /**
@@ -304,7 +350,6 @@ export class TowerStore {
     this.db.prepare(`DELETE FROM reads WHERE createdAt < ?`).run(cutoff);
     this.db.prepare(`DELETE FROM events WHERE createdAt < ?`).run(cutoff);
     this.db.prepare(`DELETE FROM threads WHERE updatedAt < ?`).run(cutoff);
-    this.db.prepare(`DELETE FROM task_holds WHERE until < ?`).run(this.now());
     // Finished tasks age out; open/accepted work is never dropped.
     this.db
       .prepare(`DELETE FROM tasks WHERE status IN ('done','failed') AND createdAt < ?`)
@@ -361,23 +406,11 @@ export class TowerStore {
   }
 
   completeClaim(id: string, commitSha?: string): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE claims SET status = 'completed', commitSha = ? WHERE id = ? AND status = 'active'`,
-      )
-      .run(commitSha ?? null, id);
-    const changed = Number(res.changes) > 0;
-    if (changed) this.notifyWaiters(id, "completed", commitSha);
-    return changed;
+    return this.endClaim(id, "completed", commitSha);
   }
 
   releaseClaim(id: string): boolean {
-    const res = this.db
-      .prepare(`UPDATE claims SET status = 'released' WHERE id = ? AND status = 'active'`)
-      .run(id);
-    const changed = Number(res.changes) > 0;
-    if (changed) this.notifyWaiters(id, "released");
-    return changed;
+    return this.endClaim(id, "released");
   }
 
   // -- waiters (refused agents, told when the blocker ends) -------------------
@@ -442,6 +475,7 @@ export class TowerStore {
         repo: w.repo,
         ...(w.repoKey ? { repoKey: w.repoKey } : {}),
         kind: "message",
+        eventType: "claim_freed",
         body,
       });
     }
@@ -474,9 +508,14 @@ export class TowerStore {
     repoKey?: string;
     /** Store-internal too: only this window of the agent should get it. */
     toSessionId?: string;
+    /** The window that sent it, which doesn't need telling. */
+    sessionId?: string | undefined;
+    /** How the stream announces it, when that isn't simply what kind it is. */
+    eventType?: EventType;
     kind: MessageKind;
     body: string;
     replyTo?: string;
+    expectsReply?: boolean | undefined;
   }): Message {
     const msg: Message = {
       id: randomUUID(),
@@ -487,25 +526,40 @@ export class TowerStore {
       body: input.body,
       ...(input.replyTo ? { replyTo: input.replyTo } : {}),
       createdAt: this.now(),
+      ...(input.expectsReply !== undefined ? { expectsReply: input.expectsReply } : {}),
     };
-    this.db
-      .prepare(
-        `INSERT INTO messages (id,repo,repoKey,fromAgentId,toAgentId,toSessionId,kind,body,replyTo,createdAt)
-         VALUES (?,?,?,?,?,?,?,?,?,?)`,
-      )
-      .run(
-        msg.id,
-        msg.repo,
-        input.repoKey ?? resolveRepoKey(input.repoId, input.repo, input.projectId),
-        msg.fromAgentId,
-        msg.toAgentId,
-        input.toSessionId ?? null,
-        msg.kind,
-        msg.body,
-        msg.replyTo ?? null,
-        msg.createdAt,
-      );
-    return msg;
+    const repoKey = input.repoKey ?? resolveRepoKey(input.repoId, input.repo, input.projectId);
+    return this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO messages (id,repo,repoKey,fromAgentId,toAgentId,toSessionId,kind,body,replyTo,createdAt,expectsReply)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          msg.id,
+          msg.repo,
+          repoKey,
+          msg.fromAgentId,
+          msg.toAgentId,
+          input.toSessionId ?? null,
+          msg.kind,
+          msg.body,
+          msg.replyTo ?? null,
+          msg.createdAt,
+          msg.expectsReply === undefined ? null : Number(msg.expectsReply),
+        );
+      // A task is announced once it exists as one: see offerTask.
+      if (msg.kind !== "task") {
+        this.events.append({
+          event: messageEvent(msg, input.eventType),
+          repoKey,
+          refId: msg.id,
+          toSessionId: input.toSessionId,
+          fromSessionId: input.sessionId,
+        });
+      }
+      return msg;
+    });
   }
 
   /**
@@ -627,9 +681,71 @@ export class TowerStore {
     return this.tasks.list(filter);
   }
 
-  /** Several writes that must all happen, or none. */
+  /** Several writes that must all happen, or none. Whoever is listening is told once they
+   * have: sooner, and they would look and find nothing. */
   transaction<T>(fn: () => T): T {
-    return transaction(this.db, fn);
+    const result = transaction(this.db, fn);
+    if (!inTransaction(this.db)) this.events.announce();
+    return result;
+  }
+
+  // -- the push stream --------------------------------------------------------------
+
+  /** Offer a task to whoever it is for, or to one agent whose turn has come. */
+  offerTask(
+    id: string,
+    opts: { toAgentId?: string; fromSessionId?: string | undefined } = {},
+  ): void {
+    const offer = this.tasks.offer(id);
+    if (!offer) return;
+    this.events.append({
+      event: { ...offer.event, ...(opts.toAgentId ? { to: opts.toAgentId } : {}) },
+      repoKey: offer.repoKey,
+      refId: id,
+      fromSessionId: opts.fromSessionId,
+    });
+  }
+
+  /** Events since `seq` that are still worth sending to this agent. */
+  eventsAfter(seq: number, to: Audience): Batch {
+    const batch = this.events.after(seq, to);
+    return {
+      ...batch,
+      events: batch.events.filter(
+        ({ event, refId }) =>
+          event.type !== "task_offered" || this.tasks.stillOffered(refId, event.key, to),
+      ),
+    };
+  }
+
+  /** For an agent that just arrived: its unread mail, and the tasks it could take. Marks
+   * nothing read, because sending is not the same as being heard. */
+  waitingFor(to: Audience): TowerEvent[] {
+    const repo = repoFilter(to);
+    const mine = addressedTo(to.agentId);
+    const session = to.sessionId ?? null;
+    const mail = this.db
+      .prepare(
+        `SELECT messages.*, (SELECT type FROM events WHERE refId = messages.id LIMIT 1) AS eventType
+         FROM messages
+         WHERE fromAgentId != ? AND kind != 'task' AND ${mine.sql} AND ${repo.sql}
+           AND (toSessionId IS NULL OR ? IS NULL OR toSessionId = ?)
+           AND NOT EXISTS (
+             SELECT 1 FROM message_reads r WHERE r.messageId = messages.id AND r.agentId = ?)
+         ORDER BY createdAt, rowid`,
+      )
+      .all(
+        to.agentId,
+        ...mine.params,
+        ...repo.params,
+        session,
+        session,
+        to.agentId,
+      ) as unknown as (MessageRow & { eventType: EventType | null })[];
+    return [
+      ...mail.map((m) => messageEvent(rowToMessage(m), m.eventType ?? undefined)),
+      ...this.tasks.openTo(to, to),
+    ].sort((a, b) => a.createdAt - b.createdAt);
   }
 
   // -- worker presence ------------------------------------------------------

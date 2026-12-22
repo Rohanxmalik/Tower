@@ -178,6 +178,25 @@ export class SessionStore {
       .all(this.now() - windowMs) as unknown as Session[];
   }
 
+  /** The windows and workers that are there now, for the board. No session ids: whoever has
+   * one can act as that window. `quietSince` is set for one that holds a task: when it, or
+   * the task, last moved. */
+  present(): { agentId: string; mode: SessionMode; quietSince?: number }[] {
+    return this.db
+      .prepare(
+        `SELECT s.agentId, s.mode, MAX(COALESCE(s.lastToolAt, 0), t.updatedAt) AS quietSince
+         FROM sessions s
+         LEFT JOIN tasks t ON t.status = 'accepted' AND t.assigneeSessionId = s.sessionId
+         WHERE s.lastSeen >= ? GROUP BY s.sessionId, s.agentId ORDER BY s.agentId, s.mode`,
+      )
+      .all(this.now() - SESSION_LIVE_MS)
+      .map((r) => ({
+        agentId: String(r.agentId),
+        mode: r.mode as SessionMode,
+        ...(r.quietSince === null ? {} : { quietSince: Number(r.quietSince) }),
+      }));
+  }
+
   /** Sessions seen within `windowMs` on the repo a row is filed under: by its key, or by
    * its name when one side knows no more than that. Same rule as SAME_REPO in tasks.ts. */
   near(repoKey: string, repo: string, windowMs: number): Session[] {

@@ -101,10 +101,12 @@ export interface BoardSnapshot {
   workers: Worker[];
   /** Pinned team rules (decisions tagged "rule") — every delegated prompt carries them. */
   rules: Decision[];
-  /** Conversations, the 50 most recently active. */
+  /** The windows and workers that are there right now, and how each can be reached. */
+  sessions: ReturnType<TowerStore["sessions"]["present"]>;
+  /** Conversations, the most recently active. */
   threads: ThreadSummary[];
   /** Turn limits people have set for whole repos. */
-  turnSettings: { repoKey: string; turns: number }[];
+  turnSettings: { repoKey: string; repo?: string; turns: number }[];
   /** Server clock (ms) so the board can render TTL countdowns without clock skew. */
   now: number;
 }
@@ -525,6 +527,7 @@ export class TowerService {
       tasks: this.store.listTasks({ limit: 100 }),
       workers: this.store.listWorkers(WORKER_CONNECTED_MS, WORKER_ONLINE_MS),
       rules: this.store.getDecisions({ tags: ["rule"] }).slice(0, 20),
+      sessions: this.store.sessions.present(),
       threads: this.conversations.summaries(),
       turnSettings: this.store.threads.allRepoTurns(),
       now: Date.now(),

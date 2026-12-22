@@ -15,12 +15,34 @@ export interface Thread extends TurnState {
   activeAt: number;
 }
 
+/** A line of a conversation, short enough to be sent to every board every two seconds. */
+export interface Line {
+  from: string;
+  to: string;
+  kind: string;
+  body: string;
+  at: number;
+  held?: true;
+}
+
+/** Who last let it go on, and when. An agent with a shell can reach that button too, so
+ * people should see it being pressed. */
+export interface SteppedIn {
+  who: string;
+  at: number;
+}
+
 /** A thread as the board shows it, still without its limit worked out. */
 export interface ThreadRow extends Thread {
   participants: string[];
   held: number;
   updatedAt: number;
+  steppedIn?: SteppedIn;
+  recent: Line[];
 }
+
+const LINES = 4;
+const LINE_CHARS = 280;
 
 const TURNS = "turns";
 const COLUMNS = `id, pairKey, repoKey, repo, turns, turnLimit, lastSpeaker, needsHuman, activeAt`;
@@ -98,29 +120,52 @@ export class ThreadStore {
       );
   }
 
+  stepIn(id: string, who: string): void {
+    this.db
+      .prepare(`UPDATE threads SET steppedInBy = ?, steppedInAt = ? WHERE id = ?`)
+      .run(who, this.now(), id);
+  }
+
   /** The newest threads, or the one asked for. */
   list(limit: number, id?: string): ThreadRow[] {
     const rows = this.db
       .prepare(
-        `SELECT ${COLUMNS}, updatedAt FROM threads WHERE ? IS NULL OR id = ?
+        `SELECT ${COLUMNS}, updatedAt, steppedInBy, steppedInAt FROM threads WHERE ? IS NULL OR id = ?
          ORDER BY updatedAt DESC, rowid DESC LIMIT ?`,
       )
-      .all(id ?? null, id ?? null, limit) as unknown as ThreadRow[];
+      .all(id ?? null, id ?? null, limit) as unknown as (Omit<ThreadRow, "steppedIn"> & {
+      steppedInBy: string | null;
+      steppedInAt: number | null;
+    })[];
     const messages = this.db.prepare(
-      `SELECT fromAgentId, toAgentId, heldAt FROM messages
+      `SELECT fromAgentId, toAgentId, heldAt, kind, substr(body, 1, ${LINE_CHARS + 1}) AS body,
+              createdAt
+       FROM messages
        WHERE threadId = ? AND COALESCE(origin, 'agent') IN ('agent', 'human')
        ORDER BY createdAt, rowid`,
     );
-    return rows.map((row) => {
+    return rows.map(({ steppedInBy, steppedInAt, ...row }) => {
       const said = messages.all(row.id) as unknown as {
         fromAgentId: string;
         toAgentId: string;
         heldAt: number | null;
+        kind: string;
+        body: string;
+        createdAt: number;
       }[];
       return {
         ...row,
         participants: parties(said.flatMap((m) => [m.fromAgentId, m.toAgentId])),
         held: said.filter((m) => m.heldAt !== null).length,
+        ...(steppedInAt ? { steppedIn: { who: steppedInBy ?? "board", at: steppedInAt } } : {}),
+        recent: said.slice(-LINES).map((m) => ({
+          from: m.fromAgentId,
+          to: m.toAgentId,
+          kind: m.kind,
+          body: m.body.length > LINE_CHARS ? `${m.body.slice(0, LINE_CHARS)}…` : m.body,
+          at: m.createdAt,
+          ...(m.heldAt !== null ? { held: true as const } : {}),
+        })),
       };
     });
   }
@@ -174,10 +219,14 @@ export class ThreadStore {
     ];
   }
 
-  allRepoTurns(): { repoKey: string; turns: number }[] {
+  allRepoTurns(): { repoKey: string; repo?: string; turns: number }[] {
     return this.db
-      .prepare(`SELECT repoKey, value FROM settings WHERE key = ? ORDER BY repoKey`)
+      .prepare(`SELECT repoKey, repo, value FROM settings WHERE key = ? ORDER BY repoKey`)
       .all(TURNS)
-      .map((r) => ({ repoKey: String(r.repoKey), turns: Number(r.value) }));
+      .map((r) => ({
+        repoKey: String(r.repoKey),
+        ...(r.repo ? { repo: String(r.repo) } : {}),
+        turns: Number(r.value),
+      }));
   }
 }

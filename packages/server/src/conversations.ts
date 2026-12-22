@@ -33,11 +33,11 @@ import {
 import type { Policy } from "./engine/sequencer.js";
 import type { RepoScope } from "./store/scope.js";
 import type { TowerStore } from "./store/sqlite.js";
-import type { Thread, ThreadRow } from "./store/threads.js";
+import type { Line, SteppedIn, Thread, ThreadRow } from "./store/threads.js";
 
 const MESSAGES_PER_MIN = 10;
 const MINUTE_MS = 60_000;
-const BOARD_THREADS = 50;
+const BOARD_THREADS = 30;
 
 /** What the transport knows about who is sending. Names in a request prove nothing. */
 export interface Sender {
@@ -56,6 +56,9 @@ export interface ThreadSummary {
   needsHuman?: HeldReason;
   held: number;
   updatedAt: number;
+  steppedIn?: SteppedIn;
+  /** The last few lines, oldest first. */
+  recent: Line[];
 }
 
 export interface ConversationOptions {
@@ -76,6 +79,8 @@ export interface Placement {
   threadId: string;
   /** The person sending it, which an old name doesn't say by itself. */
   fromPerson: string;
+  /** Where to file it, when that isn't what the message itself says. */
+  repoKey?: string;
   held?: HeldReason;
   /** Set when this message is what paused the conversation. */
   nowPaused?: boolean;
@@ -134,9 +139,13 @@ export class Conversations {
       return { id, fromPerson, threadId: this.store.threads.current(key)?.id ?? id };
     }
     if (origin === "human") {
-      const thread = this.answered(input, named) ?? this.live(key) ?? this.started(id, key, input);
-      this.restart({ ...thread, activeAt: this.store.now() });
-      return { id, fromPerson, threadId: thread.id };
+      const answered = this.answered(input, named);
+      const thread = answered ?? this.live(key) ?? this.started(id, key, input);
+      this.restart({ ...thread, activeAt: this.store.now() }, fromPerson);
+      // Beside what it answers: the board only knows a name for the repo, and the agents in
+      // this conversation may be looking under its id.
+      const repoKey = answered?.repoKey;
+      return { id, fromPerson, threadId: thread.id, ...(repoKey ? { repoKey } : {}) };
     }
     const thread = this.live(key) ?? this.started(id, key, input);
     const speaker = { agentId: input.fromAgentId, person: fromPerson, sessionId: input.sessionId };
@@ -237,11 +246,12 @@ export class Conversations {
   }
 
   /** A person has stepped in: the counts start over and what was held goes out. */
-  private restart(thread: Thread): void {
+  private restart(thread: Thread, who: string): void {
     // Now, or after an hour of silence the next message would start another conversation,
     // without the limit a person has just set here.
     const activeAt = this.store.now();
     this.store.threads.save({ ...thread, turns: 0, lastSpeaker: null, needsHuman: null, activeAt });
+    this.store.threads.stepIn(thread.id, who);
     this.store.messages.settle(thread.pairKey, personsIn(thread.pairKey));
     this.store.messages.release(thread.id, ({ id, kind, sessionId }) => {
       if (kind !== "task") return;
@@ -255,9 +265,9 @@ export class Conversations {
     return this.store.threads.resolveId(idOrPrefix.replace(/(…|\.\.\.)$/, ""));
   }
 
-  /** "Continue" on the board. */
-  resume(threadId: string): boolean {
-    return this.change(threadId, (thread) => this.restart(thread));
+  /** "Continue" on the board. `who` when the server knows whose token that was. */
+  resume(threadId: string, who = "board"): boolean {
+    return this.change(threadId, (thread) => this.restart(thread, who));
   }
 
   stop(threadId: string): boolean {
@@ -267,12 +277,12 @@ export class Conversations {
   }
 
   /** A higher limit is a person's answer to a conversation that ran into the old one. */
-  setThreadLimit(threadId: string, turnLimit: number): boolean {
+  setThreadLimit(threadId: string, turnLimit: number, who = "board"): boolean {
     return this.change(threadId, (thread) => {
       const enough = turnLimit >= this.limitOf(thread) && turnLimit > thread.turns;
       const changed = { ...thread, turnLimit, activeAt: this.store.now() };
       this.store.threads.save(changed);
-      if (thread.needsHuman === "limit" && enough) this.restart(changed);
+      if (thread.needsHuman === "limit" && enough) this.restart(changed, who);
     });
   }
 
@@ -317,6 +327,8 @@ export class Conversations {
       ...(row.needsHuman ? { needsHuman: row.needsHuman } : {}),
       held: row.held,
       updatedAt: row.updatedAt,
+      ...(row.steppedIn ? { steppedIn: row.steppedIn } : {}),
+      recent: row.recent,
     };
   }
 

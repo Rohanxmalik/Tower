@@ -217,6 +217,8 @@ function addMissingColumns(db: DatabaseSync): void {
   add("threads", "pairKey");
   add("threads", "repo");
   add("threads", "activeAt", "INTEGER");
+  add("threads", "steppedInBy");
+  add("threads", "steppedInAt", "INTEGER");
   add("settings", "repo");
   add("sessions", "repoLabel");
   add("sessions", "listeningAt", "INTEGER");

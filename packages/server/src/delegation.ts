@@ -74,13 +74,14 @@ export class Delegation {
     const origin = this.conversations.origin(message, sender);
     if (origin !== "human") this.conversations.checkRate(input.fromAgentId);
     const placed = this.conversations.place(message, origin, named);
-    const { id, threadId, held, fromPerson } = placed;
+    const { id, threadId, held, fromPerson, repoKey } = placed;
     const asker =
       replyTo && input.kind !== "task"
         ? this.store.messages.windowThatSent(replyTo, input.toAgentId)
         : undefined;
     this.store.sendMessage({
       ...message,
+      ...(repoKey ? { repoKey } : {}),
       ...(asker ? { toSessionId: asker } : {}),
       id,
       threadId,

@@ -113,7 +113,7 @@ describe("limits set by people", () => {
     const thread = chat(1)[0]!.threadId!;
     await post("/api/thread/limit", { threadId: thread, turns: 6 });
     expect(chat(6, 1, thread).at(-1)!.held).toBe(true);
-    expect(service.boardSnapshot().turnSettings).toContainEqual({ repoKey: repo, turns: 15 });
+    expect(service.boardSnapshot().turnSettings).toContainEqual({ repoKey: repo, repo, turns: 15 });
   });
 
   it("continue releases what was held, stop holds everything", async () => {

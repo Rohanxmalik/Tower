@@ -96,18 +96,18 @@ function limitRoutes(app: Express, service: TowerService, gate: RouteGate): void
     res.json({ ok: true });
   });
   const threadNeeds = "threadId and turns are required";
-  route(app, gate, "/api/thread/limit", ThreadLimitInput, threadNeeds, (input, res) => {
+  route(app, gate, "/api/thread/limit", ThreadLimitInput, threadNeeds, (input, res, caller) => {
     if (unconfirmed(input)) return askFirst(res, input.turns);
     changeThread(service, res, input.threadId, (id) =>
-      service.conversations.setThreadLimit(id, input.turns),
+      service.conversations.setThreadLimit(id, input.turns, caller.person),
     );
   });
 }
 
 function buttonRoutes(app: Express, service: TowerService, gate: RouteGate): void {
   const needs = "threadId is required";
-  route(app, gate, "/api/thread/continue", ThreadInput, needs, ({ threadId }, res) => {
-    changeThread(service, res, threadId, (id) => service.conversations.resume(id));
+  route(app, gate, "/api/thread/continue", ThreadInput, needs, ({ threadId }, res, caller) => {
+    changeThread(service, res, threadId, (id) => service.conversations.resume(id, caller.person));
   });
   route(app, gate, "/api/thread/stop", ThreadInput, needs, ({ threadId }, res) => {
     changeThread(service, res, threadId, (id) => service.conversations.stop(id));

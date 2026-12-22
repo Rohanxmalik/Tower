@@ -1,6 +1,5 @@
 import { describe, it, expect } from "vitest";
-import vm from "node:vm";
-import { BOARD_HTML } from "./board.js";
+import { renderBoard, type Node } from "./board.test-helpers.js";
 
 /**
  * The board is ~800 lines of browser JS inside a template string, and nothing executed
@@ -11,90 +10,6 @@ import { BOARD_HTML } from "./board.js";
  * This runs the board's own script against a minimal DOM. It won't catch styling, but it
  * catches "the page throws on load", which is the failure that matters.
  */
-interface Node {
-  tagName: string;
-  className: string;
-  children: Node[];
-  textContent: string;
-  appendChild(c: Node): Node;
-  replaceChildren(...c: Node[]): void;
-  setAttribute(k: string, v: string): void;
-  addEventListener(): void;
-  options: Node[];
-  value: string;
-}
-
-function makeNode(tag: string): Node {
-  const node = {
-    tagName: tag,
-    className: "",
-    children: [] as Node[],
-    _text: "",
-    options: [] as Node[],
-    value: "",
-    hidden: false,
-    disabled: false,
-    dataset: {},
-    style: {},
-    attrs: {} as Record<string, string>,
-    appendChild(c: Node) {
-      this.children.push(c);
-      return c;
-    },
-    replaceChildren(...c: Node[]) {
-      this.children = c;
-    },
-    setAttribute(k: string, v: string) {
-      this.attrs[k] = v;
-    },
-    addEventListener() {},
-    get textContent(): string {
-      return this._text || this.children.map((c) => c.textContent).join("");
-    },
-    set textContent(v: string) {
-      this._text = String(v);
-      this.children = [];
-    },
-  };
-  return node as unknown as Node;
-}
-
-function renderBoard(snapshot: Record<string, unknown>): Record<string, Node> {
-  const byId: Record<string, Node> = {};
-  const ctx: Record<string, unknown> = {
-    document: {
-      createElement: makeNode,
-      getElementById: (id: string) => (byId[id] ??= makeNode("div")),
-      addEventListener() {},
-      querySelectorAll: () => [],
-      querySelector: () => null,
-      body: makeNode("body"),
-    },
-    window: { addEventListener() {}, matchMedia: () => ({ matches: false }) },
-    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-    fetch: async () => ({ ok: true, json: async () => ({}) }),
-    setInterval() {},
-    setTimeout() {},
-    clearInterval() {},
-    console,
-    location: { origin: "http://x", href: "http://x" },
-    navigator: {},
-  };
-  ctx.globalThis = ctx;
-  ctx.self = ctx;
-  vm.createContext(ctx);
-
-  const script = /<script>([\s\S]*?)<\/script>/.exec(BOARD_HTML)?.[1] ?? "";
-  // `render` is closure-scoped; expose a handle from inside the closure.
-  const hooked = script.replace(
-    "function render(data) {",
-    "globalThis.__render = function (d) { return render(d); };\n  function render(data) {",
-  );
-  vm.runInContext(hooked, ctx);
-  (ctx.__render as (d: unknown) => void)(snapshot);
-  return byId;
-}
-
 function tableOf(host: Node | undefined): { head: string[]; rows: string[][] } | null {
   const t = host?.children[0];
   if (!t || t.tagName !== "table") return null;

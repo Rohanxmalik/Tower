@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { built, runHook } from "./identity.test-helpers.js";
@@ -34,6 +35,17 @@ describe.skipIf(!built)("the hooks use one address and one window id", { timeout
       runner: "interactive",
     });
     expect(row.personKey).toMatch(/^[0-9a-f]{16}$/);
+  });
+
+  it("don't pass on a login that stands in the clone's address", async () => {
+    const origin = "https://bob:ghp_secret@github.com/acme/app.git";
+    execFileSync("git", ["remote", "add", "origin", origin], { cwd: dir });
+    await start("first", "startup");
+    local((svc) => {
+      const [worker] = svc.boardSnapshot().workers;
+      expect(worker!.repo).toBe("github.com/acme/app");
+      expect(JSON.stringify(svc.store.listWorkers(60_000, 60_000))).not.toContain("ghp_secret");
+    });
   });
 
   it("SessionStart passes on the server's warning about a shared name", async () => {

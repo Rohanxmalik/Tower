@@ -148,6 +148,41 @@ describe("tapping", () => {
     expect(board.focused()).toBe(head());
   });
 
+  it("doesn't take the cursor from somebody who is writing elsewhere", async () => {
+    chat(7);
+    send("carol/claude", "bob", "unrelated");
+    let answer = (): void => {};
+    const waiting = new Promise<void>((resolve) => (answer = resolve));
+    const board = openBoard(snapshot(), async () => {
+      await waiting;
+      return { status: 400, body: { error: "Up to 50 replies", confirm: true } };
+    });
+    board.find("threads", "button", "carol/claude").fire("click");
+    const select = board.find("turns", "select", "Agents on");
+    select.value = "50";
+    select.fire("change");
+    const set = board.find("turns", "button", "Set");
+    board.focus(set);
+    set.fire("click");
+    const input = board.find("threads", "input", "write to them");
+    board.focus(input);
+    answer();
+    await settle();
+    expect(board.focused()).toBe(input);
+    board.focus(null);
+    board.render(snapshot());
+    expect(text(board, "turns")).toContain("Up to 50 replies");
+  });
+
+  it("finds Send again after a redraw", () => {
+    chat(7);
+    const board = openBoard(snapshot());
+    const send = () => board.find("threads", "button", "Send");
+    board.focus(send());
+    board.render(snapshot());
+    expect(board.focused()).toBe(send());
+  });
+
   it("sign out takes everything off the screen", () => {
     const board = openBoard(snapshot());
     board.byId.forget!.fire("click");
@@ -253,6 +288,7 @@ describe("the turn limit on the board", () => {
     running("alice/claude", repo);
     running("bob/claude", "github.com/acme/site");
     send("alice/claude", "bob", "hi", { repo: "whatever a model calls it" });
+    running("carol/claude", "https://github.com/Acme/App.git"); // the same one
     service.conversations.setRepoTurns({ repo }, 10);
     const board = openBoard(snapshot());
     expect(board.find("turns", "select", repo).value).toBe("10");
@@ -297,13 +333,13 @@ describe("who can be reached", () => {
 
 describe("names", () => {
   it("a person who writes under their own name isn't who the next reply is for", () => {
-    const { threadId } = chat(7)[0]!;
-    human("bob/claude", "go on", {}, threadId, "dana");
-    human("bob/claude", "and hurry", {}, threadId, "dana");
+    const { threadId } = chat(6)[0]!;
+    human("alice/claude", "go on", {}, threadId, "dana");
+    human("alice/claude", "and hurry", {}, threadId, "dana");
     const board = openBoard(snapshot());
     board.find("threads", "button", "alice/claude").fire("click");
     const to = board.find("threads", "select", "who to write to");
-    expect(to.value).toBe("alice/claude"); // the last agent that said something
+    expect(to.value).toBe("bob/claude"); // the last agent that said something
     expect(to.textContent).not.toContain("dana");
     expect(text(board, "threads")).toContain("dana: and hurry");
   });

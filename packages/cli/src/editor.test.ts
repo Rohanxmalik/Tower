@@ -21,7 +21,7 @@ const windows: Window[] = [];
 
 beforeEach(async () => {
   dir = makeRepo();
-  service = new TowerService({ store: new TowerStore() });
+  service = new TowerService({ store: new TowerStore({ sessionFirstMs: 0 }) });
   server = await startHttp(service, { port: 0 });
   remote = { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp` };
   const alice = {
@@ -233,5 +233,36 @@ describe("the server beside an editor", () => {
     )) as { protocolVersion: string };
     expect(protocolVersion).not.toBe("2026-07-28");
     expect(protocolVersion < "2026").toBe(true);
+  });
+});
+
+describe("a task that a worker is asking a person about", () => {
+  const worker = {
+    agentId: "bob/cmd",
+    sessionId: "w1",
+    mode: "worker",
+    runner: "cmd",
+    status: "ok",
+  } as const;
+
+  it("is no sign that this window doesn't hear", async () => {
+    let ahead = 0;
+    const now = () => Date.now() + ahead;
+    const window = await open({ timing: { heartbeatMs: 30 }, now });
+    const offered = (count: number) =>
+      vi.waitFor(() => expect(window.notes).toHaveLength(count), 5_000);
+    const sixMinutesOn = async () => {
+      ahead += 6 * 60_000;
+      await new Promise((resolve) => setTimeout(resolve, 400)); // a few heartbeats
+      return window.logs.some((line) => line.includes("may not be hearing"));
+    };
+    const parked = fromAlice({ kind: "task", body: "one" });
+    await offered(1);
+    service.heartbeatWorker({ ...worker, ...scope() });
+    expect(service.requestApproval({ taskId: parked, ...worker }).ok).toBe(true);
+    expect(await sixMinutesOn()).toBe(false);
+    fromAlice({ kind: "task", body: "two" });
+    await offered(2);
+    expect(await sixMinutesOn()).toBe(true); // nobody touched this one
   });
 });

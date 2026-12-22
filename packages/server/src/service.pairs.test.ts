@@ -475,6 +475,49 @@ describe("what a person does to a conversation", () => {
     expect(send("alice/claude", "dana", "go on then").held).toBeUndefined();
   });
 
+  it("lowering it doesn't, not even when the hour that total is about has passed", () => {
+    service.conversations.setRepoTurns({ repo }, 10);
+    service.store.sessions.join({ repo }, "dana");
+    // A hundred in an hour, to people who never answer, is what ten turns allow.
+    let last = send("alice/claude", "dana", remark(0));
+    for (let i = 1; i < 130 && !last.held; i++) {
+      last = send("alice/claude", i % 2 ? "carol" : "dana", remark(i));
+    }
+    expect(last.heldReason).toBe("limit");
+    clock.t += 2 * HOUR;
+    service.conversations.setRepoTurns({ repo }, 6);
+    expect(threads().find((t) => t.id === last.threadId)).toMatchObject({ held: 1 });
+  });
+
+  it("nothing goes out to two who were stopped since, whoever else is let go", () => {
+    saidTooMuch(300);
+    const paused = send("alice/claude", "dana", "and now?").threadId!;
+    clock.t += 2 * HOUR;
+    service.conversations.stop(send("dana/claude", "alice", "hello?").threadId!);
+    const at = () => threads().find((t) => t.id === paused)!;
+    service.conversations.setRepoTurns({ repo }, 10); // would be enough
+    expect(at().held).toBe(1);
+    const bob = send("bob/claude", "alice", "hi").threadId!;
+    service.conversations.resume(bob); // starts alice's count again
+    expect(at().held).toBe(1);
+  });
+
+  it("one that was stopped is shown for as long as it holds something", () => {
+    const { threadId } = chat(1)[0]!;
+    service.conversations.stop(threadId!);
+    const more = () => {
+      for (let i = 0; i < 31; i++) {
+        service.store.sessions.join({ repo }, `p${i}`);
+        send(`p${i}/claude`, "carol", remark(i));
+      }
+    };
+    more();
+    expect(threads().map((t) => t.id)).not.toContain(threadId);
+    chat(1, 1);
+    more();
+    expect(threads().find((t) => t.id === threadId)).toMatchObject({ held: 1 });
+  });
+
   it("one that needs a person stays on the board, however many come after it", () => {
     const paused = chat(7)[0]!.threadId;
     for (let i = 0; i < 40; i++) {

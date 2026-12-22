@@ -10,7 +10,12 @@ import {
   type EditorOptions,
   type TowerService,
 } from "@tower/server";
-import { ListTasksOutput, runnerFromClient, type ToolName } from "@tower/shared";
+import {
+  ListTasksOutput,
+  runnerFromClient,
+  type DelegatedTask,
+  type ToolName,
+} from "@tower/shared";
 import { Channel } from "./channel.js";
 import { whoAt, type Identity } from "./identity.js";
 import { buildService, loadPolicy, storeProblem } from "./lib.js";
@@ -39,6 +44,8 @@ export interface EditorDeps {
   log: (line: string) => void;
   subscribe?: typeof subscribeToTower;
   timing?: SubscribeOptions["timing"];
+  /** Tests: the clock by which an offer goes unanswered. */
+  now?: () => number;
   stdin?: Readable;
   stdout?: Writable;
 }
@@ -47,7 +54,7 @@ export interface EditorDeps {
 interface Backend {
   server(editor: EditorOptions): McpServer;
   markRead(self: Self, ids: string[]): Promise<void>;
-  openTasks(): Promise<{ id: string }[]>;
+  openTasks(): Promise<DelegatedTask[]>;
   /** Passed on to `subscribe`. */
   source: Pick<SubscribeOptions, "remote" | "service">;
   close(): Promise<void>;
@@ -137,8 +144,10 @@ export async function serveEditor(cwd: string, args: EditorArgs, deps: EditorDep
             params: { ...note },
           }),
         markRead: (ids) => backend.markRead(me, ids),
-        isOpen: async (id) => (await backend.openTasks()).some((task) => task.id === id),
+        // One that a worker has asked a person about isn't waiting for this window.
+        isOpen: async (id) => (await backend.openTasks()).some((t) => t.id === id && !t.approval),
         members: loadPolicy(cwd).members,
+        ...(deps.now ? { now: deps.now } : {}),
         log,
       });
     }

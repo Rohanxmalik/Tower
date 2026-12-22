@@ -47,7 +47,8 @@ export interface ThreadRow extends Thread {
   recent: Line[];
 }
 
-/** So many that need a person are shown, whatever has been said elsewhere since. */
+/** So many that hold something for a person to release are shown, whatever has been said
+ * elsewhere since. */
 const MAX_PAUSED = 50;
 const LINES = 4;
 const LINE_CHARS = 280;
@@ -163,7 +164,8 @@ export class ThreadStore {
              SELECT rowid FROM (
                SELECT rowid FROM threads ORDER BY updatedAt DESC, rowid DESC LIMIT ?)
              UNION SELECT rowid FROM (
-               SELECT rowid FROM threads WHERE needsHuman IS NOT NULL
+               SELECT rowid FROM threads WHERE needsHuman IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM messages m WHERE m.threadId = threads.id AND m.heldAt IS NOT NULL)
                ORDER BY updatedAt DESC, rowid DESC LIMIT ?)) END
          ORDER BY updatedAt DESC, rowid DESC`,
       )

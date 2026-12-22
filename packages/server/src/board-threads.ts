@@ -79,7 +79,7 @@ export const THREADS_JS = String.raw`
     var key = focusNext || (at && at.getAttribute && at.getAttribute("data-key"));
     focusNext = null;
     keyed = byName();
-    return key;
+    return handsOn(document.body) ? null : key; // they are writing somewhere else by now
   }
   function giveFocus(key) {
     if (!key) return;
@@ -205,7 +205,7 @@ export const THREADS_JS = String.raw`
     function keep() { drafts[t.id] = { to: to.value, text: text.value }; }
     text.addEventListener("input", keep);
     to.addEventListener("change", keep);
-    var send = el("button", "btn-go", "Send");
+    var send = mark(el("button", "btn-go", "Send"), "send:" + t.id);
     send.setAttribute("type", "submit");
     send.disabled = Boolean(busy[t.id]);
     form.appendChild(to); form.appendChild(text); form.appendChild(send);

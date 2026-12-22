@@ -36,7 +36,10 @@ export interface Window {
 export async function openWindow(
   cwd: string,
   args: EditorArgs,
-  opts: { session: string; env?: NodeJS.ProcessEnv; name?: string; timing?: EditorDeps["timing"] },
+  opts: { session: string; env?: NodeJS.ProcessEnv; name?: string } & Pick<
+    EditorDeps,
+    "timing" | "now"
+  >,
 ): Promise<Window> {
   const { stdin, stdout, transport } = pipes();
   const logs: string[] = [];
@@ -46,6 +49,7 @@ export async function openWindow(
     stdin,
     stdout,
     ...(opts.timing ? { timing: opts.timing } : {}),
+    ...(opts.now ? { now: opts.now } : {}),
   });
   const client = new Client({ name: opts.name ?? "claude-code", version: "2.1.355" });
   const notes: ChannelNote[] = [];

@@ -363,7 +363,7 @@ export class Conversations {
       const keys = named ? this.store.threads.keysNamed(scope.repo) : keysFor(scope);
       const waiting = this.store.threads
         .atLimitOf(keys)
-        .map((thread) => ({ thread, before: this.limitOf(thread) }));
+        .map((thread) => ({ thread, before: this.limitItWaitsAt(thread) }));
       this.store.threads.setRepoTurns(keys, scope.repo, turns);
       for (const { thread, before } of waiting) this.afterChange(thread, before, who);
     });
@@ -372,6 +372,7 @@ export class Conversations {
   /** The repo's limit has changed: does what this conversation waits at give way now? It may
    * be another limit altogether, such as that on broadcasts in an hour. */
   private afterChange(thread: Thread, before: number, who: string): void {
+    if (this.limitItWaitsAt(thread) <= before) return; // lower is no reason to go on
     if (thread.tooMuchBy !== null) {
       const still = this.saidTooMuch(thread.tooMuchBy, thread.repoKey, thread.repo);
       if (!still && !this.isStopped(thread)) this.letGo(thread);
@@ -382,6 +383,13 @@ export class Conversations {
 
   private repoTurns(repoKey: string, repo: string): number {
     return this.store.threads.repoTurns(repoKey, repo) ?? DEFAULT_TURNS;
+  }
+
+  /** A person's total goes by the repo's limit, whatever this conversation has of its own. */
+  private limitItWaitsAt(thread: Thread): number {
+    return thread.tooMuchBy === null
+      ? this.limitOf(thread)
+      : this.repoTurns(thread.repoKey, thread.repo);
   }
 
   /** The one place a conversation's limit is worked out, for holding and for showing. */

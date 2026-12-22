@@ -81,6 +81,11 @@ export interface Posted {
   body: Record<string, unknown>;
 }
 
+interface Answer {
+  status: number;
+  body: object;
+}
+
 export interface Board {
   byId: Record<string, Node>;
   /** What was sent to the server. */
@@ -100,7 +105,7 @@ export interface Board {
  * throws, the connection broke. */
 export function openBoard(
   snapshot: Record<string, unknown>,
-  answer: (p: Posted) => { status: number; body: object } = () => ({ status: 200, body: {} }),
+  answer: (p: Posted) => Answer | Promise<Answer> = () => ({ status: 200, body: {} }),
 ): Board {
   const byId: Record<string, Node> = {};
   const posted: Posted[] = [];
@@ -118,7 +123,7 @@ export function openBoard(
     addEventListener() {},
     querySelectorAll: () => [],
     querySelector: () => null,
-    body: makeNode("body"),
+    body: Object.assign(makeNode("body"), { contains: () => true }),
     activeElement: null as Node | null,
   };
   const ctx: Record<string, unknown> = {
@@ -129,7 +134,7 @@ export function openBoard(
       if (init?.method !== "POST") return { ok: true, status: 200, json: async () => latest };
       const sent = { path, body: JSON.parse(init.body!) as Record<string, unknown> };
       posted.push(sent);
-      const { status, body } = answer(sent);
+      const { status, body } = await answer(sent);
       return { ok: status < 300, status, json: async () => body };
     },
     setInterval() {},

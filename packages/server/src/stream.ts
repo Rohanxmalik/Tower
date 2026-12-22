@@ -26,6 +26,31 @@ export interface StreamHub {
 }
 
 /**
+ * What is new for one agent since `lastEventId`, or everything that waits for it when
+ * that says nothing. A local client reads the database with this, as polling does.
+ */
+export function readPage(
+  service: TowerService,
+  to: Audience,
+  lastEventId: string | undefined,
+): StreamPage {
+  const { events } = service.store;
+  const from = events.position(lastEventId);
+  if (from === null) {
+    // The position first: something added in between is then sent twice, not never.
+    const seq = events.latest();
+    return { id: events.id(seq), reset: true, events: service.store.waitingFor(to) };
+  }
+  const batch = service.store.eventsAfter(from, to);
+  return {
+    id: events.id(batch.seq),
+    reset: false,
+    events: batch.events.map((e) => JSON.parse(e.payload) as TowerEvent),
+    ...(batch.more ? { more: true } : {}),
+  };
+}
+
+/**
  * `GET /api/stream`: messages, offers and news for one agent, as they happen.
  *
  * Server-sent events rather than a WebSocket, because they are a plain HTTP response:
@@ -37,22 +62,6 @@ export function createStreamHub(service: TowerService, opts: StreamOptions = {})
   const maxStreams = opts.maxStreams ?? MAX_STREAMS;
   const open = new Map<string, (why?: "replaced") => void>();
   let anonymous = 0;
-
-  const page = (to: Audience, lastEventId: string | undefined): StreamPage => {
-    const from = events.position(lastEventId);
-    if (from === null) {
-      // The position first: something added in between is then sent twice, not never.
-      const seq = events.latest();
-      return { id: events.id(seq), reset: true, events: service.store.waitingFor(to) };
-    }
-    const batch = service.store.eventsAfter(from, to);
-    return {
-      id: events.id(batch.seq),
-      reset: false,
-      events: batch.events.map((e) => JSON.parse(e.payload) as TowerEvent),
-      ...(batch.more ? { more: true } : {}),
-    };
-  };
 
   const stream = (to: Audience, lastEventId: string | undefined, res: Response): void => {
     // One per window and repo: an agent may work on two repos in one session.
@@ -151,7 +160,7 @@ export function createStreamHub(service: TowerService, opts: StreamOptions = {})
       const { agent, session, poll, ...scope } = query.data;
       const to: Audience = { ...scope, agentId: agent, sessionId: session };
       const lastEventId = req.header("last-event-id");
-      if (poll) res.json(page(to, lastEventId));
+      if (poll) res.json(readPage(service, to, lastEventId));
       else stream(to, lastEventId, res);
     },
     closeAll() {

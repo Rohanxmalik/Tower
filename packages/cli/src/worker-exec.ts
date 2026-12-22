@@ -14,6 +14,10 @@ export interface ExecOptions {
   env?: NodeJS.ProcessEnv;
   /** Aborting stops the program and everything it started. */
   signal?: AbortSignal;
+  /** It may have to ask something at the terminal, as ssh does for a passphrase. On Linux and
+   * macOS that only works in the terminal's own group, so then only it can be stopped, and not
+   * what it started. */
+  terminal?: boolean;
 }
 
 /** Shell-out contract; injectable so tests can fake runners and failures. */
@@ -31,7 +35,7 @@ const LINGER_MS = 2_000;
 
 /** The direct child is often a shell. Stopping only that would orphan the actual agent,
  * which then goes on editing files. */
-function killTree(child: ChildProcess): void {
+function killTree(child: ChildProcess, grouped: boolean): void {
   const { pid } = child;
   if (pid === undefined) return;
   if (windows) {
@@ -40,7 +44,7 @@ function killTree(child: ChildProcess): void {
     return;
   }
   try {
-    process.kill(-pid, "SIGKILL"); // its whole group: see `detached`
+    process.kill(grouped ? -pid : pid, "SIGKILL"); // its whole group: see `detached`
   } catch {
     // already gone
   }
@@ -55,6 +59,7 @@ export const defaultExec: Exec = (cmd, args, opts) =>
     const found = isAbsolute(cmd) ? cmd : findProgram(cmd, env, checkoutRoot(opts.cwd));
     const program = opts.shell ? cmd : /\.(cmd|bat)$/i.test(found ?? "") ? undefined : found;
     const stoppable = opts.timeoutMs !== undefined || opts.signal !== undefined;
+    const detached = !windows && stoppable && !opts.terminal;
     let child: ChildProcess;
     let out = "";
     let timedOut = false;
@@ -68,7 +73,7 @@ export const defaultExec: Exec = (cmd, args, opts) =>
       resolve({ code, out, timedOut });
     };
     const kill = (): void => {
-      killTree(child);
+      killTree(child, detached);
       lingering ??= setTimeout(() => {
         child.stdout?.destroy();
         child.stderr?.destroy();
@@ -89,7 +94,7 @@ export const defaultExec: Exec = (cmd, args, opts) =>
         // cmd.exe needs verbatim args or Node's quoting breaks `/c <template>`.
         windowsVerbatimArguments: cmd === "cmd",
         // A group of its own, so all of it can be stopped.
-        detached: !windows && stoppable,
+        detached,
         stdio: ["pipe", "pipe", "pipe"],
       });
     } catch (err) {

@@ -50,12 +50,12 @@ export const quiet: WorkerOptions = {
 };
 delete quiet.ticks;
 
-export function work(opts: Partial<WorkerOptions> = {}) {
+export function work(opts: Partial<WorkerOptions> = {}, cwd = dir) {
   const signals = new EventEmitter();
   const { out, lines } = collect();
   const raised: string[] = [];
   const reraise = (signal: string): void => void raised.push(signal);
-  const done = cmdWork(dir, { ...quiet, signals, reraise, ...opts }, out);
+  const done = cmdWork(cwd, { ...quiet, signals, reraise, ...opts }, out);
   const stop = (): void => void signals.emit("SIGINT", "SIGINT");
   working.push({ stop, done });
   return { lines, done, stop, raised, said: () => lines.join("\n") };

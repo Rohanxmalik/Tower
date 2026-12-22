@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import { join, relative } from "node:path";
-import { isWindowOpen, makeIgnoredFolder } from "./open-windows.js";
+import { makeIgnoredFolder, wasWindowOpened } from "./open-windows.js";
 import { checkoutRoot } from "./programs.js";
 import type { Exec } from "./worker-exec.js";
 
@@ -15,14 +15,19 @@ export interface Place {
   start: string;
   /** Something the agent and the person who gets the result should know. */
   note?: string;
-  /** Somebody has opened a window here since. What is theirs and what is the agent's can no
-   * longer be told apart, so from then on nothing here may be touched. */
+  /** Somebody has opened a window here since, whether or not it is still open. What is theirs
+   * and what is the agent's can no longer be told apart, so from then on nothing here may be
+   * touched. */
   isShared(): boolean;
+  /** The agent may have left its branch, whatever it was told: put its work back on it.
+   * Returns what is wrong when that can't be done. */
+  gather(): Promise<string | undefined>;
   /** It failed: put everything back as it was. Returns where to find what the agent had
    * changed, if anything. */
   discard(): Promise<string | undefined>;
-  /** It is done, and committed if there was anything to commit. */
-  close(): Promise<void>;
+  /** It is done, and committed if there was anything to commit. Returns where the checkout was
+   * left, when that isn't where it was. */
+  close(): Promise<string | undefined>;
   /** Stopped in the middle. Nothing is touched: returns where to find it. */
   abandon(): Promise<string>;
 }
@@ -66,6 +71,62 @@ async function freeBranch(exec: Exec, cwd: string, base: string): Promise<string
 const branchAt = async (exec: Exec, cwd: string): Promise<string> =>
   (await exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd })).out.trim();
 
+/** Beside a task's branch, the commit it was started from. Goes away with the branch. */
+const startNote = (branch: string): string => `branch.${branch}.towerstart`;
+
+/**
+ * Where a new task starts from: what is checked out, unless that is the branch of another
+ * task. One may be running here, or was left here because somebody came in, and its work is
+ * nothing the next one should build on.
+ */
+async function baseCommit(exec: Exec, cwd: string): Promise<string> {
+  const git = (...args: string[]) => exec("git", args, { cwd });
+  const noted = await git("config", "--get", startNote(await branchAt(exec, cwd)));
+  const commit = noted.code === 0 ? noted.out.trim() : "HEAD";
+  return (await git("rev-parse", commit)).out.trim();
+}
+
+const count = (n: number): string => `${n} commit${n === 1 ? "" : "s"}`;
+
+/** What is to be known about the branches when a run starts, and what the agent did to them. */
+async function watchBranches(exec: Exec, cwd: string, branch: string, start: string) {
+  const git = (...args: string[]) => exec("git", args, { cwd });
+  const list = await git("for-each-ref", "--format=%(refname:strip=2)", "refs/heads");
+  const before = new Set(list.out.split(/\r?\n/).filter((name) => name && name !== branch));
+
+  /** Commits it made itself. */
+  const commits = async (): Promise<string | undefined> => {
+    const made = Number((await git("rev-list", "--count", `${start}..HEAD`)).out.trim());
+    if (!made) return undefined;
+    const on = await branchAt(exec, cwd);
+    return `It had made ${count(made)} itself, on ${on === "HEAD" ? "no branch" : `branch ${on}`}.`;
+  };
+  const gather = async (): Promise<string | undefined> => {
+    const at = await branchAt(exec, cwd);
+    if (at === branch) return undefined;
+    const exists =
+      (await git("rev-parse", "--verify", "--quiet", `refs/heads/${branch}`)).code === 0;
+    const from = exists ? branch : start;
+    const moved = (await git("rev-list", "--count", `${from}..HEAD`)).out.trim();
+    const follows = (await git("merge-base", "--is-ancestor", from, "HEAD")).code === 0;
+    // Its own branch, or none: the task's can simply be moved here. One that was there before
+    // is somebody's, but if nothing was committed to it, what was changed can come along.
+    if (follows && (!before.has(at) || moved === "0")) {
+      await (exists && moved === "0" ? git("checkout", branch) : git("checkout", "-B", branch));
+      if ((await branchAt(exec, cwd)) === branch) return undefined;
+    }
+    return (
+      `the agent finished on ${at === "HEAD" ? "no branch" : `branch ${at}`} instead of ${branch}` +
+      `${moved === "0" ? "" : `, and made ${count(Number(moved))} there`}. Nothing was added to ` +
+      `that or pushed. Look at it before you push it yourself.`
+    );
+  };
+  return { commits, gather };
+}
+
+const sentences = (...parts: (string | undefined)[]): string | undefined =>
+  parts.filter(Boolean).join(" ") || undefined;
+
 /** A new branch in the checkout, which has to be clean. */
 export async function openHere(
   exec: Exec,
@@ -75,45 +136,62 @@ export async function openHere(
 ): Promise<Opened> {
   const root = checkoutRoot(cwd);
   const git = (...args: string[]) => exec("git", args, { cwd });
+  const began = Date.now();
   const head = (await branchAt(exec, cwd)) || "main";
-  const start = (await git("rev-parse", "HEAD")).out.trim();
+  const start = await baseCommit(exec, cwd);
   // Detached, "HEAD" would mean the task branch by the time we return: keep the commit.
-  const orig = head === "HEAD" ? start : head;
+  const orig = head === "HEAD" ? (await git("rev-parse", "HEAD")).out.trim() : head;
   const branch = await freeBranch(exec, cwd, base);
-  const checkout = await git("checkout", "-b", branch);
+  const checkout = await git("checkout", "-b", branch, start);
   // A post-checkout hook that fails, like the one of Git LFS where that isn't installed,
   // makes git say it failed, when it has switched.
   if (checkout.code !== 0 && (await branchAt(exec, cwd)) !== branch) {
     // Carrying on would commit the run onto whatever branch the operator has checked out.
     return { problem: `could not create branch ${branch} — ${tail(checkout.out)}` };
   }
-  const isShared = (): boolean => isWindowOpen(root);
-  const leftHere =
-    `This checkout was left as it is, on branch ${branch}, because a window was opened in it ` +
-    `meanwhile. The way back: git checkout ${orig}`;
+  await git("config", startNote(branch), start);
+  const { commits, gather } = await watchBranches(exec, cwd, branch, start);
+  const isShared = (): boolean => wasWindowOpened(root, began);
+  const leftHere = async (): Promise<string> =>
+    `This checkout was left as it is, on branch ${await branchAt(exec, cwd)}, because a window ` +
+    `was opened in it meanwhile. The way back: git checkout ${orig}`;
   const back = async (): Promise<void> => void (await git("checkout", orig));
   return {
     cwd,
     branch,
     start,
     isShared,
+    gather,
     async discard() {
-      if (isShared()) return leftHere;
+      if (isShared()) return leftHere();
+      await gather();
       const { clean, where } = await putAside(exec, cwd, label);
-      if (!clean) return `What it had changed is still in this checkout, on branch ${branch}.`;
+      const made = await commits();
+      if (!clean) {
+        const on = await branchAt(exec, cwd);
+        return sentences(made, `What it had changed is still in this checkout, on branch ${on}.`);
+      }
       await back();
-      return where;
+      return sentences(made, where);
     },
     async close() {
-      if (!isShared()) await back();
+      if (isShared()) return leftHere();
+      await back();
+      return undefined;
     },
     async abandon() {
-      if (isShared()) return leftHere;
+      if (isShared()) return leftHere();
+      await gather();
+      const made = await commits();
       if (!(await isDirty(exec, cwd))) {
         await back();
-        return `This checkout is back on ${orig}.`;
+        return sentences(made, `This checkout is back on ${orig}.`)!;
       }
-      return `Its unfinished changes are in this checkout, on branch ${branch}. To go back: git stash -u, then git checkout ${orig}`;
+      return sentences(
+        made,
+        `Its unfinished changes are in this checkout, on branch ${branch}. ` +
+          `To go back: git stash -u, then git checkout ${orig}`,
+      )!;
     },
   };
 }
@@ -133,7 +211,10 @@ export function leftCopies(cwd: string): string[] {
   }
 }
 
-/** A working copy of its own, from what is committed now. The checkout isn't touched. */
+/** A working copy of its own, from what is committed now. The checkout isn't touched.
+ *
+ * `git worktree prune` is left alone: it would forget the person's own worktrees too, when
+ * they are on a drive that isn't there right now. */
 export async function openApart(
   exec: Exec,
   cwd: string,
@@ -144,9 +225,8 @@ export async function openApart(
   const git = (...args: string[]) => exec("git", args, { cwd: root });
   const folder = copiesOf(root);
   makeIgnoredFolder(folder);
-  await git("worktree", "prune");
   const branch = await freeBranch(exec, root, base);
-  const start = (await git("rev-parse", "HEAD")).out.trim();
+  const start = await baseCommit(exec, root);
 
   const name = branch.slice(branch.lastIndexOf("/") + 1);
   const taken = new Set(readdirSync(folder));
@@ -154,13 +234,14 @@ export async function openApart(
   for (let n = 2; taken.has(free); n++) free = `${name}-${n}`;
   const path = join(folder, free);
 
-  /** Whether it is gone. Not `git worktree remove`: that empties what a link in it, say to
-   * the checkout's node_modules, points to. On Windows a file may stay in use for a moment. */
+  /** Whether it is gone. First the folder: while that is there, `git worktree remove` empties
+   * what a link in it, say to the checkout's node_modules, points to. On Windows a file may
+   * stay in use for a moment. */
   const remove = async (): Promise<boolean> => {
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
         rmSync(path, { recursive: true, force: true });
-        await git("worktree", "prune");
+        await git("worktree", "remove", "--force", path);
         return true;
       } catch {
         await pause(300);
@@ -176,12 +257,15 @@ export async function openApart(
     return undefined;
   };
 
-  const added = await git("worktree", "add", "-b", branch, path, "HEAD");
+  // Forced: git may still remember a copy of this name whose folder somebody deleted.
+  const added = await git("worktree", "add", "--force", "-b", branch, path, start);
   // As above, a failing hook says nothing about the copy.
   if (added.code !== 0 && !(existsSync(path) && (await branchAt(exec, path)) === branch)) {
     await tidy();
     return { problem: `could not make a separate working copy — ${tail(added.out)}` };
   }
+  await git("config", startNote(branch), start);
+  const { commits, gather } = await watchBranches(exec, path, branch, start);
   const inside = join(path, relative(root, cwd));
   const missing = existsSync(join(root, "node_modules")) && !existsSync(join(path, "node_modules"));
   return {
@@ -192,15 +276,25 @@ export async function openApart(
     ...(missing
       ? { note: "worked in a separate copy without node_modules, so tests may not run there" }
       : {}),
+    gather,
     async discard() {
+      await gather();
       const { clean, where } = await putAside(exec, path, label);
-      if (!clean) return `What it had changed is in ${path}`;
-      return (await tidy()) ?? where;
+      const made = await commits();
+      if (!clean) return sentences(made, `What it had changed is in ${path}`);
+      return sentences(made, (await tidy()) ?? where);
     },
-    close: async () => void (await tidy()),
+    async close() {
+      await tidy();
+      return undefined;
+    },
     async abandon() {
-      if (await isDirty(exec, path)) return `Its unfinished changes are in ${path}`;
-      return (await tidy()) ?? "It had changed nothing yet.";
+      await gather();
+      const made = await commits();
+      if (await isDirty(exec, path)) {
+        return sentences(made, `Its unfinished changes are in ${path}`)!;
+      }
+      return sentences(made, await tidy()) ?? "It had changed nothing yet.";
     },
   };
 }

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { checkoutRoot } from "./programs.js";
 
@@ -35,11 +35,11 @@ export function isLiveMark(name: string, kind = "server|worker"): boolean {
 }
 
 /** Returns a function that takes the mark away. Never throws: a window works without. */
-function mark(cwd: string, name: string): () => void {
+function mark(cwd: string, name: string, text = ""): () => void {
   const path = join(folderOf(cwd), name);
   try {
     makeIgnoredFolder(folderOf(cwd));
-    writeFileSync(path, "");
+    writeFileSync(path, text);
   } catch {
     // a read-only checkout, where nobody edits anything either
   }
@@ -52,8 +52,14 @@ function mark(cwd: string, name: string): () => void {
   };
 }
 
-export const markOpen = (cwd: string, pid = process.pid): (() => void) =>
-  mark(cwd, `server-${pid}`);
+/** When a window was last opened here. It stays when the window closes: what was typed there
+ * doesn't go away with it. */
+const OPENED = "opened";
+
+export function markOpen(cwd: string, pid = process.pid): () => void {
+  mark(cwd, OPENED, String(Date.now()));
+  return mark(cwd, `server-${pid}`);
+}
 
 const workerMark = (sessionId: string, pid = process.pid): string =>
   `worker-${pid}-${sessionId.slice(0, 8)}`;
@@ -72,6 +78,16 @@ function marks(cwd: string): string[] {
 /** Is an editor window open here? */
 export const isWindowOpen = (cwd: string): boolean =>
   marks(cwd).some((name) => isLiveMark(name, "server"));
+
+/** Has one been opened here since then, even if it is closed again? */
+export function wasWindowOpened(cwd: string, since: number): boolean {
+  if (isWindowOpen(cwd)) return true;
+  try {
+    return Number(readFileSync(join(folderOf(cwd), OPENED), "utf8")) >= since;
+  } catch {
+    return false;
+  }
+}
 
 /** Is any worker here but this one? */
 export const isOtherWorkerHere = (cwd: string, sessionId: string): boolean =>

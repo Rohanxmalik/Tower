@@ -7,6 +7,8 @@ const calls: { tool: string; args: Record<string, unknown> }[] = [];
 let version: string | undefined;
 let claims: unknown[] = [];
 let inbox: unknown[] = [];
+/** What bob has accepted. */
+let accepted: unknown[] = [];
 /** Make a call fail, as the server would. */
 let fail: (args: Record<string, unknown>) => Error | undefined = () => undefined;
 
@@ -27,7 +29,8 @@ vi.mock("./remote.js", async (original) => ({
       }
       if (tool === "fetch_messages") return { messages: inbox };
       if (tool === "list_claims") return { claims };
-      if (tool === "list_tasks") return { tasks: [] };
+      if (tool === "list_tasks") return { tasks: args.status === "accepted" ? accepted : [] };
+      if (tool === "accept_task") return { ok: false, task: null, reason: "already_accepted" };
       return { ok: true };
     }, version),
 }));
@@ -35,6 +38,7 @@ vi.mock("./remote.js", async (original) => ({
 const { cmdGuard, cmdInbox, cmdNudge, cmdPresence, cmdRecordReads, cmdRelease } =
   await import("./commands.js");
 const { cmdWork } = await import("./worker.js");
+const { taskApi, workerSelf } = await import("./worker-api.js");
 const { baseOpts, collect, endWorkerTest, git, initRepo, startWorkerTest } =
   await import("./worker.test-helpers.js");
 
@@ -46,6 +50,7 @@ beforeEach(() => {
   git(dir, ["config", "user.name", "Bob Builder"]);
   calls.length = 0;
   inbox = [];
+  accepted = [];
   claims = [{ id: "c1", agentId: "bob/claude", sessionId: "s1" }];
   fail = () => undefined;
   vi.stubGlobal("fetch", async () => ({ ok: false }));
@@ -222,5 +227,18 @@ describe("tower inbox when the second read fails", () => {
     const read = cmdInbox(dir, { agentId: "bob", repo: "team/app" }, out);
     await expect(read).rejects.toThrow("offline");
     expect(lines.join()).toContain("the news");
+  });
+});
+
+describe("a yes to accept_task that got lost on the way", () => {
+  it("is found again on 0.12, which only says that somebody has the task", async () => {
+    version = "0.12.1";
+    const opts = { ...baseOpts, agentId: "bob/cmd" };
+    const api = taskApi(dir, opts, workerSelf(dir, opts));
+    expect(await api.accept("t1", true)).toMatchObject({ ok: false }); // somebody else's
+    accepted = [{ id: "t1", status: "accepted" }];
+    expect(await api.accept("t1")).toMatchObject({ ok: false }); // nobody asked before
+    expect(await api.accept("t1", true)).toMatchObject({ ok: true, task: { id: "t1" } });
+    expect(calls.at(-1)!.args).toMatchObject({ assigneeAgentId: "bob/cmd", status: "accepted" });
   });
 });

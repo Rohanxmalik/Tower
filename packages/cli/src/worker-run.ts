@@ -5,7 +5,7 @@ import type { Writer } from "./commands.js";
 import { checkoutRoot } from "./programs.js";
 import { ToolRefused } from "./remote.js";
 import type { TaskApi } from "./worker-api.js";
-import { defaultExec, runnerCommand, runnerEnv } from "./worker-exec.js";
+import { defaultExec, runnerCommand, runnerEnv, type Exec } from "./worker-exec.js";
 import {
   isDirty,
   openApart,
@@ -58,7 +58,8 @@ const promptFor = (task: DelegatedTask, rules: string, place: Place): string =>
 
 /** Hooks may run a whole test suite. */
 const COMMIT_MS = 10 * 60_000;
-const PUSH_MS = 2 * 60_000;
+/** So may the one before a push. */
+const PUSH_MS = 10 * 60_000;
 const PR_MS = 60_000;
 const FIRST_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 30_000;
@@ -102,17 +103,36 @@ async function commitAll(deps: RunDeps, place: Place, title: string): Promise<vo
     if (lock.code === 0) rmSync(resolve(cwd, lock.out.trim()), { force: true });
   }
   if (deps.stop.aborted) return;
+  const why = commit.timedOut ? "it took more than 10 minutes" : tail(commit.out);
+  if (place.isShared()) throw new Error(`could not commit — ${why}.`);
   // Often a hook that found something. The work is worth keeping, but not in the way.
   const { where } = await putAside(exec, cwd, title);
-  const why = commit.timedOut ? "it took more than 10 minutes" : tail(commit.out);
   throw new Error(`could not commit — ${why}.${where ? ` ${where}` : ""}`);
 }
 
+/** Where the agent's own work begins. It may have fetched what others did meanwhile, and that
+ * is neither its doing nor news to anybody. */
+async function ownStart(exec: Exec, { cwd, start }: Place): Promise<string> {
+  const git = (...args: string[]) => exec("git", args, { cwd });
+  for (const name of ["HEAD", "main", "master"]) {
+    const common = await git("merge-base", "HEAD", `refs/remotes/origin/${name}`);
+    const commit = common.out.trim();
+    if (common.code !== 0 || commit === start) continue;
+    if ((await git("merge-base", "--is-ancestor", start, commit)).code === 0) return commit;
+  }
+  return start;
+}
+
 /** Commit what the agent did, and hand it over: push, then a pull request. */
-async function publish(deps: RunDeps, task: DelegatedTask, place: Place): Promise<Published> {
+async function publish(
+  deps: RunDeps,
+  task: DelegatedTask,
+  place: Place,
+  isOurs: boolean,
+): Promise<Published> {
   const { opts, stop } = deps;
   const exec = opts.exec ?? defaultExec;
-  const { cwd, start, branch } = place;
+  const { cwd, branch } = place;
   const git = (...args: string[]) => exec("git", args, { cwd });
   const title = titleOf(task);
 
@@ -120,19 +140,20 @@ async function publish(deps: RunDeps, task: DelegatedTask, place: Place): Promis
   if (stop.aborted) return { notes: [], filesChanged: 0, unpublished: true };
   // Not what was just committed: the agent may have done that itself, whatever it was told.
   const commitSha = (await git("rev-parse", "HEAD")).out.trim();
+  const start = await ownStart(exec, place);
   if (commitSha === start) {
     return { notes: ["runner finished with no file changes"], filesChanged: 0 };
   }
   const numstat = await git("diff", "--numstat", start, "HEAD");
   const filesChanged = numstat.out.split("\n").filter((l) => l.trim() !== "").length;
   const done = { notes: [] as string[], commitSha, filesChanged };
-  if (!(opts.push ?? true)) return done;
+  if (!(opts.push ?? true) || !isOurs) return done;
 
-  const limits = { cwd, timeoutMs: PUSH_MS, signal: stop };
+  const limits = { cwd, timeoutMs: PUSH_MS, signal: stop, terminal: true };
   const push = await exec("git", ["push", "-u", "origin", branch], limits);
   if (push.code !== 0) {
     if (stop.aborted) return { ...done, unpublished: true };
-    const why = push.timedOut ? "no answer in 2 minutes" : tail(push.out).slice(0, 200);
+    const why = push.timedOut ? "it took more than 10 minutes" : tail(push.out).slice(0, 200);
     return { ...done, notes: [`push failed: ${why}`] };
   }
   if (!(opts.pr ?? true) || stop.aborted) return done;
@@ -211,6 +232,14 @@ class Report {
     );
   }
 
+  /** While this computer slept, Tower gave the task to somebody else. */
+  lost(place: Place, done: Published): void {
+    this.deps.out(
+      `⚠ task ${this.id8}: this computer was away for a while, and somebody else has the task ` +
+        `now. Nothing was pushed or reported. ${workIn(place, done)}.`,
+    );
+  }
+
   /** Nothing is reported as failed: Tower gives the task back when the worker says goodbye. */
   stopped(where: string): void {
     this.deps.out(`⏹ task ${this.id8} was stopped. ${where}`);
@@ -221,6 +250,23 @@ const workIn = (place: Place, { commitSha }: Published): string =>
   commitSha
     ? `The work is commit ${commitSha.slice(0, 7)} on branch ${place.branch}`
     : `Nothing was committed`;
+
+/**
+ * Is the task still this worker's? A computer that slept couldn't say that it was at it, and
+ * then Tower has given it back. Take it again, before anybody gets to see a second result.
+ */
+async function isStillOurs({ api, stop }: RunDeps, taskId: string): Promise<boolean> {
+  while (!stop.aborted) {
+    try {
+      const { ok, retryAfterMs } = await api.accept(taskId, true);
+      if (ok || retryAfterMs === undefined) return ok;
+      await sleep(retryAfterMs + 50, stop); // an open window goes first
+    } catch {
+      return true; // Tower is away, so nobody else can have got it either
+    }
+  }
+  return true;
+}
 
 /** One accepted task, end to end: branch → run agent → commit → push/PR → complete. */
 export async function runTask(deps: RunDeps, task: DelegatedTask): Promise<void> {
@@ -278,9 +324,16 @@ async function run(deps: RunDeps, task: DelegatedTask, report: Report): Promise<
     );
   }
 
+  const astray = await place.gather();
+  if (astray) {
+    const left = await place.discard();
+    return report.failed([astray, left].filter(Boolean).join(" "), astray);
+  }
+
+  const isOurs = await isStillOurs(deps, task.id);
   let published: Published;
   try {
-    published = await publish(deps, task, place);
+    published = await publish(deps, task, place, isOurs);
   } catch (err) {
     const left = await place.discard();
     return report.failed([messageOf(err), left].filter(Boolean).join(" "), left);
@@ -293,6 +346,7 @@ async function run(deps: RunDeps, task: DelegatedTask, report: Report): Promise<
     if (left) await place.close();
     return report.stopped(left ?? (await place.abandon()));
   }
-  await place.close();
-  return report.done(place, published, ran.out);
+  const left = await place.close();
+  if (left) deps.out(`task ${task.id.slice(0, 8)}: ${left}`);
+  return isOurs ? report.done(place, published, ran.out) : report.lost(place, published);
 }

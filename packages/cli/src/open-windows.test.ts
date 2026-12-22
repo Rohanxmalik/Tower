@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dbPath, policyPath } from "./lib.js";
-import { isWindowOpen, markOpen } from "./open-windows.js";
+import { isWindowOpen, markOpen, wasWindowOpened } from "./open-windows.js";
 
 let dir: string;
 beforeEach(() => {
@@ -34,6 +34,14 @@ describe("open windows", () => {
       writeFileSync(join(dir, ".tower", "windows", name), "");
     }
     expect(isWindowOpen(dir)).toBe(false);
+  });
+
+  it("are remembered when they are closed again", () => {
+    const before = Date.now();
+    expect(wasWindowOpened(dir, before)).toBe(false);
+    markOpen(dir)();
+    expect(wasWindowOpened(dir, before)).toBe(true);
+    expect(wasWindowOpened(dir, Date.now() + 1)).toBe(false);
   });
 
   it("can't be marked where .tower is no folder, and that hurts nobody", () => {

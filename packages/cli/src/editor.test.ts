@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { TowerService, TowerStore, startHttp } from "@tower/server";
 import { buildService } from "./lib.js";
+import { isWindowOpen } from "./open-windows.js";
 import { gitRepoId, repoIdentity } from "./repo-identity.js";
 import { makeRepo, removeRepo } from "./identity.test-helpers.js";
 import { openWindow, type Window } from "./editor.test-helpers.js";
@@ -59,6 +60,15 @@ async function open(
 }
 const session = () => service.store.sessions.list(DAY).find((s) => s.agentId.startsWith("bob"));
 const listening = () => vi.waitFor(() => expect(session()?.mode).toBe("listening"), 5_000);
+
+describe("the checkout", () => {
+  it("is marked as somebody's, but not by the agent that a worker runs", async () => {
+    await open({ env: { ...LIVE, TOWER_RUN: "1" } });
+    expect(isWindowOpen(dir)).toBe(false);
+    await open({ session: "b2" });
+    expect(isWindowOpen(dir)).toBe(true);
+  });
+});
 
 describe("a window opened with `tower start`", () => {
   it("is woken by a message within three seconds, and answers under its own name", async () => {

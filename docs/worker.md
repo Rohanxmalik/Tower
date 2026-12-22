@@ -165,12 +165,23 @@ isn't its own:
 5. Goes back to the branch you were on.
 
 **When it can't finish:** what a failed task had changed goes into `git stash`, under the
-task's name, and the worker says so. **If you open a window in the checkout while a task is
-running there**, the worker keeps its hands off everything from then on: it commits nothing,
-resets nothing, and tells you which branch you are on and how to go back.
+task's name, and the worker says so. If the run fails or exceeds the max runtime, the task is
+completed as `failed` with the error as the result: the delegator hears about failures too,
+not just successes.
 
-If the run fails or exceeds the max runtime, the task is completed as `failed` with the
-error as the result — the delegator hears about failures too, not just successes.
+**When something unexpected happens in the checkout**, it leaves things alone and tells you:
+
+- **You opened a window there while a task was running**, even if you closed it again: it
+  commits nothing, resets nothing, and says which branch you are on and how to go back.
+- **The agent switched branches.** If it made its own, its work is moved to the task's branch.
+  If it committed to one that was there before, such as `main`, the task fails, nothing is
+  pushed, and you are told to look at that branch before you push it.
+- **The computer slept.** Tower will have given the task back after 90 seconds. The worker takes
+  it again before it pushes anything. If somebody else has it by then, the work stays on its
+  branch on this machine.
+
+The worker can't notice an editor that doesn't use Tower. If you edit in the same folder with
+one while tasks run, give the worker [a clone of its own](#security--read-this-before---auto).
 
 ## When a task hits a conflict
 

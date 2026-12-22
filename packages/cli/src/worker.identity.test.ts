@@ -128,13 +128,26 @@ describe("the worker by address", { timeout: 30_000 }, () => {
       return defaultExec(cmd, args, o);
     };
 
-  it("says so plainly when Tower had given the task back before it finished", async () => {
+  const giveBack = (): void => {
+    const db = new DatabaseSync(join(dir, ".tower", "tower.db"));
+    db.exec(`UPDATE tasks SET status = 'open', assigneeAgentId = NULL, assigneeSessionId = NULL`);
+    db.close();
+  };
+
+  it("takes a task again that Tower had given back while the agent was at it", async () => {
     const id = seedTask(dir, "alice", "bob", "do it");
-    const exec = running(() => {
-      const db = new DatabaseSync(join(dir, ".tower", "tower.db"));
-      db.exec(`UPDATE tasks SET status = 'open', assigneeAgentId = NULL, assigneeSessionId = NULL`);
-      db.close();
-    });
+    const { out, lines } = collect();
+    await cmdWork(dir, { ...opts, exec: running(giveBack) }, out);
+    expect(lines.join("\n")).toContain("✅");
+    expect(taskById(dir, id)).toMatchObject({ status: "done", attempts: 2 });
+  });
+
+  it("says so plainly when that happened after the agent had finished", async () => {
+    const id = seedTask(dir, "alice", "bob", "do it");
+    const exec: typeof defaultExec = (cmd, args, o) => {
+      if (args[0] === "commit") giveBack();
+      return defaultExec(cmd, args, o);
+    };
     const { out, lines } = collect();
     await cmdWork(dir, { ...opts, exec }, out);
     const said = lines.join("\n");

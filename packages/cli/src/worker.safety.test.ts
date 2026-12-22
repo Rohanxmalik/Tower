@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { isWindowOpen, markOpen } from "./open-windows.js";
 import { runnerEnv } from "./worker-exec.js";
 import { defaultExec } from "./worker.js";
-import { git, REPO } from "./worker.test-helpers.js";
+import { git } from "./worker.test-helpers.js";
 import {
   agent,
   dir,
@@ -333,6 +333,5 @@ describe("a database that came with the repository", LONG, () => {
     put(join(".Tower", "tower.db"), "");
     git(dir, ["add", "-f", ".Tower/tower.db"]);
     expect(await work1()).toContain("git rm --cached");
-    expect(REPO).toBeDefined();
   });
 });

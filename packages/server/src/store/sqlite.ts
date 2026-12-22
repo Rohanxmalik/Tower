@@ -734,11 +734,12 @@ export class TowerStore {
    */
   touchClaimsFor(agentId: string, sessionId?: string): number {
     // Only this window's: another window of the same agent may have crashed, and its
-    // claims must be allowed to lapse.
+    // claims must be allowed to lapse. So must one that names no window, or it would stay
+    // for as long as its person is working anywhere.
     const res = this.db
       .prepare(
         `UPDATE claims SET expiresAt = ? WHERE agentId = ? AND status = 'active'
-           AND (sessionId IS NULL OR ? IS NULL OR sessionId = ?)`,
+           AND (? IS NULL OR sessionId = ?)`,
       )
       .run(this.now() + this.ttlMs, agentId, sessionId ?? null, sessionId ?? null);
     return Number(res.changes ?? 0);

@@ -1,0 +1,31 @@
+import { afterEach, describe, expect, it } from "vitest";
+import type { AddressInfo } from "node:net";
+import type { Server } from "node:http";
+import { TowerService, TowerStore, parseMembers, startHttp } from "@tower/server";
+import { lazyRemote } from "./serve.js";
+
+let server: Server | undefined;
+afterEach(() => new Promise((resolve) => (server ? server.close(resolve) : resolve(undefined))));
+
+const ALICE = "alice-token-0123456789";
+
+describe("a call the server turns down", () => {
+  it("is passed on in the server's words, and made only once", async () => {
+    const service = new TowerService({ store: new TowerStore() });
+    server = await startHttp(service, { port: 0, members: parseMembers(`alice:${ALICE}`) });
+    let posts = 0;
+    server.on("request", (req) => (posts += req.method === "POST" ? 1 : 0));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+    const said: string[] = [];
+    const remote = lazyRemote({ url, token: ALICE }, (line) => said.push(line));
+    await remote.call("list_claims", {}); // connects
+    posts = 0;
+    const asBob = { fromAgentId: "bob", toAgentId: "alice", repo: "r", body: "x" };
+    const failure = await remote.call("send_message", asBob).catch((err: Error) => err.message);
+    expect(failure).toContain("This token belongs to alice");
+    expect(failure).not.toContain("unreachable");
+    expect(posts).toBe(1);
+    expect(said).toEqual([]);
+    await remote.close();
+  });
+});

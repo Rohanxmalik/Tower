@@ -6,6 +6,7 @@ import { join } from "node:path";
 const calls: { tool: string; args: Record<string, unknown> }[] = [];
 let version: string | undefined;
 let claims: unknown[] = [];
+let inbox: unknown[] = [];
 /** Make a call fail, as the server would. */
 let fail: (args: Record<string, unknown>) => Error | undefined = () => undefined;
 
@@ -24,7 +25,7 @@ vi.mock("./remote.js", async (original) => ({
         const unreadMessages = args.agentId === "bob" ? 1 : 0;
         return { unreadMessages, openTasks: 0 };
       }
-      if (tool === "fetch_messages") return { messages: [] };
+      if (tool === "fetch_messages") return { messages: inbox };
       if (tool === "list_claims") return { claims };
       if (tool === "list_tasks") return { tasks: [] };
       return { ok: true };
@@ -44,6 +45,7 @@ beforeEach(() => {
   git(dir, ["config", "user.email", "bob@example.com"]);
   git(dir, ["config", "user.name", "Bob Builder"]);
   calls.length = 0;
+  inbox = [];
   claims = [{ id: "c1", agentId: "bob/claude", sessionId: "s1" }];
   fail = () => undefined;
   vi.stubGlobal("fetch", async () => ({ ok: false }));
@@ -181,5 +183,44 @@ describe("inbox and the old name", () => {
     version = "0.13.0";
     fail = (args) => (args.agentId === "Bob Builder" ? new Error("database is locked") : undefined);
     await expect(cmdInbox(dir, { agentId: "bob" }, () => {})).rejects.toThrow("locked");
+  });
+});
+
+describe("closing a window that goes by TOWER_AGENT", () => {
+  it("on a 0.12 server releases what is held under that name: it knows no windows", async () => {
+    version = "0.12.1";
+    vi.stubEnv("TOWER_AGENT", "ci-bot");
+    claims = [
+      { id: "c1", agentId: "ci-bot" },
+      { id: "c2", agentId: "carol" },
+    ];
+    await cmdRelease(dir, "ci-bot", () => {}, "s1");
+    vi.unstubAllEnvs();
+    expect(calls.filter((c) => c.tool === "release_claim").map((c) => c.args)).toEqual([
+      { claimId: "c1" },
+    ]);
+  });
+});
+
+describe("the nudge on a 0.12 server", () => {
+  it("names the id that has the mail: asking under another finds nothing there", async () => {
+    version = "0.12.1";
+    const { out, lines } = collect();
+    await cmdNudge(dir, { agentId: "bob/claude", repo: "team/app", sessionId: "s1" }, out);
+    expect(lines.join()).toContain("waiting for bob.");
+  });
+});
+
+describe("tower inbox when the second read fails", () => {
+  it("still shows what the first one marked as read", async () => {
+    version = "0.13.0";
+    inbox = [
+      { id: "m1", fromAgentId: "alice", toAgentId: "bob", kind: "message", body: "the news" },
+    ];
+    fail = (args) => (args.agentId === "Bob Builder" ? new Error("offline") : undefined);
+    const { out, lines } = collect();
+    const read = cmdInbox(dir, { agentId: "bob", repo: "team/app" }, out);
+    await expect(read).rejects.toThrow("offline");
+    expect(lines.join()).toContain("the news");
   });
 });

@@ -129,7 +129,12 @@ export async function cmdRelease(
   if (remote) {
     return withRemote(remote, async (call, version) => {
       const { claims } = (await call("list_claims", { status: "active" })) as ListClaimsOutput;
-      const named = { agentId: idOnServer(version, actor), sessionId };
+      // A 0.12 server keeps no sessions, so a name somebody chose is all there is to go by.
+      const byName = isOlderServer(version) && process.env.TOWER_AGENT;
+      const named = {
+        agentId: idOnServer(version, actor),
+        ...(byName ? {} : { sessionId }),
+      };
       const mine = claims.filter((c) => heldByClosing(c, named));
       for (const c of mine) await call("release_claim", { claimId: c.id });
       // A 0.12 server would ignore `ended`, take this for a heartbeat and show the

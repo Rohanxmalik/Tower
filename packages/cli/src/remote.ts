@@ -20,6 +20,22 @@ export function remoteConfig(env: NodeJS.ProcessEnv = process.env): RemoteConfig
   return token ? { url, token } : { url };
 }
 
+/** The server answered, and the answer is no. Not a connection problem: asking again gets
+ * the same answer, or does the thing twice. */
+export class ToolRefused extends Error {}
+
+interface ToolReply {
+  isError?: boolean;
+  structuredContent?: unknown;
+  content?: { text?: string }[];
+}
+
+async function callTool(client: Client, tool: string, args: Record<string, unknown>) {
+  const res = (await client.callTool({ name: tool, arguments: args })) as ToolReply;
+  if (res.isError) throw new ToolRefused(res.content?.[0]?.text ?? `remote tool "${tool}" failed`);
+  return res.structuredContent;
+}
+
 export type RemoteCall = (tool: string, args: Record<string, unknown>) => Promise<unknown>;
 
 /** Headers for every connection. The version tells the server it can send fields that a
@@ -32,27 +48,26 @@ export function clientHeaders(cfg: RemoteConfig): Record<string, string> {
 
 const transportOptions = (cfg: RemoteConfig) => ({ requestInit: { headers: clientHeaders(cfg) } });
 
+export interface OpenRemote {
+  call: RemoteCall;
+  version: string | undefined;
+  close: () => Promise<void>;
+}
+
 /**
  * A long-lived connection to a hosted Tower, for the stdio proxy — which must stay up
  * for the whole session rather than connecting per command like `withRemote` does.
  * The caller owns `close()`.
  */
-export async function openRemote(
-  cfg: RemoteConfig,
-): Promise<{ call: RemoteCall; close: () => Promise<void> }> {
+export async function openRemote(cfg: RemoteConfig): Promise<OpenRemote> {
   const transport = new StreamableHTTPClientTransport(new URL(cfg.url), transportOptions(cfg));
   const client = new Client({ name: "tower-proxy", version: TOWER_VERSION });
   await client.connect(transport);
-  const call: RemoteCall = async (tool, args) => {
-    const res = (await client.callTool({ name: tool, arguments: args })) as {
-      isError?: boolean;
-      structuredContent?: unknown;
-      content?: { text?: string }[];
-    };
-    if (res.isError) throw new Error(res.content?.[0]?.text ?? `remote tool "${tool}" failed`);
-    return res.structuredContent;
+  return {
+    call: (tool, args) => callTool(client, tool, args),
+    version: client.getServerVersion()?.version,
+    close: () => client.close(),
   };
-  return { call, close: () => client.close() };
 }
 
 /**
@@ -73,15 +88,8 @@ export async function withRemote<T>(
   opts.signal?.addEventListener("abort", abort, { once: true });
   try {
     await connecting;
-    return await fn(async (tool, args) => {
-      const res = (await client.callTool({ name: tool, arguments: args })) as {
-        isError?: boolean;
-        structuredContent?: unknown;
-        content?: { text?: string }[];
-      };
-      if (res.isError) throw new Error(res.content?.[0]?.text ?? `remote tool "${tool}" failed`);
-      return res.structuredContent;
-    }, client.getServerVersion()?.version);
+    const { version } = client.getServerVersion() ?? {};
+    return await fn((tool, args) => callTool(client, tool, args), version);
   } finally {
     opts.signal?.removeEventListener("abort", abort);
     await client.close();

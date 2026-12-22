@@ -352,8 +352,9 @@ export class TaskStore {
       .run(
         caller.agentId,
         caller.sessionId ?? null,
-        // Only someone who renews can hold a lease; anyone else would lose work half done.
-        caller.registered ? now + LEASE_MS : null,
+        // Whoever names a session renews its leases. 0.12 doesn't, and would lose work half
+        // done. Not only sessions we know: a worker can be gone before its accept gets here.
+        caller.sessionId ? now + LEASE_MS : null,
         now,
         id,
         ...available.params,
@@ -586,17 +587,6 @@ export class TaskStore {
       .prepare(
         `UPDATE tasks SET leaseUntil = ?
          WHERE status = 'accepted' AND assigneeSessionId = ? AND leaseUntil IS NOT NULL`,
-      )
-      .run(this.now() + LEASE_MS, sessionId);
-  }
-
-  /** A session has introduced itself. If it took a task before it did, that task has no
-   * lease, and would stay its own for ever if it crashed. 0.12 tasks name no session. */
-  startLeases(sessionId: string): void {
-    this.db
-      .prepare(
-        `UPDATE tasks SET leaseUntil = ?
-         WHERE status = 'accepted' AND assigneeSessionId = ? AND leaseUntil IS NULL`,
       )
       .run(this.now() + LEASE_MS, sessionId);
   }

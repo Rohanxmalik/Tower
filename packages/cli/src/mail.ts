@@ -43,7 +43,8 @@ export async function cmdInbox(
     unreadOnly: true,
   };
   const legacy = legacyNameFor(cwd, args.agentId);
-  let refused = false;
+  /** Reading marks as read, so whatever the first read brought is shown in any case. */
+  let failed: unknown;
   const read = async (
     fetch: (i: typeof input) => FetchMessagesOutput | Promise<FetchMessagesOutput>,
   ): Promise<Message[]> => {
@@ -53,8 +54,7 @@ export async function cmdInbox(
       const old = await fetch({ ...input, agentId: legacy });
       return withOldMail(args.agentId, messages, old.messages);
     } catch (err) {
-      if (!REFUSED_NAME.test(err instanceof Error ? err.message : "")) throw err;
-      refused = true;
+      failed = err;
       return messages;
     }
   };
@@ -69,8 +69,10 @@ export async function cmdInbox(
     messages = await read((i) => service.fetchMessages(i));
     service.store.close();
   }
+  const refused = failed instanceof Error && REFUSED_NAME.test(failed.message);
   if (refused) out(`Mail sent to your old name "${legacy}" can be read on the board.`);
-  out(renderMessages(messages, Date.now()));
+  if (!failed || refused || messages.length > 0) out(renderMessages(messages, Date.now()));
+  if (failed && !refused) throw failed;
 }
 
 /** What was sent to the git name a person went by before 0.13 is theirs too. A broadcast
@@ -81,6 +83,8 @@ function withOldMail(me: string, messages: Message[], old: Message[]): Message[]
   const more = old.filter((m) => !seen.has(m.id) && !mine(m.fromAgentId));
   return [...messages, ...more].sort((a, b) => a.createdAt - b.createdAt);
 }
+
+const total = (p: PendingOutput): number => p.unreadMessages + p.openTasks;
 
 /** Read-only nudge: how many tasks/messages are waiting for you. Marks nothing read,
  * prints nothing when the inbox is clear — meant to run from a Claude Code hook so an
@@ -99,6 +103,8 @@ export async function cmdNudge(
   };
   const remote = remoteConfig();
   let waiting: PendingOutput;
+  /** Whose mail it is, as the server knows it. */
+  let owner = args.agentId;
   if (remote) {
     waiting = await withRemote(remote, async (call, version) => {
       const now = (await call("pending", input)) as PendingOutput;
@@ -114,10 +120,10 @@ export async function cmdNudge(
         if (!agentId || agentId === args.agentId) continue;
         const also = (await call("pending", { ...input, agentId })) as PendingOutput;
         // Counts, not ids: a broadcast is in every answer, so adding them would inflate it.
-        most = {
-          unreadMessages: Math.max(most.unreadMessages, also.unreadMessages),
-          openTasks: Math.max(most.openTasks, also.openTasks),
-        };
+        // One name's answer, so that asking under that name brings just what was announced.
+        if (total(also) <= total(most)) continue;
+        most = also;
+        owner = agentId;
       }
       return most;
     });
@@ -144,7 +150,6 @@ export async function cmdNudge(
       ? `${unreadMessages} unread${taskNote}`
       : `${openTasks} open delegated task${openTasks === 1 ? "" : "s"}`;
   out(
-    `🗼 Tower: ${headline} waiting for ${args.agentId}. ` +
-      `Call fetch_messages / list_tasks to pick up.`,
+    `🗼 Tower: ${headline} waiting for ${owner}. ` + `Call fetch_messages / list_tasks to pick up.`,
   );
 }

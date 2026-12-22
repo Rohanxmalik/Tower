@@ -593,19 +593,23 @@ describe("who counts as able to take a task", () => {
 });
 
 describe("leases need someone who renews them", () => {
-  it("a session Tower has never heard from gets no lease, as before 0.13", () => {
+  it("a worker that said goodbye just before its accept arrived doesn't keep the task for ever", () => {
+    live("bob/claude", "w1", "worker");
     const id = send("bob");
-    svc.acceptTask({ taskId: id, agentId: "bob/claude", sessionId: "never-registered" });
-    expect(task(id).leaseUntil).toBeUndefined();
-  });
-
-  it("a session that introduces itself after accepting gets its lease then", () => {
-    const id = send("bob");
-    svc.acceptTask({ taskId: id, agentId: "bob/claude", sessionId: "b1" });
-    live("bob/claude", "b1", "listening");
-    expect(task(id).leaseUntil).toBe(clock.t + LEASE_PLUS - 5 * SECOND);
+    svc.endSession({ agentId: "bob/claude", sessionId: "w1" });
+    expect(svc.acceptTask({ taskId: id, agentId: "bob/claude", sessionId: "w1" }).ok).toBe(true);
     elapse(LEASE_PLUS);
     expect(task(id).status).toBe("open");
+  });
+
+  it("a session that introduces itself after accepting keeps the task", () => {
+    const id = send("bob");
+    svc.acceptTask({ taskId: id, agentId: "bob/claude", sessionId: "b1" });
+    for (let i = 0; i < 6; i++) {
+      elapse(30 * SECOND);
+      live("bob/claude", "b1", "listening");
+    }
+    expect(task(id).status).toBe("accepted");
   });
 
   it("a heartbeat keeps the lease but isn't mistaken for the agent doing something", () => {

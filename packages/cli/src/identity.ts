@@ -113,6 +113,15 @@ function windowPath(cwd: string, env: NodeJS.ProcessEnv): string | undefined {
 /** Left by SessionEnd when `/resume` is about to start another conversation in the window. */
 const resumeMark = (path: string): string => `${path}.resume`;
 
+/** Tidying up may fail; the window still needs to know its name. */
+function quietly(tidy: () => void): void {
+  try {
+    tidy();
+  } catch {
+    // tried again at the next start
+  }
+}
+
 function removeStale(windows: string): void {
   for (const name of readdirSync(windows)) {
     if (name === ".gitignore") continue;
@@ -132,7 +141,7 @@ function prepare(windows: string): void {
 /** The id already remembered for this window, marked as still in use. */
 function remembered(path: string): string {
   const id = readFileSync(path, "utf8").trim();
-  utimesSync(path, new Date(), new Date());
+  quietly(() => utimesSync(path, new Date(), new Date()));
   return id;
 }
 
@@ -161,7 +170,7 @@ export function windowId(
     rmSync(resumeMark(path), { force: true });
     const id = (sameWindow && remembered(path)) || hook.sessionId;
     writeFileSync(path, id);
-    removeStale(dirname(path));
+    quietly(() => removeStale(dirname(path)));
     return id;
   } catch {
     return hook.sessionId;

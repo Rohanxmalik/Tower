@@ -111,6 +111,16 @@ describe("one address, several windows", () => {
 });
 
 describe("ending and extending a session", () => {
+  it("work in one window doesn't keep alive a claim that names no window", () => {
+    claim({ files: ["lost.ts"] });
+    claim({ files: ["mine.ts"], sessionId: "s1" });
+    for (let i = 0; i < 30; i++) {
+      clock.t += 60_000;
+      beat({});
+    }
+    expect(active().map((c) => c.files[0])).toEqual(["mine.ts"]);
+  });
+
   it("ending one session releases only that session's claims", () => {
     claim({ sessionId: "s1", files: ["a.ts"] });
     claim({ sessionId: "s2", files: ["b.ts"] });

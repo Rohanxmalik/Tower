@@ -26,17 +26,46 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
-  # Every bug that reached a user this cycle shared one shape: a path nobody had ever
-  # run end to end, with something green covering for it. Unit tests run against the
-  # workspace; users get a tarball. This job is the only thing that sees what they see.
-  packaged:
-    name: packaged tarball
-    runs-on: ubuntu-latest
+  # Shims, file locks, signals and junctions are different there, and so is what breaks.
+  windows:
+    name: Windows
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - name: Awake agents, end to end
+        run: node examples/awake/e2e.mjs
+
+  # What a host does: mount a disk that belongs to root, and replace the container.
+  image:
+    name: container image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t tower:test .
+      - run: bash .github/test-image.sh tower:test
+
+  # Every bug that reached a user this cycle shared one shape: a path nobody had ever
+  # run end to end, with something green covering for it. Unit tests run against the
+  # workspace; users get a tarball. This job is the only thing that sees what they see.
+  packaged:
+    name: packaged tarball (${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22.13.0", "22"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
       - run: npm run build
@@ -95,3 +124,6 @@ jobs:
             echo "::error::setup put a credential in .mcp.json, which teams commit"
             exit 1
           fi
+
+      - name: Awake agents, end to end, from the tarball
+        run: node examples/awake/e2e.mjs /tmp/proj/node_modules/tower-mcp/dist/index.js

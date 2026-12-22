@@ -520,6 +520,12 @@ export class TowerStore {
     return this.tasks.list(filter);
   }
 
+  /** Throws when nothing can be written. SQLite opens a file it may only read as well, and even
+   * begins a transaction there; it takes a statement that writes, if only to no row. */
+  checkWritable(): void {
+    this.db.exec("UPDATE kv SET v = v WHERE 0");
+  }
+
   /** Several writes that must all happen, or none. Whoever is listening is told once they
    * have: sooner, and they would look and find nothing. */
   transaction<T>(fn: () => T): T {

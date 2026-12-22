@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -78,5 +78,13 @@ describe("where a hosted Tower keeps its data", () => {
     mkdirSync(join(dir, "disk", "tower.db"), { recursive: true });
     const taken = start({ TOWER_DATA_DIR: join(dir, "disk") });
     await expect(taken).rejects.toThrow(/can't keep its data in .*disk.*TOWER_DATA_DIR/s);
+  });
+
+  it("nor starts on a database that it can only read", async () => {
+    await start({ TOWER_DATA_DIR: dir });
+    chmodSync(join(dir, "tower.db"), 0o444);
+    await expect(start({ TOWER_DATA_DIR: dir })).rejects.toThrow(/TOWER_DATA_DIR/);
+    chmodSync(join(dir, "tower.db"), 0o644);
+    await start({ TOWER_DATA_DIR: dir });
   });
 });

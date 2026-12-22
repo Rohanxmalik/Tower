@@ -37,10 +37,11 @@ tower() {
     node packages/cli/dist/index.js "$@"
 }
 
-# A volume that is mounted empty takes over the folder's owner, which hosts' disks don't.
+# While a volume is empty, Docker gives it the owner that the folder has in the image at every
+# mount. Hosts' disks aren't empty: they belong to root, and have a lost+found.
 docker volume create "$name" >/dev/null
 docker run --rm --entrypoint sh -v "$name:/app/.tower" "$image" -c \
-  'chown root:root /app/.tower && chmod 755 /app/.tower'
+  'mkdir -p /app/.tower/lost+found && chown root:root /app/.tower && chmod 755 /app/.tower'
 
 start
 uid=$(docker exec "$name" sh -c "awk '/^Uid:/ { print \$2 }' /proc/1/status")
@@ -56,7 +57,7 @@ tower nudge --agent bob/claude | grep -q "1 delegated task" || fail "the task wa
 
 # Another user than root can't take the disk over. Then it has to say what is wrong.
 docker rm -f "$name" >/dev/null
-out=$(docker run --rm --name "$name" --user 12345:12345 -v "$name:/app/.tower" "$image" 2>&1) &&
+out=$(timeout 60 docker run --rm --name "$name" --user 12345:12345 -v "$name:/app/.tower" "$image" 2>&1) &&
   fail "it started without being able to write"
 grep -q "TOWER_DATA_DIR" <<<"$out" || fail "it didn't say what to do: $out"
 

@@ -77,16 +77,25 @@ export interface BuildOptions {
   memory?: boolean;
   /** The folder for the DB, when that isn't the repository's `.tower`: a host's disk. */
   dataDir?: string;
+  /** For a server: rather not start than fail at every call. */
+  writable?: boolean;
 }
 
 /** Hosts mount a disk as another user, or nowhere at all, and "unable to open database file"
  * doesn't say which file, or what to do. */
-function openStore(path: string, opts: { sessionFirstMs?: number }): TowerStore {
+function openStore(
+  path: string,
+  { writable, ...opts }: { sessionFirstMs?: number; writable?: boolean | undefined },
+): TowerStore {
   const folder = dirname(path);
+  let store: TowerStore | undefined;
   try {
     mkdirSync(folder, { recursive: true });
-    return new TowerStore({ path, ...opts });
+    store = new TowerStore({ path, ...opts });
+    if (writable) store.checkWritable();
+    return store;
   } catch (err) {
+    store?.close();
     const why = err instanceof Error ? err.message : String(err);
     throw new Error(
       `Tower can't keep its data in ${folder} (${why}). That folder has to belong to the user ` +
@@ -106,7 +115,10 @@ export function buildService(cwd: string, opts: BuildOptions = {}): TowerService
   }
   const sessionFirstMs = envMs(process.env.TOWER_SESSION_FIRST_MS);
   const path = opts.dataDir ? join(opts.dataDir, "tower.db") : dbPath(cwd);
-  const store = openStore(path, sessionFirstMs !== undefined ? { sessionFirstMs } : {});
+  const store = openStore(path, {
+    writable: opts.writable,
+    ...(sessionFirstMs !== undefined ? { sessionFirstMs } : {}),
+  });
   const messagesPerMin = envCount(process.env.TOWER_MESSAGES_PER_MIN);
   return new TowerService({
     store,

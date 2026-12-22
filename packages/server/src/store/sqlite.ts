@@ -199,6 +199,8 @@ export class TowerStore {
   readonly tasks: TaskStore;
   /** What the push stream sends, in order. */
   readonly events: EventStore;
+  /** The newest rows {@link adoptForeign} has looked at. */
+  private adopted: { messages: number; tasks: number };
   private readonly db: DatabaseSyncType;
   private readonly now: () => number;
   private readonly ttlMs: number;
@@ -219,6 +221,7 @@ export class TowerStore {
     this.sessions = new SessionStore(this.db, this.now);
     this.tasks = new TaskStore(this.db, this.now, opts.sessionFirstMs);
     this.events = new EventStore(this.db, this.now);
+    this.adopted = this.newestRows();
   }
 
   // -- claims ---------------------------------------------------------------
@@ -348,7 +351,8 @@ export class TowerStore {
       .run();
     this.sessions.prune(cutoff);
     this.db.prepare(`DELETE FROM reads WHERE createdAt < ?`).run(cutoff);
-    this.db.prepare(`DELETE FROM events WHERE createdAt < ?`).run(cutoff);
+    this.events.prune(cutoff);
+    this.tasks.pruneOffers();
     this.db.prepare(`DELETE FROM threads WHERE updatedAt < ?`).run(cutoff);
     // Finished tasks age out; open/accepted work is never dropped.
     this.db
@@ -532,14 +536,15 @@ export class TowerStore {
     return this.transaction(() => {
       this.db
         .prepare(
-          `INSERT INTO messages (id,repo,repoKey,fromAgentId,toAgentId,toSessionId,kind,body,replyTo,createdAt,expectsReply)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+          `INSERT INTO messages (id,repo,repoKey,fromAgentId,fromSessionId,toAgentId,toSessionId,kind,body,replyTo,createdAt,expectsReply)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           msg.id,
           msg.repo,
           repoKey,
           msg.fromAgentId,
+          input.sessionId ?? null,
           msg.toAgentId,
           input.toSessionId ?? null,
           msg.kind,
@@ -691,12 +696,14 @@ export class TowerStore {
 
   // -- the push stream --------------------------------------------------------------
 
-  /** Offer a task to whoever it is for, or to one agent whose turn has come. */
+  /** Offer a task to whoever it is for, or to one agent whose turn has come. `again` when
+   * it may have been offered to them before. */
   offerTask(
     id: string,
-    opts: { toAgentId?: string; fromSessionId?: string | undefined } = {},
+    opts: { toAgentId?: string; fromSessionId?: string | undefined; again?: boolean } = {},
   ): void {
-    const offer = this.tasks.offer(id);
+    const again = opts.again || opts.toAgentId ? this.events.latest() + 1 : undefined;
+    const offer = this.tasks.offer(id, again);
     if (!offer) return;
     this.events.append({
       event: { ...offer.event, ...(opts.toAgentId ? { to: opts.toAgentId } : {}) },
@@ -704,6 +711,8 @@ export class TowerStore {
       refId: id,
       fromSessionId: opts.fromSessionId,
     });
+    // Noted now and not on delivery: it is waiting for them even while they are away.
+    if (opts.toAgentId) this.tasks.noteOffered(id, opts.toAgentId);
   }
 
   /** Events since `seq` that are still worth sending to this agent. */
@@ -711,11 +720,46 @@ export class TowerStore {
     const batch = this.events.after(seq, to);
     return {
       ...batch,
-      events: batch.events.filter(
-        ({ event, refId }) =>
-          event.type !== "task_offered" || this.tasks.stillOffered(refId, event.key, to),
-      ),
+      events: batch.events.filter((e) => {
+        if (e.type !== "task_offered") return true;
+        const worthIt = this.tasks.stillOffered(e.refId, e.key, to);
+        if (worthIt) this.tasks.noteOffered(e.refId, to.agentId);
+        return worthIt;
+      }),
     };
+  }
+
+  /**
+   * A 0.12 process sharing this file stores messages and tasks without events, because it
+   * has never heard of them. Add those, so what it sends is pushed like the rest. Looks
+   * only at rows added since last time; what was there before is found by a sync.
+   */
+  adoptForeign(): void {
+    const { messages, tasks } = this.adopted;
+    const top = this.newestRows();
+    if (top.messages === messages && top.tasks === tasks) return;
+    const orphans = (table: string, from: number, extra = ""): string =>
+      `SELECT * FROM ${table} WHERE rowid > ${from} ${extra}
+         AND NOT EXISTS (SELECT 1 FROM events WHERE refId = ${table}.id) ORDER BY rowid`;
+    this.transaction(() => {
+      const mail = this.db
+        .prepare(orphans("messages", messages, "AND kind <> 'task'"))
+        .all() as unknown as (MessageRow & { repoKey: string | null })[];
+      for (const row of mail) {
+        const msg = rowToMessage(row);
+        const repoKey = row.repoKey ?? normalizeRepoUrl(row.repo);
+        this.events.append({ event: messageEvent(msg), repoKey, refId: msg.id });
+      }
+      const work = this.db.prepare(orphans("tasks", tasks, "AND status = 'open'")).all();
+      for (const row of work) this.offerTask(String(row.id));
+    });
+    this.adopted = top;
+  }
+
+  private newestRows(): { messages: number; tasks: number } {
+    const top = (table: string): number =>
+      Number(this.db.prepare(`SELECT COALESCE(MAX(rowid), 0) AS n FROM ${table}`).get()!.n);
+    return { messages: top("messages"), tasks: top("tasks") };
   }
 
   /** For an agent that just arrived: its unread mail, and the tasks it could take. Marks
@@ -728,23 +772,28 @@ export class TowerStore {
       .prepare(
         `SELECT messages.*, (SELECT type FROM events WHERE refId = messages.id LIMIT 1) AS eventType
          FROM messages
-         WHERE fromAgentId != ? AND kind != 'task' AND ${mine.sql} AND ${repo.sql}
+         WHERE kind != 'task' AND ${mine.sql} AND ${repo.sql}
+           AND NOT (fromAgentId = ? AND (fromSessionId IS NULL OR ? IS NULL OR fromSessionId = ?))
            AND (toSessionId IS NULL OR ? IS NULL OR toSessionId = ?)
            AND NOT EXISTS (
              SELECT 1 FROM message_reads r WHERE r.messageId = messages.id AND r.agentId = ?)
          ORDER BY createdAt, rowid`,
       )
       .all(
-        to.agentId,
         ...mine.params,
         ...repo.params,
+        to.agentId,
+        session,
+        session,
         session,
         session,
         to.agentId,
       ) as unknown as (MessageRow & { eventType: EventType | null })[];
+    const offers = this.tasks.openTo(to, to);
+    for (const { taskId } of offers) if (taskId) this.tasks.noteOffered(taskId, to.agentId);
     return [
       ...mail.map((m) => messageEvent(rowToMessage(m), m.eventType ?? undefined)),
-      ...this.tasks.openTo(to, to),
+      ...offers,
     ].sort((a, b) => a.createdAt - b.createdAt);
   }
 

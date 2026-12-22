@@ -1,7 +1,13 @@
 import type { Request, Response } from "express";
-import { StreamQuery, TOWER_VERSION, type StreamPage, type TowerEvent } from "@tower/shared";
+import {
+  StreamQuery,
+  TOWER_VERSION,
+  resolveRepoKey,
+  type StreamPage,
+  type TowerEvent,
+} from "@tower/shared";
 import type { TowerService } from "./service.js";
-import type { Audience } from "./store/events.js";
+import type { Audience, StoredEvent } from "./store/events.js";
 
 export interface StreamOptions {
   /** Each one holds a socket open, and a small host has only so many. */
@@ -29,7 +35,7 @@ export interface StreamHub {
 export function createStreamHub(service: TowerService, opts: StreamOptions = {}): StreamHub {
   const { events } = service.store;
   const maxStreams = opts.maxStreams ?? MAX_STREAMS;
-  const open = new Map<string, () => void>();
+  const open = new Map<string, (why?: "replaced") => void>();
   let anonymous = 0;
 
   const page = (to: Audience, lastEventId: string | undefined): StreamPage => {
@@ -39,19 +45,20 @@ export function createStreamHub(service: TowerService, opts: StreamOptions = {})
       const seq = events.latest();
       return { id: events.id(seq), reset: true, events: service.store.waitingFor(to) };
     }
-    const found: TowerEvent[] = [];
-    let seq = from;
-    for (let more = true; more;) {
-      const batch = service.store.eventsAfter(seq, to);
-      found.push(...batch.events.map((e) => e.event));
-      ({ seq, more } = batch);
-    }
-    return { id: events.id(seq), reset: false, events: found };
+    const batch = service.store.eventsAfter(from, to);
+    return {
+      id: events.id(batch.seq),
+      reset: false,
+      events: batch.events.map((e) => JSON.parse(e.payload) as TowerEvent),
+      ...(batch.more ? { more: true } : {}),
+    };
   };
 
   const stream = (to: Audience, lastEventId: string | undefined, res: Response): void => {
-    const key = to.sessionId ? `${to.agentId} ${to.sessionId}` : `#${anonymous++}`;
-    open.get(key)?.(); // the same window again: its old connection is dead or dying
+    // One per window and repo: an agent may work on two repos in one session.
+    const repoKey = resolveRepoKey(to.repoId, to.repo, to.projectId);
+    const key = to.sessionId ? `${to.agentId} ${to.sessionId} ${repoKey}` : `#${anonymous++}`;
+    open.get(key)?.("replaced"); // its old connection is dead or dying
     if (open.size >= maxStreams) {
       res.status(503).set("retry-after", "30").json({ error: "too many open streams" });
       return;
@@ -64,50 +71,72 @@ export function createStreamHub(service: TowerService, opts: StreamOptions = {})
     });
 
     let full = false; // the client is reading slower than we write
-    const write = (event: string, data: unknown, id?: string): void => {
-      const frame = `${id ? `id: ${id}\n` : ""}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-      full = !res.write(frame);
+    let closed = false;
+    const write = (event: string, json: string, id?: string): void => {
+      full = !res.write(`${id ? `id: ${id}\n` : ""}event: ${event}\ndata: ${json}\n\n`);
     };
 
     const resumed = events.position(lastEventId);
     let seq = resumed ?? events.latest();
     // No id on this one when a sync follows: a client that got only this far must come
     // back as new, or it would skip everything that was waiting.
-    write("hello", { version: TOWER_VERSION }, resumed === null ? undefined : events.id(resumed));
+    const hello = JSON.stringify({ version: TOWER_VERSION });
+    write("hello", hello, resumed === null ? undefined : events.id(resumed));
     if (resumed === null) {
-      write("sync", { events: service.store.waitingFor(to) }, events.id(seq));
+      const waiting = JSON.stringify({ events: service.store.waitingFor(to) });
+      write("sync", waiting, events.id(seq));
     }
 
+    let unsent: StoredEvent[] = []; // read already, for when the client is ready again
     const pump = (): void => {
-      for (let more = true; more && !full;) {
+      if (closed || full) return;
+      let more = false;
+      if (unsent.length === 0) {
         const batch = service.store.eventsAfter(seq, to);
-        for (const { seq: at, event } of batch.events) {
-          write(event.type, event, events.id(at));
-          seq = at;
-          if (full) return; // carries on from here once drained
-        }
+        unsent = batch.events;
         ({ seq, more } = batch);
       }
+      while (unsent.length > 0 && !full) {
+        const next = unsent.shift()!;
+        write(next.type, next.payload, events.id(next.seq));
+      }
+      // Let everyone else have a turn before the next batch.
+      if (more && !full) setImmediate(safely);
     };
-    const stopListening = events.onNew(pump);
+    /** From a timer or a socket there is no caller to catch an error, and one that gets
+     * away takes the whole server down. */
+    const safely = (): void => {
+      try {
+        pump();
+      } catch (err) {
+        process.stderr.write(`Tower: a stream stopped — ${String(err)}\n`);
+        close(); // the client comes back and carries on from its last event
+      }
+    };
+    const stopListening = events.onNew(safely);
     res.on("drain", () => {
       full = false;
-      pump();
+      // A turn for the others here too: with big messages every one of them drains.
+      setImmediate(safely);
     });
     const keepalive = setInterval(() => {
       if (!full) res.write(": keepalive\n\n");
     }, opts.keepaliveMs ?? KEEPALIVE_MS);
     keepalive.unref();
 
-    const close = (): void => {
+    const close = (why?: "replaced"): void => {
+      if (closed) return;
+      closed = true;
       if (open.get(key) === close) open.delete(key);
       stopListening();
       clearInterval(keepalive);
+      // Said out loud, so two clients with one session don't push each other out for ever.
+      if (why) res.write(`event: ${why}\ndata: {}\n\n`);
       res.end();
     };
     open.set(key, close);
-    res.on("close", close);
-    pump();
+    res.on("close", () => close());
+    safely();
   };
 
   return {

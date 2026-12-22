@@ -521,7 +521,12 @@ export class TowerService {
     // A live heartbeat is proof the owner is alive, so its claims should not lapse
     // underneath it (TWR-11).
     this.store.touchClaimsFor(input.agentId, sessionId);
-    this.heardFrom(sessionId);
+    // Not heardFrom: a heartbeat comes from a timer and says nothing about whether the agent
+    // is getting anywhere, which is what the board wants to know.
+    if (sessionId) {
+      this.store.tasks.startLeases(sessionId);
+      this.store.tasks.renewLeases(sessionId);
+    }
     return { ok: true, ...(warning ? { warning } : {}) };
   }
 

@@ -41,7 +41,8 @@ export class Delegation {
         this.offer(id, input.sessionId);
       }
       const known =
-        input.toAgentId === "*" || this.store.sessions.anyoneCalled(input.toAgentId, input);
+        ["*", "board", "tower"].includes(input.toAgentId) ||
+        this.store.sessions.anyoneCalled(input.toAgentId, input);
       if (known) return { id };
       const warning =
         `Nobody called "${input.toAgentId}" has been on this repo. This will wait for them; ` +
@@ -53,6 +54,21 @@ export class Delegation {
   private offer(id: string, fromSessionId?: string): void {
     this.preferWellPlaced(this.store.getTask(id)!);
     this.store.offerTask(id, { fromSessionId });
+  }
+
+  private offerAgain(id: string): void {
+    this.preferWellPlaced(this.store.getTask(id)!);
+    this.store.offerTask(id, { again: true });
+  }
+
+  /**
+   * Put the next broadcast to an agent that could do with one. Agents are not woken for
+   * work they have no room for, so somebody has to come back to them: when they finish,
+   * when they lose a race, and every few seconds for everything else (see `sweep`).
+   */
+  private offerNext(agentId: string): void {
+    const next = this.store.tasks.nextFor(agentId);
+    if (next) this.store.offerTask(next, { toAgentId: agentId });
   }
 
   /** Give agents who could start on a broadcast's files at once a head start on the rest. */
@@ -69,9 +85,16 @@ export class Delegation {
     this.store.tasks.hold(task.id, worsePlaced(task.files, around, claims));
   }
 
-  accept({ taskId, ...caller }: AcceptTaskInput): AcceptTaskOutput {
+  accept(input: AcceptTaskInput): AcceptTaskOutput {
+    return this.store.transaction(() => this.tryAccept(input));
+  }
+
+  private tryAccept({ taskId, ...caller }: AcceptTaskInput): AcceptTaskOutput {
     const { ok, reason, retryAfterMs } = this.store.tasks.accept(taskId, caller);
     if (!ok) {
+      if (reason === "at_capacity") this.store.tasks.forgetOffersIfFull(caller);
+      // Someone else got there first, so there may be something else for this one.
+      if (reason === "already_accepted") this.offerNext(caller.agentId);
       return {
         ok,
         task: null,
@@ -79,6 +102,7 @@ export class Delegation {
         ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       };
     }
+    this.store.tasks.forgetOffersIfFull(caller);
     const id = this.store.tasks.resolveId(taskId) ?? taskId;
     return { ok, task: this.store.getTask(id) ?? null };
   }
@@ -97,7 +121,7 @@ export class Delegation {
       }
       const task = this.store.getTask(this.store.tasks.resolveId(input.taskId)!)!;
       this.announceResult(task, input);
-      this.offerNext(task, input);
+      this.offerNext(input.agentId);
       return task;
     });
     if (done) this.hooks.finished(done);
@@ -126,16 +150,6 @@ export class Delegation {
     );
   }
 
-  /** This agent has room again. It was not woken for broadcasts while it was busy, so
-   * offer it the one that has waited longest. */
-  private offerNext(finished: DelegatedTask, { agentId, sessionId }: CompleteTaskInput): void {
-    if (!sessionId) return;
-    const next = this.store.tasks
-      .openTo({ agentId, sessionId }, { repo: finished.repo })
-      .find((offer) => offer.to === "*");
-    if (next?.taskId) this.store.offerTask(next.taskId, { toAgentId: agentId });
-  }
-
   requestApproval({ taskId, ...caller }: RequestApprovalInput): boolean {
     const ok = this.store.tasks.requestApproval(taskId, caller);
     if (ok) this.hooks.needsApproval(this.store.getTask(this.store.tasks.resolveId(taskId)!)!);
@@ -146,7 +160,7 @@ export class Delegation {
     return this.store.transaction(() => {
       if (!this.store.resolveApproval(taskId, approved)) return false;
       const task = this.store.getTask(this.store.tasks.resolveId(taskId)!)!;
-      if (approved) this.offer(task.id);
+      if (approved) this.offerAgain(task.id);
       // Rejection is terminal (the store marks the task failed) — tell the delegator
       // instead of leaving them waiting on a task that will never run.
       else {
@@ -162,15 +176,18 @@ export class Delegation {
    * Tower when an editor crashes, so this has to run on a timer: see upkeep.ts.
    */
   sweep(): void {
-    this.store.tasks.allowForOutage();
     this.reclaim();
-    if (!this.store.tasks.hasHoldsToRelease()) return;
-    // They were not even offered it while someone better placed had first call.
-    this.store.transaction(() => {
-      for (const { taskId, agentId } of this.store.tasks.releaseHolds()) {
-        this.store.offerTask(taskId, { toAgentId: agentId });
-      }
-    });
+    if (this.store.tasks.hasHoldsToRelease()) {
+      // They were not even offered it while someone better placed had first call.
+      this.store.transaction(() => {
+        for (const { taskId, agentId } of this.store.tasks.releaseHolds()) {
+          this.store.offerTask(taskId, { toAgentId: agentId });
+        }
+      });
+    }
+    const idle = this.store.tasks.waitingForWork();
+    if (idle.length === 0) return;
+    this.store.transaction(() => idle.forEach((agentId) => this.offerNext(agentId)));
   }
 
   /** The editor closed. No need to wait for its leases to run out. */
@@ -180,6 +197,9 @@ export class Delegation {
   }
 
   private reclaim(): void {
+    // Whatever prompts the look, a closing window included, it may be the first one since
+    // Tower came back, when everybody's lease has run out through no fault of theirs.
+    this.store.tasks.allowForOutage();
     if (!this.store.tasks.hasLapsed()) return;
     const lapses = this.store.transaction(() => {
       const taken = this.store.tasks.reclaimLapsed();
@@ -199,7 +219,7 @@ export class Delegation {
         ? `[FAILED] ${task.result} — ${title(task)}`
         : `[REOPENED] ${agentId} ${why}, so this is open again — ${title(task)}`,
     );
-    if (!failed) this.offer(task.id);
+    if (!failed) this.offerAgain(task.id);
     if (closed) return; // on purpose, and nobody is there to read it
     // A laptop that slept wakes up still believing the task is its own.
     this.store.sendMessage({

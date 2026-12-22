@@ -449,6 +449,25 @@ describe("when Tower itself was away", () => {
     ).toBe(true);
   });
 
+  it("a window closing just after an outage doesn't take everybody else's tasks", () => {
+    const carols = send("carol");
+    accept(carols, "carol/claude", "c1");
+    accept(send("bob"), "bob/claude", "b1");
+    elapse(10 * SECOND);
+    clock.t += 10 * 60 * SECOND;
+    svc.endSession({ agentId: "bob/claude", sessionId: "b1" }); // before the first sweep
+    expect(task(carols).status).toBe("accepted");
+    expect(
+      svc.completeTask({
+        taskId: carols,
+        agentId: "carol/claude",
+        sessionId: "c1",
+        success: true,
+        result: "",
+      }).ok,
+    ).toBe(true);
+  });
+
   it("someone who vanished during the outage is still found out afterwards", () => {
     const id = send("bob");
     accept(id, "bob/claude", "b1");
@@ -575,6 +594,26 @@ describe("leases need someone who renews them", () => {
     expect(task(id).leaseUntil).toBeUndefined();
   });
 
+  it("a session that introduces itself after accepting gets its lease then", () => {
+    const id = send("bob");
+    svc.acceptTask({ taskId: id, agentId: "bob/claude", sessionId: "b1" });
+    live("bob/claude", "b1", "listening");
+    expect(task(id).leaseUntil).toBe(clock.t + LEASE_PLUS - 5 * SECOND);
+    elapse(LEASE_PLUS);
+    expect(task(id).status).toBe("open");
+  });
+
+  it("a heartbeat keeps the lease but isn't mistaken for the agent doing something", () => {
+    live("bob/claude", "b1", "listening");
+    const activity = () => svc.store.sessions.list(60 * SECOND)[0]!.lastToolAt;
+    expect(activity()).toBeNull();
+    svc.pending({ agentId: "bob/claude", sessionId: "b1" });
+    const acted = clock.t;
+    clock.t += 10 * SECOND;
+    live("bob/claude", "b1", "listening");
+    expect(activity()).toBe(acted);
+  });
+
   it("the ordinary claim heartbeat is a sign of life", () => {
     live("bob/claude", "b1", "interactive");
     const id = send("bob");
@@ -632,6 +671,6 @@ describe("answers that must not mislead", () => {
         .warning;
     expect(warn("bbo")).toContain('"bbo"');
     expect(warn("bob/claud")).toContain("bob/claud");
-    for (const ok of ["bob", "Bob/Claude", "*"]) expect(warn(ok)).toBeUndefined();
+    for (const ok of ["bob", "Bob/Claude", "*", "board"]) expect(warn(ok)).toBeUndefined();
   });
 });

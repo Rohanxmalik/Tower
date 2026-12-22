@@ -3,7 +3,7 @@ import { normalizeRepoUrl, parseAddress } from "@tower/shared";
 import { transaction } from "./tx.js";
 
 /** Raise this with every change to the DDL or the steps below, or existing files skip it. */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS claims (
@@ -103,6 +103,12 @@ CREATE TABLE IF NOT EXISTS threads (
 CREATE TABLE IF NOT EXISTS settings (
   repoKey TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (repoKey, key)
 );
+-- Which open broadcasts an agent has been offered while it had room for one. It is offered
+-- each only once, unless it turned out to be too busy to take it.
+CREATE TABLE IF NOT EXISTS task_offers (
+  taskId TEXT NOT NULL, agentId TEXT NOT NULL, offeredAt INTEGER NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY (taskId, agentId)
+);
 -- Agents that should let someone better placed take a task first, until a moment passes.
 CREATE TABLE IF NOT EXISTS task_holds (
   taskId TEXT NOT NULL, agentId TEXT NOT NULL, until INTEGER NOT NULL,
@@ -191,6 +197,7 @@ function addMissingColumns(db: DatabaseSync): void {
   add("messages", "expectsReply", "INTEGER");
   add("messages", "heldAt", "INTEGER");
   add("messages", "toSessionId");
+  add("messages", "fromSessionId");
   add("sessions", "repoLabel");
   add("events", "repo");
   add("events", "eventKey");

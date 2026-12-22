@@ -16,6 +16,8 @@ export const SESSION_FIRST_MS = 10_000;
 export const SESSION_LIVE_MS = 45_000;
 /** How long a task stays with a session that has gone quiet. */
 export const LEASE_MS = 90_000;
+/** How long an agent gets to think about one broadcast before the next is put to it. */
+const OFFER_GAP_MS = 60_000;
 /** With no sweep for this long, Tower itself was away and nobody could renew anything. */
 const OUTAGE_MS = 30_000;
 /** How often to note that Tower is running, while there are leases for it to matter to. */
@@ -397,11 +399,87 @@ export class TaskStore {
 
   // -- offers ---------------------------------------------------------------------
 
-  /** The event that offers this task, and where it is filed. */
-  offer(id: string): { event: TowerEvent; repoKey: string } | undefined {
+  /** The event that offers this task, and where it is filed. A client drops an event whose
+   * key it has seen, so offering a task `again` needs a key of its own. */
+  offer(id: string, again?: number): { event: TowerEvent; repoKey: string } | undefined {
     const row = this.row(id);
-    return (
-      row && { event: offerOf(row), repoKey: row.repoKey ?? resolveRepoKey(undefined, row.repo) }
+    if (!row) return undefined;
+    const event = offerOf(row);
+    return {
+      event: again === undefined ? event : { ...event, key: `${event.key}:${again}` },
+      repoKey: row.repoKey ?? resolveRepoKey(undefined, row.repo),
+    };
+  }
+
+  /** This agent has been offered the task as it stands, and had room for it. */
+  noteOffered(id: string, agentId: string): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO task_offers (taskId, agentId, offeredAt, at)
+         SELECT id, ?, COALESCE(offeredAt, createdAt), ? FROM tasks WHERE id = ?`,
+      )
+      .run(agentId, this.now(), id);
+  }
+
+  /** It has just filled up, so whatever else it was offered it cannot take now. Ask again
+   * when it has room, whether or not it gets round to saying so. */
+  forgetOffersIfFull(caller: TaskCaller): void {
+    if (this.room(caller) > 0) return;
+    this.db
+      .prepare(
+        `DELETE FROM task_offers
+         WHERE agentId = ? AND taskId IN (SELECT id FROM tasks WHERE status = 'open')`,
+      )
+      .run(caller.agentId);
+  }
+
+  /**
+   * The broadcast to put to this agent next: the one that has waited longest among those
+   * it could take now and has not been offered yet, on any repo it is working on.
+   */
+  nextFor(agentId: string): string | undefined {
+    const now = this.now();
+    const live = [agentId, now - SESSION_LIVE_MS];
+    const here = `s.agentId = ? AND s.lastSeen >= ? AND s.status = 'ok'
+      AND s.mode IN ('listening', 'worker')`;
+    const row = this.db
+      .prepare(
+        `SELECT id FROM tasks
+         WHERE status = 'open' AND toAgentId = '*' AND fromAgentId <> ?
+           AND (approval IS NULL OR approval = 'approved')
+           AND EXISTS (SELECT 1 FROM sessions s WHERE ${here} AND ${SAME_REPO})
+           AND NOT EXISTS (SELECT 1 FROM task_holds h
+             WHERE h.taskId = tasks.id AND h.agentId = ? AND h.until > ?)
+           AND NOT EXISTS (SELECT 1 FROM task_offers o
+             WHERE o.taskId = tasks.id AND o.agentId = ?
+               AND o.offeredAt = COALESCE(tasks.offeredAt, tasks.createdAt))
+           AND (SELECT COUNT(*) FROM tasks held WHERE ${HELD} AND held.assigneeAgentId = ?)
+             < (SELECT MAX(s.maxConcurrent) FROM sessions s WHERE ${here})
+         ORDER BY createdAt, rowid LIMIT 1`,
+      )
+      .get(agentId, ...live, agentId, now, agentId, now, agentId, ...live);
+    return row && String(row.id);
+  }
+
+  /** Agents to look for work for: there is some, they are here, and they have had time to
+   * think about the last thing they were offered. */
+  waitingForWork(): string[] {
+    const now = this.now();
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT agentId FROM sessions s
+         WHERE lastSeen >= ? AND status = 'ok' AND mode IN ('listening', 'worker')
+           AND EXISTS (SELECT 1 FROM tasks WHERE status = 'open' AND toAgentId = '*')
+           AND NOT EXISTS (SELECT 1 FROM task_offers o WHERE o.agentId = s.agentId AND o.at > ?)`,
+      )
+      .all(now - SESSION_LIVE_MS, now - OFFER_GAP_MS);
+    return rows.map((r) => String(r.agentId));
+  }
+
+  /** Offers for tasks that are no longer open have served their purpose. */
+  pruneOffers(): void {
+    this.db.exec(
+      `DELETE FROM task_offers WHERE taskId NOT IN (SELECT id FROM tasks WHERE status = 'open')`,
     );
   }
 
@@ -420,7 +498,8 @@ export class TaskStore {
            AND (approval IS NULL OR approval = 'approved') AND ${held.sql} AND ${cap.sql}`,
       )
       .get(id, ...held.params, ...cap.params) as unknown as TaskRow | undefined;
-    return row !== undefined && offerKey(row) === key;
+    // The key of a repeated offer starts with the first one's.
+    return row !== undefined && `${key}:`.startsWith(`${offerKey(row)}:`);
   }
 
   /** What an agent that just arrived should be offered, oldest first. All that is sent to
@@ -521,6 +600,17 @@ export class TaskStore {
       .prepare(
         `UPDATE tasks SET leaseUntil = ?
          WHERE status = 'accepted' AND assigneeSessionId = ? AND leaseUntil IS NOT NULL`,
+      )
+      .run(this.now() + LEASE_MS, sessionId);
+  }
+
+  /** A session has introduced itself. If it took a task before it did, that task has no
+   * lease, and would stay its own for ever if it crashed. 0.12 tasks name no session. */
+  startLeases(sessionId: string): void {
+    this.db
+      .prepare(
+        `UPDATE tasks SET leaseUntil = ?
+         WHERE status = 'accepted' AND assigneeSessionId = ? AND leaseUntil IS NULL`,
       )
       .run(this.now() + LEASE_MS, sessionId);
   }

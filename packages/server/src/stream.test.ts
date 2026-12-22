@@ -1,152 +1,26 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { describe, expect, it, vi } from "vitest";
 import type { AddressInfo } from "node:net";
-import type { Server } from "node:http";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { SendMessageInput, TowerEvent } from "@tower/shared";
-import { startHttp, type HttpOptions } from "./transport.js";
-import { TowerService } from "./service.js";
-import { TowerStore } from "./store/sqlite.js";
+import { get } from "node:http";
+import type { TowerEvent } from "@tower/shared";
+import {
+  base,
+  beat,
+  clock,
+  connect,
+  listen,
+  newService,
+  query,
+  repo,
+  repoId,
+  send,
+  server,
+  service,
+  settle,
+  stop,
+  useServer,
+} from "./stream.test-helpers.js";
 
-const repo = "github.com/acme/app";
-const repoId = "a".repeat(40);
-
-interface Frame {
-  id: string;
-  event: string;
-  data: unknown;
-}
-
-let dir: string;
-let clock: { t: number };
-let service: TowerService;
-let server: Server;
-let base: string;
-const readers: AbortController[] = [];
-
-const newService = (file = "tower.db"): TowerService =>
-  new TowerService({ store: new TowerStore({ path: join(dir, file), now: () => clock.t }) });
-
-async function listen(svc: TowerService, opts: Partial<HttpOptions> = {}): Promise<void> {
-  service = svc;
-  server = await startHttp(svc, { port: 0, sweepMs: 20, ...opts });
-  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-}
-async function stop(): Promise<void> {
-  await new Promise((resolve) => server.close(resolve));
-  service.store.close();
-}
-
-beforeEach(async () => {
-  dir = mkdtempSync(join(tmpdir(), "tower-stream-"));
-  clock = { t: 1_000_000_000 };
-  await listen(newService());
-});
-afterEach(async () => {
-  for (const r of readers.splice(0)) r.abort();
-  await stop();
-  rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
-});
-
-const query = (agent: string, session: string, extra: Record<string, string> = {}): string =>
-  `${base}/api/stream?${new URLSearchParams({ agent, session, repo, repoId, ...extra })}`;
-
-/** Read the stream the way a client does, collecting frames as they arrive. */
-async function connect(
-  agent: string,
-  session: string,
-  opts: { lastEventId?: string; extra?: Record<string, string> } = {},
-) {
-  const abort = new AbortController();
-  readers.push(abort);
-  const res = await fetch(query(agent, session, opts.extra), {
-    signal: abort.signal,
-    headers: opts.lastEventId ? { "last-event-id": opts.lastEventId } : {},
-  });
-  const frames: Frame[] = [];
-  let ended = false;
-  const read = async (): Promise<void> => {
-    const decoder = new TextDecoder();
-    let buffer = "";
-    for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-      buffer += decoder.decode(chunk, { stream: true });
-      for (let end = buffer.indexOf("\n\n"); end >= 0; end = buffer.indexOf("\n\n")) {
-        const field = (name: string): string =>
-          new RegExp(`^${name}: (.*)$`, "m").exec(buffer.slice(0, end))?.[1] ?? "";
-        if (field("event")) {
-          frames.push({
-            id: field("id"),
-            event: field("event"),
-            data: JSON.parse(field("data")) as unknown,
-          });
-        }
-        buffer = buffer.slice(end + 2);
-      }
-    }
-  };
-  void read()
-    .catch(() => {})
-    .finally(() => (ended = true));
-  /** Live events and whatever a sync brought, in order. */
-  const events = (): TowerEvent[] =>
-    frames.flatMap((f) =>
-      f.event === "hello"
-        ? []
-        : f.event === "sync"
-          ? (f.data as { events: TowerEvent[] }).events
-          : [f.data as TowerEvent],
-    );
-  // Past the greeting and any sync, so what follows is live.
-  await vi.waitFor(() => expect(frames.some((f) => f.id)).toBe(true));
-  expect(frames[0]!.event).toBe("hello");
-  return {
-    status: res.status,
-    frames,
-    events,
-    bodies: () => events().map((e) => e.body),
-    waitFor: (n: number) => vi.waitFor(() => expect(events().length).toBe(n)),
-    lastId: () => frames.filter((f) => f.id).at(-1)!.id,
-    ended: () => ended,
-    close: () => abort.abort(),
-  };
-}
-
-/** Time passes with Tower running, so a silent agent is noticed. */
-function elapse(ms: number): void {
-  service.sweep();
-  for (let left = ms; left > 0; left -= 5000) {
-    clock.t += Math.min(left, 5000);
-    service.sweep();
-  }
-}
-
-/** Long enough for something wrong to arrive. */
-const settle = () => new Promise((resolve) => setTimeout(resolve, 80));
-
-const send = (toAgentId: string, body: string, extra: Partial<SendMessageInput> = {}): string =>
-  service.sendMessage({
-    fromAgentId: "alice/claude",
-    sessionId: "a1",
-    toAgentId,
-    repo,
-    repoId,
-    kind: "message",
-    body,
-    ...extra,
-  }).id;
-
-const beat = (agentId: string, sessionId: string, extra = {}) =>
-  service.heartbeatWorker({
-    agentId,
-    sessionId,
-    repo,
-    repoId,
-    runner: "claude",
-    status: "ok",
-    mode: "listening",
-    ...extra,
-  });
+useServer();
 
 describe("GET /api/stream — who may connect", () => {
   it("401 with a bad token", async () => {
@@ -162,6 +36,18 @@ describe("GET /api/stream — who may connect", () => {
     expect(ok.status).toBe(200);
     expect(ok.headers.get("content-type")).toContain("text/event-stream");
     await ok.body!.cancel();
+  });
+
+  it("403 for a non-local host without a token", async () => {
+    const { port } = server.address() as AddressInfo;
+    const status = await new Promise<number | undefined>((resolve, reject) => {
+      const path = `/api/stream?agent=bob/claude&repo=${repo}`;
+      get({ port, path, host: "127.0.0.1", headers: { host: "evil.example" } }, (res) => {
+        resolve(res.statusCode);
+        res.resume();
+      }).on("error", reject);
+    });
+    expect(status).toBe(403);
   });
 
   it("400 when it doesn't say who is asking, or about which repo", async () => {
@@ -388,98 +274,126 @@ describe("GET /api/stream — losing and finding the connection", () => {
   });
 });
 
-describe("GET /api/stream — offers", () => {
-  const accept = (taskId: string, agentId: string, sessionId: string) =>
-    service.acceptTask({ taskId, agentId, sessionId });
-
-  it("doesn't replay an offer somebody has already taken", async () => {
-    const bob = await connect("bob/claude", "b1");
-    const lastEventId = bob.lastId();
-    bob.close();
-    const taken = send("*", "taken", { kind: "task" });
-    accept(taken, "carol/claude", "c1");
-    send("*", "still open", { kind: "task" });
-    const back = await connect("bob/claude", "b1", { lastEventId });
-    await back.waitFor(1);
-    await settle();
-    expect(back.bodies()).toEqual(["still open"]);
-  });
-
-  it("offers a task again when its holder vanished, and when a human approved it", async () => {
-    beat("bob/claude", "b1");
-    const bob = await connect("bob/claude", "b1");
-    const id = send("bob", "x", { kind: "task" });
-    await bob.waitFor(1);
-    beat("bob/codex", "gone", { mode: "worker" });
-    accept(id, "bob/codex", "gone");
-    elapse(95_000);
-    await bob.waitFor(2);
-    service.requestApproval({ taskId: id, agentId: "bob/claude" });
-    clock.t += 1;
-    service.resolveApproval({ taskId: id, approved: true });
-    await bob.waitFor(3);
-    const keys = bob.events().map((e) => e.key);
-    expect(new Set(keys).size).toBe(3);
-  });
-
-  it("an agent told to let someone else go first hears about it when the wait is over", async () => {
-    beat("bob/claude", "b1");
-    beat("carol/claude", "c1");
-    service.claimIntent({
-      agentId: "bob/claude",
-      sessionId: "b1",
-      repo,
-      repoId,
-      branch: "main",
-      files: ["src/auth.ts"],
-      symbols: [],
-      purpose: "",
+describe("GET /api/stream — one client can't hurt the others", () => {
+  it("catching up on a lot of mail doesn't freeze the server", async () => {
+    const early = await connect("bob/claude", "b1");
+    const lastEventId = early.lastId();
+    early.close();
+    const big = "x".repeat(100_000);
+    service.store.transaction(() => {
+      for (let i = 0; i < 150; i++) send("bob", big);
     });
-    const bob = await connect("bob/claude", "b1");
-    const carol = await connect("carol/claude", "c1");
-    const id = send("*", "auth work", { kind: "task", files: ["src/auth.ts"] });
-    await bob.waitFor(1);
-    await settle();
-    expect(carol.events()).toEqual([]);
-    clock.t += 10_000;
-    await carol.waitFor(1);
-    expect(accept(id, "carol/claude", "c1").ok).toBe(true);
-    await settle();
-    expect(carol.events()).toHaveLength(1);
+    let longest = 0;
+    let last = performance.now();
+    const pulse = setInterval(() => {
+      longest = Math.max(longest, performance.now() - last);
+      last = performance.now();
+    }, 5);
+    const bob = await connect("bob/claude", "b1", { lastEventId });
+    await vi.waitFor(() => expect(bob.events().length).toBe(150), { timeout: 15_000 });
+    clearInterval(pulse);
+    expect(longest).toBeLessThan(700);
+  }, 30_000);
+
+  it("a quiet stream doesn't re-read everything that was for somebody else", () => {
+    for (let i = 0; i < 5; i++) send("carol", `n${i}`);
+    const { events } = service.store;
+    const seen = events.after(0, { agentId: "bob/claude", sessionId: "b1", repo, repoId });
+    expect(seen.events).toEqual([]);
+    expect(seen.seq).toBe(events.latest());
   });
 
-  it("a full agent isn't woken for a broadcast, and is offered it once it is free", async () => {
-    beat("bob/claude", "b1");
-    const bob = await connect("bob/claude", "b1");
-    const first = send("*", "first", { kind: "task" });
-    await bob.waitFor(1);
-    accept(first, "bob/claude", "b1");
-    const second = send("*", "second", { kind: "task" });
-    await settle();
-    expect(bob.events()).toHaveLength(1);
-    service.completeTask({
-      taskId: first,
-      agentId: "bob/claude",
-      sessionId: "b1",
-      success: true,
-      result: "",
+  it("a listener or a database that fails doesn't fail the sender", () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const heard = vi.fn();
+    const { events } = service.store;
+    events.onNew(() => {
+      throw new Error("broken listener");
     });
-    await bob.waitFor(2);
-    expect(bob.events()[1]!.taskId).toBe(second);
-    expect(accept(second, "bob/claude", "b1").ok).toBe(true);
+    events.onNew(heard);
+    expect(send("bob", "one")).toBeTypeOf("string");
+    expect(heard).toHaveBeenCalled();
+    vi.spyOn(events, "latest").mockImplementationOnce(() => {
+      throw new Error("database is locked");
+    });
+    expect(send("bob", "two")).toBeTypeOf("string");
+    const said = stderr.mock.calls.flat().join("");
+    stderr.mockRestore();
+    expect(said).toContain("broken listener");
+    expect(said).toContain("database is locked");
   });
 
-  it("a first connection is offered no more broadcasts than it may hold", async () => {
-    beat("bob/claude", "b1", { maxConcurrent: 2 });
-    for (const body of ["1", "2", "3"]) {
-      send("*", body, { kind: "task" });
-      clock.t += 1;
+  it("one session may listen on two repos, and is told when another client replaces it", async () => {
+    const other = { repo: "github.com/acme/site", repoId: "c".repeat(40) };
+    const first = await connect("bob/claude", "b1");
+    const second = await connect("bob/claude", "b1", { extra: other });
+    await settle();
+    expect([first.ended(), second.ended()]).toEqual([false, false]);
+    await connect("bob/claude", "b1");
+    await vi.waitFor(() => expect(first.ended()).toBe(true));
+    expect(first.frames.at(-1)!.event).toBe("replaced");
+    expect(second.ended()).toBe(false);
+  });
+});
+
+describe("GET /api/stream — what is worth sending", () => {
+  it("a sync includes what bob's other window sent while this one was away", async () => {
+    beat("bob/claude", "b1");
+    beat("bob/claude", "b2");
+    send("bob", "note to self", { fromAgentId: "bob/claude", sessionId: "b1" });
+    const b2 = await connect("bob/claude", "b2");
+    await b2.waitFor(1);
+    const b1 = await connect("bob/claude", "b1");
+    await settle();
+    expect(b1.events()).toEqual([]);
+  });
+
+  it("doesn't bring back mail that was read some other way in the meantime", async () => {
+    const before = await connect("bob/claude", "b1");
+    const lastEventId = before.lastId();
+    before.close();
+    send("bob", "read by hand");
+    service.fetchMessages({ agentId: "bob/claude", unreadOnly: true });
+    send("bob", "not read");
+    const after = await connect("bob/claude", "b1", { lastEventId });
+    await after.waitFor(1);
+    await settle();
+    expect(after.bodies()).toEqual(["not read"]);
+  });
+
+  it("notices a gap even if the clock went backwards when old events were pruned", () => {
+    const { events } = service.store;
+    send("bob", "one");
+    const start = events.id(events.latest());
+    clock.t -= 9 * 24 * 60 * 60_000; // the clock is put back
+    send("bob", "two");
+    clock.t += 9 * 24 * 60 * 60_000;
+    send("bob", "three");
+    service.store.prune();
+    // "two" looks old, but it may only go if everything before it goes too.
+    const left = events.after(0, { agentId: "bob/claude", repo, repoId }).events.length;
+    expect(events.position(start) === null || left === 3).toBe(true);
+  });
+
+  it("poll=1 answers in pages, so one request can't ask for everything at once", async () => {
+    const first = (await (await fetch(query("bob/claude", "b1", { poll: "1" }))).json()) as {
+      id: string;
+    };
+    service.store.transaction(() => {
+      for (let i = 0; i < 130; i++) send("bob", `n${i}`);
+    });
+    const got: string[] = [];
+    let id = first.id;
+    for (let more = true; more;) {
+      const page = (await (
+        await fetch(query("bob/claude", "b1", { poll: "1" }), { headers: { "last-event-id": id } })
+      ).json()) as { id: string; more?: boolean; events: TowerEvent[] };
+      expect(page.events.length).toBeLessThanOrEqual(100);
+      got.push(...page.events.map((e) => e.body));
+      id = page.id;
+      more = page.more ?? false;
     }
-    send("bob", "by name", { kind: "task" });
-    const bob = await connect("bob/claude", "b1");
-    await bob.waitFor(3);
-    await settle();
-    expect(bob.bodies()).toEqual(["1", "2", "by name"]);
+    expect(got).toEqual(Array.from({ length: 130 }, (_, i) => `n${i}`));
   });
 });
 

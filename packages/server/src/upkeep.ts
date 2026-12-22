@@ -19,7 +19,10 @@ export function startUpkeep(service: TowerService, everyMs?: number): () => void
     }
   };
   const sweep = guarded("reclaim lapsed work", () => service.sweep());
-  const watch = guarded("look for new events", () => service.store.events.announce());
+  const watch = guarded("look for new events", () => {
+    service.store.adoptForeign();
+    service.store.events.announce();
+  });
   const timers = [setInterval(sweep, everyMs ?? SWEEP_MS), setInterval(watch, everyMs ?? WATCH_MS)];
   for (const timer of timers) timer.unref();
   return () => timers.forEach((timer) => clearInterval(timer));

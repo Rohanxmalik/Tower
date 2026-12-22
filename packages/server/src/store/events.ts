@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import type { TowerEvent } from "@tower/shared";
+import type { EventType, TowerEvent } from "@tower/shared";
 import { addressedTo, repoFilter, type RepoScope } from "./scope.js";
 
 /** Who is listening: one agent on one repo, and which of its windows. */
@@ -20,8 +20,19 @@ export interface NewEvent {
   fromSessionId?: string | undefined;
 }
 
+/** `payload` is the event as JSON. It goes out as it was stored: a client catching up on
+ * a lot of mail would otherwise keep the server busy taking it apart and putting it
+ * together again. */
+export interface StoredEvent {
+  seq: number;
+  type: EventType;
+  key: string;
+  refId: string;
+  payload: string;
+}
+
 export interface Batch {
-  events: { seq: number; event: TowerEvent; refId: string }[];
+  events: StoredEvent[];
   /** How far this looked. Carry on from here. */
   seq: number;
   more: boolean;
@@ -109,15 +120,23 @@ export class EventStore {
   }
 
   after(seq: number, to: Audience): Batch {
+    const latest = this.latest(); // before the query, so nothing can slip in between
     const repo = repoFilter(to);
     const mine = addressedTo(to.agentId);
     const session = to.sessionId ?? null;
-    const rows = this.db
+    const events = this.db
       .prepare(
-        `SELECT seq, refId, payload FROM events
+        // The last condition: what this window did itself is no news to it. When it isn't
+        // known which window did it, it counts as this one, except for an offer by name:
+        // that is work somebody handed to their own agent.
+        `SELECT seq, type, eventKey AS key, refId, payload FROM events
          WHERE seq > ? AND ${repo.sql} AND ${mine.sql}
            AND (toSessionId IS NULL OR ? IS NULL OR toSessionId = ?)
-           AND NOT (fromAgentId = ? AND (fromSessionId IS NULL OR ? IS NULL OR fromSessionId = ?))
+           AND (type = 'task_offered' OR NOT EXISTS (
+             SELECT 1 FROM message_reads r WHERE r.messageId = events.refId AND r.agentId = ?))
+           AND NOT (fromAgentId = ? AND CASE
+             WHEN fromSessionId IS NOT NULL THEN ? IS NULL OR fromSessionId = ?
+             ELSE type <> 'task_offered' OR toAgentId = '*' END)
          ORDER BY seq LIMIT ?`,
       )
       .all(
@@ -127,19 +146,25 @@ export class EventStore {
         session,
         session,
         to.agentId,
+        to.agentId,
         session,
         session,
         BATCH,
-      ) as unknown as { seq: number; refId: string; payload: string }[];
-    return {
-      events: rows.map((r) => ({
-        seq: r.seq,
-        refId: r.refId,
-        event: JSON.parse(r.payload) as TowerEvent,
-      })),
-      seq: rows.at(-1)?.seq ?? seq,
-      more: rows.length === BATCH,
-    };
+      ) as unknown as StoredEvent[];
+    const more = events.length === BATCH;
+    // Past everything that was for others too, or it would be read again every time.
+    return { events, more, seq: more ? events.at(-1)!.seq : Math.max(seq, latest) };
+  }
+
+  /** Forget old events, always from the start: a hole further on could not be noticed by
+   * a client that resumes before it. */
+  prune(cutoff: number): void {
+    this.db
+      .prepare(
+        `DELETE FROM events WHERE seq < COALESCE(
+           (SELECT MIN(seq) FROM events WHERE createdAt >= ?), (SELECT MAX(seq) + 1 FROM events))`,
+      )
+      .run(cutoff);
   }
 
   /** Be told when there is something new. Returns how to stop. */
@@ -148,12 +173,31 @@ export class EventStore {
     return () => this.listeners.delete(listener);
   }
 
-  /** Tell listeners if anything was added since last time, by this process or another
-   * one sharing the file. Only a hint to look: what they read decides what they send. */
+  /**
+   * Tell listeners if anything was added since last time, by this process or another one
+   * sharing the file. Only a hint to look: what they read decides what they send.
+   *
+   * Runs right after somebody's message was stored, so nothing here may fail them: they
+   * would send it again. A listener that breaks doesn't keep it from the others.
+   */
   announce(): void {
-    const latest = this.latest();
-    if (latest === this.announced) return;
-    this.announced = latest;
-    for (const listener of [...this.listeners]) listener();
+    try {
+      const latest = this.latest();
+      if (latest === this.announced) return;
+      this.announced = latest;
+    } catch (err) {
+      return complain(err); // still unannounced, so the next look picks it up
+    }
+    for (const listener of [...this.listeners]) {
+      try {
+        listener();
+      } catch (err) {
+        complain(err);
+      }
+    }
   }
+}
+
+function complain(err: unknown): void {
+  process.stderr.write(`Tower: could not push new events — ${String(err)}\n`);
 }

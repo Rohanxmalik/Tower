@@ -746,6 +746,8 @@ export const StreamPage = z.object({
   /** Everything that is waiting, because the server couldn't tell where you were. */
   reset: z.boolean(),
   events: z.array(TowerEvent),
+  /** There is more to fetch right now. */
+  more: z.boolean().optional(),
 });
 export type StreamPage = z.infer<typeof StreamPage>;
 

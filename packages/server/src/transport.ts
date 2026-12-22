@@ -12,6 +12,7 @@ import {
   TOWER_VERSION,
 } from "@tower/shared";
 import { buildMcpServer } from "./mcp.js";
+import { compatOutput } from "./compat.js";
 import { BOARD_HTML, BOARD_SW_JS } from "./board.js";
 import { ensureVapidKeys, sendApprovalPush, sendTaskDonePush } from "./push.js";
 import { TowerService } from "./service.js";
@@ -279,7 +280,10 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
 
   app.post("/mcp", async (req, res) => {
     if (!authorize(req, res)) return;
-    const server = buildMcpServer(service);
+    const version = req.header("x-tower-client");
+    const server = buildMcpServer(service, {
+      legacyOutput: (tool, result) => compatOutput(tool, result, version),
+    });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on("close", () => {
       void transport.close();

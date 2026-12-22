@@ -22,10 +22,14 @@ export function remoteConfig(env: NodeJS.ProcessEnv = process.env): RemoteConfig
 
 export type RemoteCall = (tool: string, args: Record<string, unknown>) => Promise<unknown>;
 
-/**
- * Connect to the hosted Tower over MCP-HTTP, run `fn` with a tool-caller, and always close
- * the connection. Tool errors (validation, auth) are surfaced as thrown Errors.
- */
+/** Headers for every connection. The version tells the server it can send fields that a
+ * 0.12 proxy would choke on; without it they are stripped. */
+function transportOptions(cfg: RemoteConfig): { requestInit: { headers: Record<string, string> } } {
+  const headers: Record<string, string> = { "x-tower-client": TOWER_VERSION };
+  if (cfg.token) headers.authorization = `Bearer ${cfg.token}`;
+  return { requestInit: { headers } };
+}
+
 /**
  * A long-lived connection to a hosted Tower, for the stdio proxy — which must stay up
  * for the whole session rather than connecting per command like `withRemote` does.
@@ -34,9 +38,7 @@ export type RemoteCall = (tool: string, args: Record<string, unknown>) => Promis
 export async function openRemote(
   cfg: RemoteConfig,
 ): Promise<{ call: RemoteCall; close: () => Promise<void> }> {
-  const transport = new StreamableHTTPClientTransport(new URL(cfg.url), {
-    requestInit: cfg.token ? { headers: { authorization: `Bearer ${cfg.token}` } } : {},
-  });
+  const transport = new StreamableHTTPClientTransport(new URL(cfg.url), transportOptions(cfg));
   const client = new Client({ name: "tower-proxy", version: TOWER_VERSION });
   await client.connect(transport);
   const call: RemoteCall = async (tool, args) => {
@@ -51,13 +53,15 @@ export async function openRemote(
   return { call, close: () => client.close() };
 }
 
+/**
+ * Connect to the hosted Tower over MCP-HTTP, run `fn` with a tool-caller, and always close
+ * the connection. Tool errors (validation, auth) are surfaced as thrown Errors.
+ */
 export async function withRemote<T>(
   cfg: RemoteConfig,
   fn: (call: RemoteCall) => Promise<T>,
 ): Promise<T> {
-  const transport = new StreamableHTTPClientTransport(new URL(cfg.url), {
-    requestInit: cfg.token ? { headers: { authorization: `Bearer ${cfg.token}` } } : {},
-  });
+  const transport = new StreamableHTTPClientTransport(new URL(cfg.url), transportOptions(cfg));
   const client = new Client({ name: "tower-cli", version: TOWER_VERSION });
   await client.connect(transport);
   try {

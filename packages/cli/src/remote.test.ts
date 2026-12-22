@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { startHttp, TowerService } from "@tower/server";
-import { remoteConfig } from "./remote.js";
+import { openRemote, remoteConfig, withRemote } from "./remote.js";
 import { cmdGuard, cmdClaim, cmdComplete, cmdStatus, type ClaimArgs } from "./commands.js";
 
 let server: Server;
@@ -86,5 +86,28 @@ describe("cross-machine enforcement (hosted Tower)", () => {
       () => {},
     );
     expect(blocked).toBe(false);
+  });
+});
+
+describe("x-tower-client", () => {
+  it("both connection helpers say which version is calling, so replies arrive whole", async () => {
+    // A field 0.12 never had: the server only keeps it for a client that says it is newer.
+    const service = new TowerService();
+    Object.assign(service, { heartbeatWorker: () => ({ ok: true, warning: "w" }) });
+    const newer = await startHttp(service, { port: 0 });
+    const cfg = { url: `http://127.0.0.1:${(newer.address() as AddressInfo).port}/mcp` };
+    const beat = { agentId: "bob/claude", repo: "r" };
+    try {
+      const once = await withRemote(cfg, (call) => call("heartbeat_worker", beat));
+      const proxy = await openRemote(cfg);
+      const open = await proxy.call("heartbeat_worker", beat);
+      await proxy.close();
+      expect([once, open]).toEqual([
+        { ok: true, warning: "w" },
+        { ok: true, warning: "w" },
+      ]);
+    } finally {
+      await new Promise<void>((r) => newer.close(() => r()));
+    }
   });
 });

@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { TOOL_SCHEMAS, TOWER_VERSION } from "@tower/shared";
+import { TOOL_SCHEMAS, TOWER_VERSION, type ToolName } from "@tower/shared";
 import type {
   Conflict,
   ClaimIntentInput,
@@ -150,8 +150,12 @@ export function buildProxyMcpServer(
           name,
           withIdentity(name, args, identity) as Record<string, unknown>,
         );
+        // A newer server may say more than the schema advertised to the editor allows,
+        // and the editor rejects the whole reply for it. Keep only what we know; a reply
+        // that won't parse at all goes through as it is, to fail the way it would have.
+        const known = output.safeParse(result);
         return {
-          structuredContent: result as Record<string, unknown>,
+          structuredContent: (known.success ? known.data : result) as Record<string, unknown>,
           content: [{ type: "text", text: summarize(name, result) }],
         };
       },
@@ -181,8 +185,14 @@ function touchPresence(service: TowerService, args: unknown): void {
   );
 }
 
+/** What the transport knows about whoever is calling. */
+export interface McpContext {
+  /** Cuts a reply down for a client that may be too old to take all of it. */
+  legacyOutput?: (tool: ToolName, result: unknown) => unknown;
+}
+
 /** Build an MCP server exposing Tower's 20 tools, delegating to the given service. */
-export function buildMcpServer(service: TowerService): McpServer {
+export function buildMcpServer(service: TowerService, ctx: McpContext = {}): McpServer {
   const server = new McpServer(SERVER_INFO);
 
   // Each handler receives args already validated by the SDK against the tool's
@@ -222,9 +232,12 @@ export function buildMcpServer(service: TowerService): McpServer {
       (args: unknown): CallToolResult => {
         touchPresence(service, args);
         const result = handlers[name](args);
+        // The words come from the full reply, so a stripped one still says what happened.
+        const text = summarize(name, result);
+        const structured = ctx.legacyOutput ? ctx.legacyOutput(name, result) : result;
         return {
-          structuredContent: result as Record<string, unknown>,
-          content: [{ type: "text", text: summarize(name, result) }],
+          structuredContent: structured as Record<string, unknown>,
+          content: [{ type: "text", text }],
         };
       },
     );

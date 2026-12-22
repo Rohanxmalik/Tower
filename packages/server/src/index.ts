@@ -13,6 +13,12 @@ export {
 export type { Policy, ModuleDef, NextTaskResult } from "./engine/sequencer.js";
 export { TowerService } from "./service.js";
 export type { TowerServiceOptions } from "./service.js";
-export { buildMcpServer, buildProxyMcpServer, withIdentity, type RemoteCall } from "./mcp.js";
+export {
+  buildMcpServer,
+  buildProxyMcpServer,
+  withIdentity,
+  type McpContext,
+  type RemoteCall,
+} from "./mcp.js";
 export { startStdio, connectStdio, startHttp } from "./transport.js";
 export type { HttpOptions } from "./transport.js";

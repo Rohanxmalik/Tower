@@ -13,6 +13,8 @@ export interface Thread extends TurnState {
   turnLimit: number | null;
   /** When an agent or a person last said something in it. */
   activeAt: number;
+  /** The person whose agents have sent too much in all, when only that paused it. */
+  tooMuchBy: string | null;
 }
 
 /** A line of a conversation, short enough to be sent to every board every two seconds. */
@@ -45,7 +47,7 @@ const LINES = 4;
 const LINE_CHARS = 280;
 
 const TURNS = "turns";
-const COLUMNS = `id, pairKey, repoKey, repo, turns, turnLimit, lastSpeaker, needsHuman, activeAt`;
+const COLUMNS = `id, pairKey, repoKey, repo, turns, turnLimit, lastSpeaker, needsHuman, activeAt, tooMuchBy`;
 
 /** `bob` adds nothing beside `bob/claude`. */
 function parties(ids: string[]): string[] {
@@ -85,6 +87,23 @@ export class ThreadStore {
       .all(since) as unknown as Thread[];
   }
 
+  /** The conversations that wait only because of what this person's agents sent in all. */
+  pausedByTotalOf(person: string): Thread[] {
+    return this.db
+      .prepare(`SELECT ${COLUMNS} FROM threads WHERE needsHuman = 'limit' AND tooMuchBy = ?`)
+      .all(person) as unknown as Thread[];
+  }
+
+  /** The conversations of a repo that ran into its limit, not into one of their own. */
+  atLimitOf(repoKeys: string[]): Thread[] {
+    return this.db
+      .prepare(
+        `SELECT ${COLUMNS} FROM threads WHERE needsHuman = 'limit' AND turnLimit IS NULL
+           AND tooMuchBy IS NULL AND repoKey IN (SELECT value FROM json_each(?))`,
+      )
+      .all(JSON.stringify(repoKeys)) as unknown as Thread[];
+  }
+
   /** The full id of the one thread that starts like this. */
   resolveId(idOrPrefix: string): string | undefined {
     if (this.get(idOrPrefix)) return idOrPrefix;
@@ -97,10 +116,10 @@ export class ThreadStore {
   save(thread: Thread): void {
     this.db
       .prepare(
-        `INSERT INTO threads (${COLUMNS},stoppedAt,updatedAt) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        `INSERT INTO threads (${COLUMNS},stoppedAt,updatedAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(id) DO UPDATE SET turns=excluded.turns, turnLimit=excluded.turnLimit,
            lastSpeaker=excluded.lastSpeaker, needsHuman=excluded.needsHuman,
-           activeAt=excluded.activeAt,
+           activeAt=excluded.activeAt, tooMuchBy=excluded.tooMuchBy,
            stoppedAt=CASE WHEN excluded.stoppedAt IS NULL THEN NULL
              ELSE COALESCE(stoppedAt, excluded.stoppedAt) END,
            updatedAt=excluded.updatedAt`,
@@ -115,6 +134,7 @@ export class ThreadStore {
         thread.lastSpeaker,
         thread.needsHuman,
         thread.activeAt,
+        thread.tooMuchBy,
         thread.needsHuman === "stopped" ? this.now() : null,
         this.now(),
       );

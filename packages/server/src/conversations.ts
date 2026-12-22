@@ -141,7 +141,7 @@ export class Conversations {
     if (origin === "human") {
       const answered = this.answered(input, named);
       const thread = answered ?? this.live(key) ?? this.started(id, key, input);
-      this.restart({ ...thread, activeAt: this.store.now() }, fromPerson);
+      this.stepIn({ ...thread, activeAt: this.store.now() }, fromPerson);
       // Beside what it answers: the board only knows a name for the repo, and the agents in
       // this conversation may be looking under its id.
       const repoKey = answered?.repoKey;
@@ -170,7 +170,8 @@ export class Conversations {
   private started(id: string, key: string, scope: RepoScope): Thread {
     const repoKey = keysOf(scope)[0]!;
     const activeAt = this.store.now();
-    return { ...NO_TURNS, id, pairKey: key, repoKey, repo: scope.repo, turnLimit: null, activeAt };
+    const rest = { repo: scope.repo, turnLimit: null, activeAt, tooMuchBy: null };
+    return { ...NO_TURNS, id, pairKey: key, repoKey, ...rest };
   }
 
   private judge(
@@ -182,12 +183,16 @@ export class Conversations {
     const broadcast = isBroadcast(thread.pairKey);
     const who = speakerIn(thread.pairKey, speaker);
     const next = talk && !broadcast ? takeTurn(thread, who) : thread;
-    const held = thread.needsHuman ?? this.whyHeld(thread, next.turns, speaker, input);
     const activeAt = this.store.now();
-    this.store.threads.save(
-      held ? { ...thread, needsHuman: held, activeAt } : { ...next, activeAt },
-    );
-    if (held) return { held, nowPaused: thread.needsHuman === null };
+    const held = thread.needsHuman ?? this.whyHeld(thread, next.turns, speaker, input);
+    if (held) {
+      const first = thread.needsHuman === null;
+      const onlyTotal = first && held === "limit" && this.sentTooMuch(speaker, input);
+      const tooMuchBy = first ? (onlyTotal ? speaker.person : null) : thread.tooMuchBy;
+      this.store.threads.save({ ...thread, needsHuman: held, activeAt, tooMuchBy });
+      return { held, nowPaused: first };
+    }
+    this.store.threads.save({ ...next, activeAt });
     if (talk && broadcast) this.countBroadcast(speaker);
     return {};
   }
@@ -212,17 +217,24 @@ export class Conversations {
       return isUsedUp(tasks) ? "limit" : undefined;
     }
     if (this.repeats(thread, speaker, input.body)) return "repeating";
-    const repoTurns = this.repoTurns(keysOf(input)[0]!, input.repo);
-    const { person } = speaker;
-    const counts: Count[] = [
-      { used: messages.countFrom(person, hour), max: repoTurns * TOTAL_PER_TURN_LIMIT },
-      { used: messages.countFrom(person, EVER), max: repoTurns * UNWATCHED_PER_TURN_LIMIT },
-    ];
-    if (broadcast) {
-      const used = messages.countBetween(pairKey, "message", hour);
-      counts.push({ used, max: BROADCASTS_PER_HOUR });
-    }
-    return isUsedUp(counts) || turns > this.limitOf(thread) ? "limit" : undefined;
+    const broadcasts = broadcast ? messages.countBetween(pairKey, "message", hour) : 0;
+    const tooMany = broadcasts >= BROADCASTS_PER_HOUR || turns > this.limitOf(thread);
+    return tooMany || this.sentTooMuch(speaker, input) ? "limit" : undefined;
+  }
+
+  /** What one person's agents have sent to anybody, in an hour and since a person last
+   * looked: a ring of agents never uses up any pair's turns. */
+  private sentTooMuch({ person }: Speaker, input: SendMessageInput): boolean {
+    if (input.kind === "task") return false;
+    const { messages } = this.store;
+    const turns = this.repoTurns(keysOf(input)[0]!, input.repo);
+    return isUsedUp([
+      {
+        used: messages.countFrom(person, this.store.now() - HOUR_MS),
+        max: turns * TOTAL_PER_TURN_LIMIT,
+      },
+      { used: messages.countFrom(person, 0), max: turns * UNWATCHED_PER_TURN_LIMIT },
+    ]);
   }
 
   private repeats(thread: Thread, speaker: Speaker, body: string): boolean {
@@ -245,14 +257,31 @@ export class Conversations {
     }
   }
 
-  /** A person has stepped in: the counts start over and what was held goes out. */
+  /** A person has stepped in between two people, or rather their agents. After an hour of
+   * silence those have another conversation, and that is the one they are talking in. Others
+   * that waited only because one of them had sent too much in all have no reason to now. */
+  private stepIn(thread: Thread, who: string): void {
+    this.restart(thread, who);
+    const current = this.store.threads.current(thread.pairKey);
+    if (current && current.id !== thread.id) this.restart(current, who);
+    for (const person of personsIn(thread.pairKey)) {
+      for (const other of this.store.threads.pausedByTotalOf(person)) this.letGo(other);
+    }
+  }
+
+  /** The counts start over and what was held goes out. */
   private restart(thread: Thread, who: string): void {
     // Now, or after an hour of silence the next message would start another conversation,
     // without the limit a person has just set here.
     const activeAt = this.store.now();
-    this.store.threads.save({ ...thread, turns: 0, lastSpeaker: null, needsHuman: null, activeAt });
-    this.store.threads.stepIn(thread.id, who);
+    const fresh = { ...thread, turns: 0, lastSpeaker: null, activeAt };
     this.store.messages.settle(thread.pairKey, personsIn(thread.pairKey));
+    this.letGo(fresh);
+    this.store.threads.stepIn(thread.id, who);
+  }
+
+  private letGo(thread: Thread): void {
+    this.store.threads.save({ ...thread, needsHuman: null, tooMuchBy: null });
     this.store.messages.release(thread.id, ({ id, kind, sessionId }) => {
       if (kind !== "task") return;
       this.store.tasks.release(id);
@@ -267,7 +296,11 @@ export class Conversations {
 
   /** "Continue" on the board. `who` when the server knows whose token that was. */
   resume(threadId: string, who = "board"): boolean {
-    return this.change(threadId, (thread) => this.restart(thread, who));
+    return this.store.transaction(() => {
+      const thread = this.store.threads.get(threadId);
+      if (thread) this.stepIn(thread, who);
+      return thread !== undefined;
+    });
   }
 
   stop(threadId: string): boolean {
@@ -282,7 +315,7 @@ export class Conversations {
       const enough = turnLimit >= this.limitOf(thread) && turnLimit > thread.turns;
       const changed = { ...thread, turnLimit, activeAt: this.store.now() };
       this.store.threads.save(changed);
-      if (thread.needsHuman === "limit" && enough) this.restart(changed, who);
+      if (thread.needsHuman === "limit" && enough) this.stepIn(changed, who);
     });
   }
 
@@ -300,11 +333,14 @@ export class Conversations {
   }
 
   /** By name, for every key that repo goes by; with a `projectId`, for the project. */
-  setRepoTurns(scope: RepoScope, turns: number): void {
+  setRepoTurns(scope: RepoScope, turns: number, who = "board"): void {
     this.store.transaction(() => {
       const named = !scope.projectId?.trim() && !scope.repoId?.trim();
       const keys = named ? this.store.threads.keysNamed(scope.repo) : keysFor(scope);
       this.store.threads.setRepoTurns(keys, scope.repo, turns);
+      for (const thread of this.store.threads.atLimitOf(keys)) {
+        if (turns > thread.turns) this.stepIn(thread, who);
+      }
     });
   }
 

@@ -89,6 +89,7 @@ const REPEATABLE: ReadonlySet<string> = new Set([
   "heartbeat_worker",
   "list_claims",
   "list_tasks",
+  "next_task",
   "pending",
   "propose_intent",
   "record_reads",

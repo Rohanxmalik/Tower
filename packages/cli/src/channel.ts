@@ -133,6 +133,7 @@ export class Channel {
 
   /** Claude is calling a tool. */
   async called(tool: string, args: Record<string, unknown>): Promise<void> {
+    if (tool === "accept_task") this.took(String(args.taskId ?? ""));
     if (REVEALING.has(tool)) {
       this.brought.tasks.clear();
       this.brought.messages.clear();
@@ -143,6 +144,15 @@ export class Channel {
     this.hearing = true;
     this.unanswered.clear();
     await this.markRead();
+  }
+
+  /** An offer it takes is answered, whatever that proves. Late, but known from here alone, it
+   * does show that this window hears: Claude was busy. */
+  private took(taskId: string): void {
+    if (taskId === "") return;
+    const isIt = (id: string): boolean => id.startsWith(taskId);
+    if ([...this.brought.tasks.keys()].some(isIt)) this.hearing = true;
+    for (const id of [...this.unanswered.keys()].filter(isIt)) this.unanswered.delete(id);
   }
 
   /** Only soon after it was brought: later its user may have read it out from the board. */

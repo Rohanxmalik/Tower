@@ -218,6 +218,7 @@ function addMissingColumns(db: DatabaseSync): void {
   add("threads", "repo");
   add("threads", "activeAt", "INTEGER");
   add("threads", "steppedInBy");
+  add("threads", "tooMuchBy"); // whose total paused it, when nothing else did
   add("threads", "steppedInAt", "INTEGER");
   add("settings", "repo");
   add("sessions", "repoLabel");

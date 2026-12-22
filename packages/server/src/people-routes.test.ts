@@ -252,8 +252,12 @@ describe("who the sender is", () => {
     await listen();
     const body = { repo, toAgentId: "bob/claude", body: "how is it going?" };
     expect((await post("/api/message", body)).status).toBe(200);
+    expect((await post("/api/message", { ...body, toAgentId: "*" })).status).toBe(200);
     const { events } = service.store.eventsAfter(0, { agentId: "bob/claude", repo });
-    expect((JSON.parse(events[0]!.payload) as { expectsReply: boolean }).expectsReply).toBe(true);
+    const asks = (i: number) =>
+      (JSON.parse(events[i]!.payload) as { expectsReply: boolean }).expectsReply;
+    expect(asks(0)).toBe(true);
+    expect(asks(1)).toBe(false); // or every window there is would answer
   });
 
   it("with person tokens, a sender is known only if the token proves it", async () => {

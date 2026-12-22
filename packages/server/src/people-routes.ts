@@ -82,17 +82,18 @@ function messageRoute(app: Express, service: TowerService, gate: RouteGate): voi
     const fromAgentId = signedBy(caller, message.fromAgentId);
     const refused = gate.accessFor(caller).speakAs(fromAgentId);
     if (refused) return void res.status(403).json({ error: refused });
-    // Nobody walks up to somebody else's agent to be ignored.
-    const sent = { ...message, fromAgentId, kind: "message" as const, expectsReply: true };
+    // Nobody walks up to an agent to be ignored. To all of them it is an announcement.
+    const expectsReply = message.toAgentId !== "*";
+    const sent = { ...message, fromAgentId, kind: "message" as const, expectsReply };
     res.json(service.sendMessage(sent, { human: true }, thread));
   });
 }
 
 function limitRoutes(app: Express, service: TowerService, gate: RouteGate): void {
   const repoNeeds = "repo and turns are required";
-  route(app, gate, "/api/settings/turns", TurnSettingInput, repoNeeds, (input, res) => {
+  route(app, gate, "/api/settings/turns", TurnSettingInput, repoNeeds, (input, res, caller) => {
     if (unconfirmed(input)) return askFirst(res, input.turns);
-    service.conversations.setRepoTurns(input, input.turns);
+    service.conversations.setRepoTurns(input, input.turns, caller.person);
     res.json({ ok: true });
   });
   const threadNeeds = "threadId and turns are required";

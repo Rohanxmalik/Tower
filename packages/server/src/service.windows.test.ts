@@ -53,14 +53,17 @@ describe("an answer goes to the window that asked", () => {
   it("once that window is closed or gone quiet, its siblings get what it hasn't read", () => {
     answer(ask().id, "read already");
     expect(inbox("alice/claude", "a1", true)).toEqual(["read already"]);
-    answer(ask().id, "after closing");
+    answer(ask().id, "heard, but not marked as read");
     service.endSession({ agentId: "alice/claude", sessionId: "a1" });
-    expect(pushed("alice/claude", "a2")).toEqual(["after closing"]);
+    // It was there to hear it, so nobody else is woken. It isn't lost either.
+    expect(pushed("alice/claude", "a2")).toEqual([]);
+    expect(inbox("alice/claude", "a2", true)).toEqual(["heard, but not marked as read"]);
 
     beat("alice/claude", "a3");
     beat("alice/claude", "a2");
     const { id } = send("alice/claude", "bob", "and now?", { sessionId: "a3" });
-    answer(id, "after a crash");
+    clock.t += 1;
+    answer(id, "after a crash"); // since its last heartbeat
     clock.t += 20_000;
     beat("alice/claude", "a2");
     service.sweep();
@@ -72,6 +75,14 @@ describe("an answer goes to the window that asked", () => {
     const got = pushed("alice/claude", "a2").filter((body) => body === "after a crash");
     expect(got).toHaveLength(1);
     expect(inbox("alice/claude", "a2")).toContain("after a crash");
+  });
+
+  it("a window that turns out not to hear hands its answers on at once", () => {
+    answer(ask().id, "can you hear me?");
+    clock.t += 1_000;
+    beat("alice/claude", "a1", "worker"); // anything but listening
+    service.sweep();
+    expect(pushed("alice/claude", "a2")).toEqual(["can you hear me?"]);
   });
 
   it("one held back reaches a sibling too, when the window is gone by the time it is let go", () => {

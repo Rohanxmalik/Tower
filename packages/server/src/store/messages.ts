@@ -176,30 +176,19 @@ export class MessageStore {
   }
 
   /**
-   * Answers kept for a window that is gone and hasn't read them: let the agent's other
-   * windows have them. Notices about that window's own work, such as a changed contract,
-   * mean nothing to the others and go with it.
+   * Answers kept for a window that is gone, or doesn't hear, and that it hasn't read: let
+   * the agent's other windows have them. They are woken only for what that window can't have
+   * heard; the rest they find when they look. Notices about its own work, such as a changed
+   * contract, mean nothing to the others and go with it.
    */
   handOn(): void {
-    const left = this.db
-      .prepare(
-        `SELECT * FROM messages m
-         WHERE toSessionId IS NOT NULL AND (kind = 'task_update' OR origin IN ('agent', 'human'))
-           AND NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.messageId = m.id)
-           AND NOT EXISTS (
-             SELECT 1 FROM sessions s WHERE s.sessionId = m.toSessionId AND s.lastSeen >= ?)
-         ORDER BY createdAt, rowid`,
-      )
-      .all(this.now() - SESSION_LIVE_MS) as unknown as (MessageRow & {
-      repoKey: string;
-      fromSessionId: string | null;
-    })[];
-    if (left.length === 0) return;
+    if (this.leftBehind().length === 0) return;
     this.transaction(() => {
       const open = this.db.prepare(`UPDATE messages SET toSessionId = NULL WHERE id = ?`);
-      for (const row of left) {
+      for (const row of this.leftBehind()) {
         open.run(row.id);
-        if (row.heldAt !== null || row.origin === "unknown") continue;
+        const heard = row.unheardSince === null || row.createdAt <= row.unheardSince;
+        if (heard || row.heldAt !== null || row.origin === "unknown") continue;
         this.events.append({
           event: messageEvent(rowToMessage(row)),
           repoKey: row.repoKey,
@@ -208,6 +197,29 @@ export class MessageStore {
         });
       }
     });
+  }
+
+  /** `unheardSince`: what came later can't have been heard there. A window that said goodbye
+   * was there until then, and one that isn't listening never heard anything. */
+  private leftBehind() {
+    return this.db
+      .prepare(
+        `SELECT m.*, (SELECT CASE s.mode WHEN 'listening' THEN s.lastSeen ELSE 0 END
+                      FROM sessions s WHERE s.sessionId = m.toSessionId
+                      ORDER BY s.lastSeen DESC LIMIT 1) AS unheardSince
+         FROM messages m
+         WHERE toSessionId IS NOT NULL AND (kind = 'task_update' OR origin IN ('agent', 'human'))
+           AND NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.messageId = m.id)
+           AND NOT EXISTS (
+             SELECT 1 FROM sessions s
+             WHERE s.sessionId = m.toSessionId AND s.lastSeen >= ? AND s.mode = 'listening')
+         ORDER BY createdAt, rowid`,
+      )
+      .all(this.now() - SESSION_LIVE_MS) as unknown as (MessageRow & {
+      repoKey: string;
+      fromSessionId: string | null;
+      unheardSince: number | null;
+    })[];
   }
 
   /** The thread a message is in. */

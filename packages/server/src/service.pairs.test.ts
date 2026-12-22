@@ -382,6 +382,48 @@ describe("what a person does to a conversation", () => {
     expect(next(8).threadId).toBe(paused);
   });
 
+  it("one tap is enough when somebody's agents have sent too much in all", () => {
+    const people = ["bob", "carol", "dana", "erin"];
+    for (const who of people) service.store.sessions.join({ repo }, who);
+    service.conversations.setRepoTurns({ repo }, 6);
+    let sent = 0;
+    // Everybody answers, so nothing else stops them: 300 is the most without a person.
+    while (sent < 300) {
+      for (const who of people) {
+        clock.t += 11 * MINUTE;
+        expect(send("alice/claude", who, remark(sent++)).held).toBeUndefined();
+        clock.t += 61 * MINUTE;
+      }
+    }
+    const waiting = people.map((who) => send("alice/claude", who, remark(sent++)));
+    expect(held(waiting)).toBe(4);
+    const looping = send("bob/claude", "carol", "x");
+    service.conversations.stop(looping.threadId!);
+    service.conversations.resume(waiting[0]!.threadId!);
+    expect(threads().filter((t) => t.needsHuman === "limit")).toEqual([]);
+    expect(threads().filter((t) => t.needsHuman === "stopped")).toHaveLength(1);
+    for (const who of people)
+      expect(send("alice/claude", who, remark(sent++)).held).toBeUndefined();
+  });
+
+  it("raising the repo's limit lets go what only the old one held", () => {
+    const thread = chat(7)[0]!.threadId!;
+    const other = send("carol/claude", "bob", "hi").threadId!;
+    service.conversations.stop(other);
+    service.conversations.setRepoTurns({ repo }, 15);
+    expect(threads().find((t) => t.id === thread)).toMatchObject({ held: 0, limit: 15 });
+    expect(threads().find((t) => t.id === other)!.needsHuman).toBe("stopped");
+  });
+
+  it("writing into an older conversation lets the current one go on as well", () => {
+    const old = chat(2)[0]!.threadId!;
+    clock.t += 2 * HOUR;
+    const now = Array.from({ length: 7 }, (_, i) => next(i + 10));
+    expect(held(now)).toBe(1);
+    human("bob", "go on", {}, old);
+    expect(next(30).held).toBeUndefined();
+  });
+
   it("raising the limit lets a paused one go on, also when the repo's was raised before", () => {
     const thread = chat(7)[0]!.threadId!;
     service.conversations.setRepoTurns({ repo }, 25);

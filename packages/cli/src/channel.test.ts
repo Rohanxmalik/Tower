@@ -193,6 +193,25 @@ describe("is it really being heard?", () => {
     expect(read).toEqual([["m1", "m2"], ["t1"]]);
   });
 
+  it("a task it took is answered, however it found it and however long that took", async () => {
+    const looked = make();
+    await looked.deliver(offer("aaaaaaaa-1"));
+    await looked.called("list_tasks", {});
+    await looked.called("accept_task", { taskId: "aaaaaaaa" });
+    clock += 30 * MINUTE;
+    expect(looked.mode()).toBe("listening");
+    expect(read).toEqual([]); // still no proof that it hears
+
+    const busy = make(); // in the middle of a long test run, say
+    await busy.deliver(message("m1"));
+    await busy.deliver(offer("t1"));
+    clock += 7 * MINUTE;
+    expect(busy.mode()).toBe("interactive");
+    await busy.called("accept_task", { taskId: "t1" });
+    expect(busy.mode()).toBe("listening");
+    expect(read).toEqual([]);
+  });
+
   it("nobody has to answer an offer to everyone", async () => {
     const channel = make();
     await channel.deliver(offer("t1", { to: "*" }));

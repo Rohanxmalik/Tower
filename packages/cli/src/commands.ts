@@ -23,7 +23,7 @@ import type {
   FetchMessagesOutput,
   PendingOutput,
 } from "@tower/shared";
-import { normalizeRepoUrl, pickRootCommit } from "@tower/shared";
+import { normalizeRepoUrl, pickRootCommit, sameActor } from "@tower/shared";
 import { renderConflicts, renderClaimsTable, formatAgo } from "./render.js";
 import { hookContext, readWarning, renderAlternatives, towerRule } from "./nobody-waits.js";
 import { remoteConfig, withRemote, openRemote, type RemoteCall } from "./remote.js";
@@ -1231,12 +1231,15 @@ export async function cmdRelease(
   cwd: string,
   agentId: string,
   out: Writer = stdout,
+  /** Without it, every window of this agent loses its claims, not just the one closing. */
+  sessionId?: string,
 ): Promise<number> {
+  const actor = { agentId, sessionId };
   const remote = remoteConfig();
   if (remote) {
     return withRemote(remote, async (call) => {
       const { claims } = (await call("list_claims", { status: "active" })) as ListClaimsOutput;
-      const mine = claims.filter((c) => c.agentId === agentId);
+      const mine = claims.filter((c) => sameActor(c, actor));
       for (const c of mine) await call("release_claim", { claimId: c.id });
       out(`released ${mine.length} claim(s) for ${agentId}`);
       return mine.length;
@@ -1244,11 +1247,10 @@ export async function cmdRelease(
   }
 
   const service = buildService(cwd);
-  const mine = service.store.listClaims({ status: "active" }).filter((c) => c.agentId === agentId);
-  for (const c of mine) service.store.releaseClaim(c.id);
+  const released = service.endSession(actor);
   service.store.close();
-  out(`released ${mine.length} claim(s) for ${agentId}`);
-  return mine.length;
+  out(`released ${released} claim(s) for ${agentId}`);
+  return released;
 }
 
 export interface RecordReadsArgs {

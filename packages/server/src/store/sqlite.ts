@@ -25,6 +25,11 @@ import type {
 } from "@tower/shared";
 import { normalizeRepoUrl, resolveRepoKey } from "@tower/shared";
 import { releaseNotice, type ReleaseKind } from "../engine/notices.js";
+import { migrate } from "./migrations.js";
+import { repoFilter, type RepoScope } from "./scope.js";
+import { SessionStore } from "./sessions.js";
+
+export type { RepoScope } from "./scope.js";
 
 /** Default time-to-live for a claim before it auto-expires (ms). Refreshed by heartbeat. */
 export const DEFAULT_TTL_MS = 15 * 60 * 1000;
@@ -35,76 +40,6 @@ export const DEFAULT_PRUNE_MS = 7 * 24 * 60 * 60 * 1000;
 /** Minimum gap between opportunistic prunes triggered by `sweepExpired()` (ms). */
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 
-const DDL = `
-CREATE TABLE IF NOT EXISTS claims (
-  id TEXT PRIMARY KEY, agentId TEXT NOT NULL, repo TEXT NOT NULL, branch TEXT NOT NULL,
-  repoId TEXT, repoKey TEXT,
-  files TEXT NOT NULL, symbols TEXT NOT NULL, purpose TEXT NOT NULL, status TEXT NOT NULL,
-  etaMinutes INTEGER, createdAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL, commitSha TEXT,
-  forced INTEGER
-);
--- Claims are looked up by repoKey + status; branch is deliberately NOT in the key, so
--- agents on different branches still see each other (they still produce one merge).
-CREATE INDEX IF NOT EXISTS idx_claims_scope ON claims (repoKey, status);
--- Every collision Tower reports, as counts only. No file names, no symbol names, no
--- code — nothing that could leak a private repo's shape if this file were shared.
--- Exists because Tower detected collisions for four versions and forgot every one, so
--- "how often does this actually happen, and which kind" had no answer.
-CREATE TABLE IF NOT EXISTS conflicts (
-  id TEXT PRIMARY KEY, repoKey TEXT, kind TEXT NOT NULL, severity TEXT NOT NULL,
-  forced INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_conflicts_scope ON conflicts (repoKey, createdAt);
--- What an agent read, recorded by the PostToolUse hook as it reads. Consumed by the
--- next claim_intent from that agent, so a read set costs the agent no extra call and
--- no extra tokens — it never has to remember what it looked at.
-CREATE TABLE IF NOT EXISTS reads (
-  id TEXT PRIMARY KEY, agentId TEXT NOT NULL, repoKey TEXT, file TEXT NOT NULL,
-  symbol TEXT NOT NULL, sig TEXT, sigText TEXT, createdAt INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_reads_agent ON reads (agentId, repoKey);
--- Agents refused by a claim, told when it stops blocking them. Before 0.12.0 a refused
--- agent learned nothing until it retried, so "wait" meant "poll". Rows are transient:
--- deleted the moment the notice is sent. Keyed per (agent, claim) so a retry storm
--- still produces one message.
-CREATE TABLE IF NOT EXISTS waiters (
-  agentId TEXT NOT NULL, claimId TEXT NOT NULL, repo TEXT NOT NULL, repoKey TEXT,
-  createdAt INTEGER NOT NULL, PRIMARY KEY (agentId, claimId)
-);
-CREATE TABLE IF NOT EXISTS decisions (
-  id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, author TEXT NOT NULL,
-  tags TEXT NOT NULL, relatedFiles TEXT NOT NULL, createdAt INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS messages (
-  id TEXT PRIMARY KEY, repo TEXT NOT NULL, fromAgentId TEXT NOT NULL, toAgentId TEXT NOT NULL,
-  kind TEXT NOT NULL, body TEXT NOT NULL, replyTo TEXT, createdAt INTEGER NOT NULL,
-  readAt INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages (toAgentId, readAt);
-CREATE TABLE IF NOT EXISTS tasks (
-  id TEXT PRIMARY KEY, repo TEXT NOT NULL, fromAgentId TEXT NOT NULL, toAgentId TEXT NOT NULL,
-  body TEXT NOT NULL, status TEXT NOT NULL, assigneeAgentId TEXT, approval TEXT, size TEXT,
-  commitSha TEXT, prUrl TEXT,
-  result TEXT, filesChanged INTEGER, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status, toAgentId);
-CREATE TABLE IF NOT EXISTS message_reads (
-  messageId TEXT NOT NULL, agentId TEXT NOT NULL, readAt INTEGER NOT NULL,
-  PRIMARY KEY (messageId, agentId)
-);
-CREATE TABLE IF NOT EXISTS workers (
-  agentId TEXT NOT NULL, repo TEXT NOT NULL, runner TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'ok', lastSeen INTEGER NOT NULL,
-  PRIMARY KEY (agentId, repo)
-);
-CREATE TABLE IF NOT EXISTS push_subs (
-  endpoint TEXT PRIMARY KEY, sub TEXT NOT NULL, createdAt INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS kv (
-  k TEXT PRIMARY KEY, v TEXT NOT NULL
-);
-`;
-
 export interface StoreOptions {
   /** File path, or ":memory:" (default) for an ephemeral DB. */
   path?: string;
@@ -112,15 +47,6 @@ export interface StoreOptions {
   now?: () => number;
   /** Claim TTL in ms. */
   ttlMs?: number;
-}
-
-/** Identity every repo-scoped write carries, resolved through `resolveRepoKey`. */
-export interface RepoScope {
-  repo: string;
-  /** Root commit sha — identical across clones and forks. */
-  repoId?: string;
-  /** Hand-set team override from `.tower/policy.yaml`; beats `repoId`. */
-  projectId?: string;
 }
 
 export interface NewClaim {
@@ -139,22 +65,9 @@ export interface NewClaim {
   projectId?: string;
   /** Registered despite a hard conflict, via `force`. */
   forced?: boolean;
-}
-
-/**
- * Which messages and tasks a caller naming a repo may see. Not every sender derives an
- * identity (0.12 `tower send`, the board's send box), so one repository's rows sit under
- * its resolved key and under the bare remote label. Matching only the resolved key hid
- * work from part of a team. Rows filed under another projectId or repoId stay hidden,
- * unless the caller has no identity and can only recognise a row by its label. Claims
- * are not read through this.
- */
-function repoFilter(scope: RepoScope): { sql: string; params: string[] } {
-  const key = resolveRepoKey(scope.repoId, scope.repo, scope.projectId);
-  const label = normalizeRepoUrl(scope.repo);
-  return scope.repoId?.trim() || scope.projectId?.trim()
-    ? { sql: "repoKey IN (?, ?)", params: [key, label] }
-    : { sql: "(repoKey IN (?, ?) OR norm_repo(repo) = ?)", params: [key, label, label] };
+  /** Which window of the agent, and which helper inside it. */
+  sessionId?: string;
+  label?: string;
 }
 
 interface ClaimRow {
@@ -174,6 +87,8 @@ interface ClaimRow {
   expiresAt: number;
   commitSha: string | null;
   forced: number | null;
+  sessionId: string | null;
+  label: string | null;
 }
 
 // NOTE: the legacy `messages.readAt` column still exists in the schema for
@@ -268,6 +183,8 @@ function rowToClaim(r: ClaimRow): Claim {
     createdAt: r.createdAt,
     expiresAt: r.expiresAt,
     ...(r.commitSha != null ? { commitSha: r.commitSha } : {}),
+    ...(r.sessionId != null ? { sessionId: r.sessionId } : {}),
+    ...(r.label != null ? { label: r.label } : {}),
   };
 }
 
@@ -288,6 +205,8 @@ function rowToDecision(r: DecisionRow): Decision {
  * `node:sqlite` so there is no native module to compile — `npx tower serve` just works.
  */
 export class TowerStore {
+  /** Who is running, and who belongs to each repo. */
+  readonly sessions: SessionStore;
   private readonly db: DatabaseSyncType;
   private readonly now: () => number;
   private readonly ttlMs: number;
@@ -304,64 +223,8 @@ export class TowerStore {
     this.db.function("norm_repo", { deterministic: true }, (repo) =>
       normalizeRepoUrl(String(repo)),
     );
-    this.db.exec(DDL);
-    this.migrate();
-  }
-
-  /** In-place upgrades for DB files created by older versions (CREATE TABLE IF NOT
-   * EXISTS never touches an existing table, so new columns must be ALTERed in). */
-  private migrate(): void {
-    const addColumn = (table: string, column: string, ddl: string): void => {
-      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as unknown as {
-        name: string;
-      }[];
-      if (cols.length > 0 && !cols.some((c) => c.name === column)) {
-        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
-      }
-    };
-    addColumn("tasks", "approval", "approval TEXT"); // 0.5.0 → 0.6.x
-    addColumn("tasks", "size", "size TEXT"); // 0.6.x → 0.7.0
-    addColumn("workers", "status", "status TEXT NOT NULL DEFAULT 'ok'"); // 0.6.x → 0.7.0
-    addColumn("tasks", "filesChanged", "filesChanged INTEGER"); // 0.7.1 → 0.8.0
-    // 0.8.0 → 0.9.0 — repository identity. repoKey is the partition claims are compared
-    // on; repoId is the fork-proof root commit when the caller supplied one.
-    addColumn("claims", "repoId", "repoId TEXT");
-    addColumn("claims", "repoKey", "repoKey TEXT");
-    addColumn("claims", "forced", "forced INTEGER");
-    // 0.9.0 partitioned claims but left messages, tasks, workers and decisions keyed
-    // on the raw repo string — so a fork split coordination in half even when claims
-    // matched. Every repo-scoped table now carries the same key. (0.10.0)
-    for (const table of ["messages", "tasks", "workers", "decisions"]) {
-      addColumn(table, "repoKey", "repoKey TEXT");
-    }
-    addColumn("decisions", "repo", "repo TEXT");
-    // 0.10.x → version-aware claims: what an agent read, and what it was written
-    // against, so a moved declaration can be reported to the reader.
-    addColumn("claims", "reads", "reads TEXT");
-    this.backfillRepoKeys();
-  }
-
-  /**
-   * Give rows written before their table had a repoKey one now, so history partitions
-   * alongside new writes instead of becoming invisible. Uses the same normalizer every
-   * other path uses. Decisions predate repo scoping entirely and may have no repo at
-   * all — those stay global, which is what they were.
-   */
-  private backfillRepoKeys(): void {
-    for (const table of ["claims", "messages", "tasks", "workers", "decisions"]) {
-      const hasRepo = (
-        this.db.prepare(`PRAGMA table_info(${table})`).all() as unknown as { name: string }[]
-      ).some((c) => c.name === "repo");
-      if (!hasRepo) continue;
-      const rows = this.db
-        .prepare(
-          `SELECT rowid AS rid, repo FROM ${table} WHERE repoKey IS NULL AND repo IS NOT NULL`,
-        )
-        .all() as unknown as { rid: number; repo: string }[];
-      if (rows.length === 0) continue;
-      const update = this.db.prepare(`UPDATE ${table} SET repoKey = ? WHERE rowid = ?`);
-      for (const row of rows) update.run(normalizeRepoUrl(row.repo), row.rid);
-    }
+    migrate(this.db);
+    this.sessions = new SessionStore(this.db, this.now);
   }
 
   // -- claims ---------------------------------------------------------------
@@ -383,11 +246,13 @@ export class TowerStore {
       ...(input.etaMinutes != null ? { etaMinutes: input.etaMinutes } : {}),
       createdAt,
       expiresAt: createdAt + this.ttlMs,
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...(input.label ? { label: input.label } : {}),
     };
     this.db
       .prepare(
-        `INSERT INTO claims (id,agentId,repo,repoId,repoKey,branch,files,symbols,reads,purpose,status,etaMinutes,createdAt,expiresAt,commitSha,forced)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        `INSERT INTO claims (id,agentId,repo,repoId,repoKey,branch,files,symbols,reads,purpose,status,etaMinutes,createdAt,expiresAt,commitSha,forced,sessionId,label)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         claim.id,
@@ -406,6 +271,8 @@ export class TowerStore {
         claim.expiresAt,
         null,
         input.forced ? 1 : null,
+        input.sessionId ?? null,
+        input.label ?? null,
       );
     return claim;
   }
@@ -467,6 +334,11 @@ export class TowerStore {
         `DELETE FROM waiters WHERE claimId NOT IN (SELECT id FROM claims WHERE status = 'active')`,
       )
       .run();
+    // Members stay: having once run an agent here is what makes someone known.
+    this.db.prepare(`DELETE FROM sessions WHERE lastSeen < ?`).run(cutoff);
+    this.db.prepare(`DELETE FROM events WHERE createdAt < ?`).run(cutoff);
+    this.db.prepare(`DELETE FROM threads WHERE updatedAt < ?`).run(cutoff);
+    this.db.prepare(`DELETE FROM task_holds WHERE until < ?`).run(this.now());
     // Finished tasks age out; open/accepted work is never dropped.
     this.db
       .prepare(`DELETE FROM tasks WHERE status IN ('done','failed') AND createdAt < ?`)
@@ -544,14 +416,27 @@ export class TowerStore {
 
   // -- waiters (refused agents, told when the blocker ends) -------------------
 
-  /** Register an agent refused by `claimId`. Idempotent per (agent, claim). */
-  /** Returns false when this agent was already waiting on this claim — a retry. */
-  addWaiter(input: { agentId: string; claimId: string; repo: string; repoKey?: string }): boolean {
+  /** Register an agent refused by `claimId`. Idempotent per (agent, session, claim).
+   * Returns false when this agent was already waiting on this claim — a retry. */
+  addWaiter(input: {
+    agentId: string;
+    sessionId?: string;
+    claimId: string;
+    repo: string;
+    repoKey?: string;
+  }): boolean {
     const { changes } = this.db
       .prepare(
-        `INSERT OR IGNORE INTO waiters (agentId, claimId, repo, repoKey, createdAt) VALUES (?,?,?,?,?)`,
+        `INSERT OR IGNORE INTO waiters (agentId, sessionId, claimId, repo, repoKey, createdAt) VALUES (?,?,?,?,?,?)`,
       )
-      .run(input.agentId, input.claimId, input.repo, input.repoKey ?? null, this.now());
+      .run(
+        input.agentId,
+        input.sessionId ?? "",
+        input.claimId,
+        input.repo,
+        input.repoKey ?? null,
+        this.now(),
+      );
     return Number(changes) > 0;
   }
 
@@ -1012,10 +897,15 @@ export class TowerStore {
    * Claims used to expire on wall-clock TTL alone, so a live agent on a slow task could
    * have its claim lapse underneath it while a crashed agent kept blocking a file.
    */
-  touchClaimsFor(agentId: string): number {
+  touchClaimsFor(agentId: string, sessionId?: string): number {
+    // Only this window's: another window of the same agent may have crashed, and its
+    // claims must be allowed to lapse.
     const res = this.db
-      .prepare(`UPDATE claims SET expiresAt = ? WHERE agentId = ? AND status = 'active'`)
-      .run(this.now() + this.ttlMs, agentId);
+      .prepare(
+        `UPDATE claims SET expiresAt = ?1 WHERE agentId = ?2 AND status = 'active'
+           AND (sessionId IS NULL OR ?3 IS NULL OR sessionId = ?3)`,
+      )
+      .run(this.now() + this.ttlMs, agentId, sessionId ?? null);
     return Number(res.changes ?? 0);
   }
 
@@ -1192,19 +1082,24 @@ export class TowerStore {
    * re-reading a file replaces rather than accumulates — the latest read is the version
    * the agent is actually working from.
    */
-  recordReads(agentId: string, repoKey: string | undefined, reads: SymbolRef[]): void {
+  recordReads(
+    agentId: string,
+    repoKey: string | undefined,
+    reads: SymbolRef[],
+    sessionId?: string,
+  ): void {
     const del = this.db.prepare(
       `DELETE FROM reads WHERE agentId = ? AND ifnull(repoKey,'') = ifnull(?,'')
-         AND file = ? AND symbol = ?`,
+         AND file = ? AND symbol = ? AND ifnull(sessionId,'') = ifnull(?,'')`,
     );
     const ins = this.db.prepare(
-      `INSERT INTO reads (id, agentId, repoKey, file, symbol, sig, sigText, createdAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO reads (id, agentId, repoKey, file, symbol, sig, sigText, createdAt, sessionId)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const now = Date.now();
     for (const r of reads) {
       if (r.symbol === "") continue; // file granularity is too coarse to be worth a row
-      del.run(agentId, repoKey ?? null, r.file, r.symbol);
+      del.run(agentId, repoKey ?? null, r.file, r.symbol, sessionId ?? null);
       ins.run(
         randomUUID(),
         agentId,
@@ -1214,18 +1109,20 @@ export class TowerStore {
         r.sig ?? null,
         r.sigText ?? null,
         now,
+        sessionId ?? null,
       );
     }
   }
 
-  /** The declarations this agent has read in this repo. */
-  takeReads(agentId: string, repoKey?: string): SymbolRef[] {
+  /** The declarations this agent has read in this repo — in this window, when known. */
+  takeReads(agentId: string, repoKey?: string, sessionId?: string): SymbolRef[] {
     const rows = this.db
       .prepare(
         `SELECT file, symbol, sig, sigText FROM reads
-         WHERE agentId = ? AND ifnull(repoKey,'') = ifnull(?,'')`,
+         WHERE agentId = ?1 AND ifnull(repoKey,'') = ifnull(?2,'')
+           AND (sessionId IS NULL OR ?3 IS NULL OR sessionId = ?3)`,
       )
-      .all(agentId, repoKey ?? null) as unknown as {
+      .all(agentId, repoKey ?? null, sessionId ?? null) as unknown as {
       file: string;
       symbol: string;
       sig: string | null;

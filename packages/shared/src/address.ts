@@ -12,8 +12,8 @@ export interface Address {
 /** Who is acting. Session and label narrow an agent down when it runs more than once. */
 export interface Actor {
   agentId: string;
-  sessionId?: string;
-  label?: string;
+  sessionId?: string | undefined;
+  label?: string | undefined;
 }
 
 const ADDRESS = /^([a-z0-9._-]+)\/([a-z0-9._-]+)$/i;

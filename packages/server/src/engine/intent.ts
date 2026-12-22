@@ -1,4 +1,4 @@
-import type { Claim } from "@tower/shared";
+import { sameActor, type Claim } from "@tower/shared";
 
 /**
  * Intent matching — catching duplicated *work*, not duplicated *files*.
@@ -200,6 +200,8 @@ export interface MatchIntentOptions {
   threshold?: number;
   /** Ignore this agent's own claims — you don't collide with yourself. */
   agentId?: string;
+  sessionId?: string | undefined;
+  label?: string | undefined;
 }
 
 /**
@@ -217,7 +219,8 @@ export function matchIntent(
   const matches: IntentMatch[] = [];
 
   for (const claim of claims) {
-    if (opts.agentId && claim.agentId === opts.agentId) continue;
+    const { agentId, sessionId, label } = opts;
+    if (agentId && sameActor({ agentId, sessionId, label }, claim)) continue;
     if (claim.purpose.trim() === "") continue;
     const score = similarity(purpose, claim.purpose);
     if (score < threshold) continue;

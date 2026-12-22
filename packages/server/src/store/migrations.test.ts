@@ -1,0 +1,167 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
+import { TowerService } from "../service.js";
+import { TowerStore } from "./sqlite.js";
+
+const { DatabaseSync } = createRequire(import.meta.url)(
+  "node:sqlite",
+) as typeof import("node:sqlite");
+
+const FIXTURE = readFileSync(
+  fileURLToPath(new URL("./fixture-0.12.1.sql", import.meta.url)),
+  "utf8",
+);
+/** Just after the fixture was written, so its claim is still alive. */
+const NOW = 1_760_000_030_000;
+const REPO = { repo: "github.com/acme/app", repoId: "a".repeat(40) };
+
+let dir: string;
+let path: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "tower-upgrade-"));
+  path = join(dir, "tower.db");
+  const old = new DatabaseSync(path);
+  old.exec(FIXTURE);
+  old.close();
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+});
+
+const open = (): TowerStore => new TowerStore({ path, now: () => NOW });
+
+function raw(sql: string): Record<string, unknown>[] {
+  const db = new DatabaseSync(path);
+  const rows = db.prepare(sql).all() as Record<string, unknown>[];
+  db.close();
+  return rows;
+}
+
+describe("a real 0.12.1 database file upgrades in place", () => {
+  it("keeps every old row, and gives an accepted task no lease", () => {
+    const count = (): number[] =>
+      ["claims", "messages", "tasks", "waiters", "reads", "decisions", "message_reads"].map((t) =>
+        Number(raw(`SELECT COUNT(*) AS n FROM ${t}`)[0]!.n),
+      );
+    const before = count();
+    open().close();
+    expect(count()).toEqual(before);
+    expect(raw("SELECT leaseUntil FROM tasks WHERE status = 'accepted'")).toEqual([
+      { leaseUntil: null },
+    ]);
+  });
+
+  it("fills in what new code relies on", () => {
+    open().close();
+    expect(raw("SELECT COUNT(*) AS n FROM tasks WHERE offeredAt IS NOT createdAt")[0]!.n).toBe(0);
+    const reply = raw("SELECT threadId, replyTo FROM messages WHERE replyTo IS NOT NULL")[0]!;
+    expect(reply.threadId).toBe(reply.replyTo);
+    expect(
+      raw("SELECT COUNT(*) AS n FROM messages WHERE replyTo IS NULL AND threadId IS NOT id")[0]!.n,
+    ).toBe(0);
+  });
+
+  it("keeps people who already ran an agent here as members", () => {
+    const store = open();
+    expect(store.sessions.isMember("github.com/acme/app", "bob")).toBe(true);
+    expect(store.sessions.isMember("github.com/acme/app", "alice")).toBe(false);
+    store.close();
+  });
+
+  it("still tells an agent that was already waiting", () => {
+    const store = open();
+    const claim = store.listClaims({ status: "active" })[0]!;
+    store.completeClaim(claim.id);
+    const mail = store.fetchMessages({ agentId: "claude-1111aaaa" });
+    expect(mail.filter((m) => m.fromAgentId === "tower")).toHaveLength(1);
+    store.close();
+  });
+
+  it("takes new calls", () => {
+    const store = open();
+    const svc = new TowerService({ store });
+    svc.heartbeatWorker({
+      agentId: "bob/claude",
+      ...REPO,
+      runner: "claude",
+      status: "ok",
+      sessionId: "s1",
+      mode: "listening",
+    });
+    const { id } = svc.sendMessage({
+      fromAgentId: "alice/claude",
+      toAgentId: "bob",
+      ...REPO,
+      kind: "task",
+      body: "new",
+    });
+    expect(store.getTask(id)?.status).toBe("open");
+    const claim = svc.claimIntent({
+      agentId: "bob/claude",
+      sessionId: "s1",
+      ...REPO,
+      branch: "main",
+      files: ["b.ts"],
+      symbols: [],
+      purpose: "",
+    });
+    expect(claim.claimId).not.toBeNull();
+    store.close();
+  });
+
+  it("is harmless to open twice", () => {
+    open().close();
+    const schema = raw("SELECT name, sql FROM sqlite_master ORDER BY name");
+    open().close();
+    expect(raw("SELECT name, sql FROM sqlite_master ORDER BY name")).toEqual(schema);
+  });
+
+  it("waits for another process that is upgrading the same file", async () => {
+    // Both see the old version; the loser must look again once it has the lock, or it
+    // adds a column that is already there and dies.
+    const other = new Worker(
+      `const { parentPort, workerData } = require("node:worker_threads");
+       const { DatabaseSync } = require("node:sqlite");
+       const db = new DatabaseSync(workerData);
+       db.exec("BEGIN IMMEDIATE; ALTER TABLE tasks ADD COLUMN leaseUntil INTEGER");
+       parentPort.postMessage("altered");
+       setTimeout(() => { db.exec("COMMIT"); db.close(); }, 300);`,
+      { eval: true, workerData: path },
+    );
+    const exited = new Promise((resolve) => other.once("exit", resolve));
+    await new Promise((resolve) => other.once("message", resolve));
+    expect(() => open().close()).not.toThrow();
+    await exited;
+  }, 20_000);
+
+  it("a 0.12 process can keep writing to the upgraded file", () => {
+    open().close();
+    const old = new DatabaseSync(path);
+    const claimId = String(old.prepare("SELECT id FROM claims").get()!.id);
+    // The statements 0.12.1 runs, word for word.
+    old
+      .prepare(
+        `INSERT OR IGNORE INTO waiters (agentId, claimId, repo, repoKey, createdAt) VALUES (?,?,?,?,?)`,
+      )
+      .run("dana", claimId, REPO.repo, REPO.repoId, NOW);
+    old
+      .prepare(
+        `INSERT INTO tasks (id,repo,repoKey,fromAgentId,toAgentId,body,status,assigneeAgentId,approval,size,commitSha,prUrl,result,createdAt,updatedAt)
+         VALUES (?,?,?,?,?,?,'open',NULL,NULL,?,NULL,NULL,NULL,?,?)`,
+      )
+      .run("t-old", REPO.repo, REPO.repo, "alice", "bob", "from 0.12", null, NOW, NOW);
+    old.close();
+    const store = open();
+    expect(store.getTask("t-old")?.body).toBe("from 0.12");
+    store.completeClaim(claimId);
+    expect(store.fetchMessages({ agentId: "dana" }).some((m) => m.fromAgentId === "tower")).toBe(
+      true,
+    );
+    store.close();
+  });
+});

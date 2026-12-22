@@ -1,5 +1,5 @@
 import type { Claim, Conflict, Severity, SymbolRef } from "@tower/shared";
-import { resolveRepoKey } from "@tower/shared";
+import { resolveRepoKey, sameActor } from "@tower/shared";
 import { fingerprintDeclaration } from "./signature.js";
 
 export interface CollisionInput {
@@ -10,6 +10,9 @@ export interface CollisionInput {
   reads?: SymbolRef[];
   /** The agent making the incoming claim; its own active claims are ignored. */
   agentId?: string;
+  /** Which window of that agent, and which helper in it. Another window is not "own". */
+  sessionId?: string | undefined;
+  label?: string | undefined;
   /** Branch of the incoming intent. Overlaps on a *different* branch are real — they
    * still converge into one merge — but they are not immediate, so they cap at `soft`.
    * Omit to treat every candidate as same-branch. */
@@ -28,6 +31,10 @@ export interface CollisionOptions {
 }
 
 const SEVERITY_RANK: Record<Severity, number> = { info: 0, soft: 1, hard: 2 };
+
+function isOwn({ agentId, sessionId, label }: CollisionInput, claim: Claim): boolean {
+  return agentId !== undefined && sameActor({ agentId, sessionId, label }, claim);
+}
 
 /** Normalize a claim/input into concrete (file, symbol) targets. */
 function toTargets(files: string[], symbols: SymbolRef[]): SymbolRef[] {
@@ -85,7 +92,7 @@ export function detectCollisions(
 
   for (const claim of active) {
     if (claim.status !== "active") continue;
-    if (incoming.agentId && claim.agentId === incoming.agentId) continue;
+    if (isOwn(incoming, claim)) continue;
 
     const claimTargets = toTargets(claim.files, claim.symbols);
     const overlap: SymbolRef[] = [];
@@ -147,7 +154,7 @@ export function detectAntidependencies(incoming: CollisionInput, active: Claim[]
 
   for (const claim of active) {
     if (claim.status !== "active") continue;
-    if (incoming.agentId && claim.agentId === incoming.agentId) continue;
+    if (isOwn(incoming, claim)) continue;
 
     const overlap: SymbolRef[] = [];
     let moved: { read: SymbolRef; now: SymbolRef } | null = null;
@@ -224,10 +231,7 @@ export function pairwiseCollisions(claims: Claim[]): PairConflict[] {
       const a = claims[i]!;
       const b = claims[j]!;
       if (claimRepoKey(a) !== claimRepoKey(b)) continue;
-      const [conflict] = detectCollisions(
-        { agentId: a.agentId, files: a.files, symbols: a.symbols, branch: a.branch },
-        [b],
-      );
+      const [conflict] = detectCollisions({ ...a, reads: [] }, [b]);
       if (!conflict) continue;
       pairs.push({
         aClaimId: a.id,

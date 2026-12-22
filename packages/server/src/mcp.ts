@@ -174,6 +174,7 @@ export function buildProxyMcpServer(
 function touchPresence(service: TowerService, args: unknown): void {
   if (typeof args !== "object" || args === null) return;
   const a = args as Record<string, unknown>;
+  if (typeof a.sessionId === "string") service.store.sessions.touch(a.sessionId);
   const agentId = typeof a.agentId === "string" ? a.agentId : (a.fromAgentId as string | undefined);
   const repo = typeof a.repo === "string" ? a.repo : undefined;
   if (typeof agentId !== "string" || !repo) return;

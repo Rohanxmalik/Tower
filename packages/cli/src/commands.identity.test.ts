@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { cmdInbox, cmdNudge, cmdPresence, cmdSend, gitRepoId } from "./commands.js";
+import { cmdInbox, cmdNudge, cmdPresence, cmdRelease, cmdSend, gitRepoId } from "./commands.js";
 import { cmdWork } from "./worker.js";
 import { buildService } from "./lib.js";
 
@@ -155,4 +155,40 @@ describe("CLI repo identity", () => {
     expect(svc.listTasks({}).tasks.find((t) => t.id === id)?.status).toBe("done");
     svc.store.close();
   }, 20_000);
+});
+
+describe("closing one of two windows", () => {
+  const claim = (sessionId: string, file: string): void => {
+    const svc = buildService(dir);
+    svc.claimIntent({
+      agentId: "bob/claude",
+      sessionId,
+      repo: REPO,
+      branch: "main",
+      files: [file],
+      symbols: [],
+      purpose: "",
+    });
+    svc.store.close();
+  };
+  const held = (): (string | undefined)[] => {
+    const svc = buildService(dir);
+    const claims = svc.store.listClaims({ status: "active" });
+    svc.store.close();
+    return claims.map((c) => c.sessionId);
+  };
+
+  it("releases only that window's claims", async () => {
+    claim("s1", "a.ts");
+    claim("s2", "b.ts");
+    expect(await cmdRelease(dir, "bob/claude", quiet, "s1")).toBe(1);
+    expect(held()).toEqual(["s2"]);
+  });
+
+  it("releases everything the agent holds when no session is known, as before", async () => {
+    claim("s1", "a.ts");
+    claim("s2", "b.ts");
+    expect(await cmdRelease(dir, "bob/claude", quiet)).toBe(2);
+    expect(held()).toEqual([]);
+  });
 });

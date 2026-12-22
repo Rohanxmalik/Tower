@@ -1,0 +1,201 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import type { ClaimIntentInput, HeartbeatWorkerInput } from "@tower/shared";
+import { TowerService } from "./service.js";
+import { TowerStore } from "./store/sqlite.js";
+
+const repo = "github.com/acme/app";
+const DAY = 24 * 60 * 60 * 1000;
+
+let clock: { t: number };
+let svc: TowerService;
+beforeEach(() => {
+  clock = { t: 1_000_000_000 };
+  svc = new TowerService({ store: new TowerStore({ now: () => clock.t }) });
+});
+
+const claim = (extra: Partial<ClaimIntentInput>) =>
+  svc.claimIntent({
+    agentId: "bob/claude",
+    repo,
+    branch: "main",
+    files: ["src/auth.ts"],
+    symbols: [],
+    purpose: "",
+    ...extra,
+  });
+
+const beat = (extra: Partial<HeartbeatWorkerInput>) =>
+  svc.heartbeatWorker({
+    agentId: "bob/claude",
+    repo,
+    runner: "claude",
+    status: "ok",
+    sessionId: "s1",
+    mode: "listening",
+    ...extra,
+  });
+
+const active = () => svc.store.listClaims({ status: "active" });
+
+describe("one address, several windows", () => {
+  it("two windows of bob/claude on one file conflict; one window's hook and MCP claims don't", () => {
+    claim({ sessionId: "11111111-a", label: "refactor" });
+    expect(claim({ sessionId: "11111111-a" }).blocking).toBe(false);
+    // What a 0.12 hook in the same window calls itself.
+    expect(claim({ agentId: "claude-11111111" }).blocking).toBe(false);
+    expect(claim({ sessionId: "22222222-b" }).blocking).toBe(true);
+  });
+
+  it("subagents of one window still collide with each other", () => {
+    claim({ sessionId: "s1", label: "api" });
+    expect(claim({ sessionId: "s1", label: "ui" }).blocking).toBe(true);
+  });
+
+  it("clients that send no session behave as before", () => {
+    claim({ agentId: "alice" });
+    expect(claim({ agentId: "alice" }).blocking).toBe(false);
+    expect(claim({ agentId: "carol" }).blocking).toBe(true);
+  });
+
+  it("the board shows a collision between two windows", () => {
+    claim({ sessionId: "s1" });
+    claim({ sessionId: "s2", force: true });
+    expect(svc.boardSnapshot().conflicts).toHaveLength(1);
+  });
+
+  it("a window is warned about a declaration another window of the same agent is changing", () => {
+    const sym = (sig: string) => ({ file: "src/auth.ts", symbol: "verify", sig, sigText: sig });
+    claim({ sessionId: "s1", files: [], symbols: [sym("c1:new")] });
+    const read = (sessionId: string) =>
+      svc.recordReads({ agentId: "bob/claude", sessionId, repo, reads: [sym("c1:old")] }).conflicts;
+    expect(read("s2")).toHaveLength(1);
+    expect(read("s1")).toHaveLength(0);
+  });
+
+  it("one window's reads don't end up on another window's claim", () => {
+    const read = { file: "src/db.ts", symbol: "query", sig: "c1:x" };
+    svc.recordReads({ agentId: "bob/claude", sessionId: "s1", repo, reads: [read] });
+    claim({ sessionId: "s2", files: ["b.ts"] });
+    claim({ sessionId: "s1", files: ["c.ts"] });
+    const reads = active().map((c) => [c.sessionId, c.reads?.length ?? 0]);
+    expect(reads).toContainEqual(["s1", 1]);
+    expect(reads).toContainEqual(["s2", 0]);
+  });
+
+  it("propose_intent sees the same work in another window, but not a task addressed to the asker", () => {
+    claim({ sessionId: "s1", purpose: "add rate limiting to the login endpoint" });
+    const ask = (sessionId: string) =>
+      svc.proposeIntent({
+        agentId: "bob/claude",
+        sessionId,
+        repo,
+        purpose: "add rate limiting to the login endpoint",
+      }).duplicate;
+    expect(ask("s2")).toBe(true);
+    expect(ask("s1")).toBe(false);
+
+    svc.sendMessage({
+      fromAgentId: "alice/claude",
+      toAgentId: "bob",
+      repo,
+      kind: "task",
+      body: "write the billing export report",
+    });
+    const mine = svc.proposeIntent({
+      agentId: "bob/claude",
+      repo,
+      purpose: "write the billing export report",
+    });
+    expect(mine.duplicate).toBe(false);
+  });
+});
+
+describe("ending and extending a session", () => {
+  it("ending one session releases only that session's claims", () => {
+    claim({ sessionId: "s1", files: ["a.ts"] });
+    claim({ sessionId: "s2", files: ["b.ts"] });
+    expect(svc.endSession({ agentId: "bob/claude", sessionId: "s1" })).toBe(1);
+    expect(active().map((c) => c.sessionId)).toEqual(["s2"]);
+  });
+
+  it("a live session doesn't keep a dead one's claims alive", () => {
+    claim({ sessionId: "s1", files: ["a.ts"] });
+    claim({ sessionId: "s2", files: ["b.ts"] });
+    clock.t += 14 * 60_000;
+    beat({ sessionId: "s1" });
+    clock.t += 2 * 60_000;
+    expect(active().map((c) => c.sessionId)).toEqual(["s1"]);
+  });
+
+  it("both waiting windows are told when a claim is freed", () => {
+    const held = claim({ agentId: "alice/claude", sessionId: "a1" });
+    claim({ sessionId: "s1" });
+    claim({ sessionId: "s2" });
+    expect(svc.store.waitersFor(held.claimId!)).toHaveLength(2);
+  });
+});
+
+describe("who is here", () => {
+  it("records a session once and keeps when it started", () => {
+    beat({});
+    const started = clock.t;
+    clock.t += 5_000;
+    beat({ maxConcurrent: 3 });
+    const [s, ...rest] = svc.store.sessions.list(DAY);
+    expect(rest).toEqual([]);
+    expect(s).toMatchObject({
+      agentId: "bob/claude",
+      person: "bob",
+      mode: "listening",
+      maxConcurrent: 3,
+      startedAt: started,
+      lastSeen: clock.t,
+    });
+  });
+
+  it("two email hashes on one address produce a warning naming TOWER_USER", () => {
+    expect(beat({ agentId: "dev/claude", personKey: "aaa" }).warning).toBeUndefined();
+    expect(
+      beat({ agentId: "dev/claude", personKey: "aaa", sessionId: "s2" }).warning,
+    ).toBeUndefined();
+    const other = beat({ agentId: "dev/codex", personKey: "bbb", sessionId: "s3" });
+    expect(other.warning).toContain("TOWER_USER");
+    expect(other.warning).toContain("dev");
+    // Another repo is another team: nobody there gets this person's tasks.
+    const elsewhere = beat({
+      agentId: "dev/claude",
+      personKey: "ccc",
+      sessionId: "s4",
+      repo: "github.com/other/app",
+    });
+    expect(elsewhere.warning).toBeUndefined();
+  });
+
+  it("joining makes a member; sending a message doesn't", () => {
+    beat({});
+    svc.sendMessage({
+      fromAgentId: "mallory/claude",
+      toAgentId: "bob",
+      repo,
+      kind: "message",
+      body: "hi",
+    });
+    expect(svc.store.sessions.isMember(repo, "bob/claude")).toBe(true);
+    expect(svc.store.sessions.isMember(repo, "bob/codex")).toBe(true);
+    expect(svc.store.sessions.isMember(repo, "mallory/claude")).toBe(false);
+  });
+
+  it("a 0.12 worker that sends no session still joins", () => {
+    svc.heartbeatWorker({ agentId: "Bob Smith", repo, runner: "claude", status: "ok" });
+    expect(svc.store.sessions.isMember(repo, "Bob Smith")).toBe(true);
+    expect(svc.store.sessions.list(DAY)).toEqual([]);
+  });
+
+  it("forgets sessions after the retention window, and keeps members", () => {
+    beat({});
+    clock.t += 8 * DAY;
+    svc.store.prune();
+    expect(svc.store.sessions.list(30 * DAY)).toEqual([]);
+    expect(svc.store.sessions.isMember(repo, "bob/claude")).toBe(true);
+  });
+});

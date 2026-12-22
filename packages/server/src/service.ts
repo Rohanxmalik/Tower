@@ -36,6 +36,7 @@ import type {
   RequestApprovalInput,
   ResolveApprovalInput,
   HeartbeatWorkerInput,
+  HeartbeatWorkerOutput,
 } from "@tower/shared";
 import type {
   Claim,
@@ -46,7 +47,8 @@ import type {
   SymbolRef,
   Worker,
 } from "@tower/shared";
-import { resolveRepoKey, looksLikeForkSplit } from "@tower/shared";
+import { isAddressedTo, looksLikeForkSplit, resolveRepoKey, sameActor } from "@tower/shared";
+import type { Actor } from "@tower/shared";
 
 /**
  * "Actively doing something." Short on purpose — it answers a different question from
@@ -139,6 +141,8 @@ export class TowerService {
     const active = this.store.activeClaims(repoKey);
     const scope = {
       agentId: input.agentId,
+      sessionId: input.sessionId,
+      label: input.label,
       files: input.files,
       symbols: input.symbols,
       branch: input.branch,
@@ -146,7 +150,9 @@ export class TowerService {
     // The read set the caller sent, or — when it sent none — what the PostToolUse hook
     // watched this agent actually read. An agent that never learns to declare reads
     // still gets covered, which matters because agents are unreliable narrators.
-    const reads = input.reads?.length ? input.reads : this.store.takeReads(input.agentId, repoKey);
+    const reads = input.reads?.length
+      ? input.reads
+      : this.store.takeReads(input.agentId, repoKey, input.sessionId);
 
     // Two passes over the same active set. The write-write pass cannot see an
     // antidependency — different file, different symbol, so it exits on its first
@@ -183,8 +189,14 @@ export class TowerService {
       // expiry — expiry never passes through here, so it could not be done from here.
       let fresh = false;
       for (const claimId of new Set(blocking.map((c) => c.claimId))) {
-        if (this.store.addWaiter({ agentId: input.agentId, claimId, repo: input.repo, repoKey }))
-          fresh = true;
+        const waiter = {
+          agentId: input.agentId,
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          claimId,
+          repo: input.repo,
+          repoKey,
+        };
+        if (this.store.addWaiter(waiter)) fresh = true;
       }
       // A hook retries a blocked edit every time the agent reaches for it. That is one
       // collision, not one per attempt — the waiter row already says this agent saw it.
@@ -224,6 +236,8 @@ export class TowerService {
       purpose: input.purpose,
       ...(input.etaMinutes != null ? { etaMinutes: input.etaMinutes } : {}),
       ...(hard && input.force ? { forced: true } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...(input.label ? { label: input.label } : {}),
     });
     return {
       claimId: claim.id,
@@ -282,6 +296,11 @@ export class TowerService {
         ...(input.projectId ? { projectId: input.projectId } : {}),
       })
       .filter((t) => t.status === "open" || t.status === "accepted")
+      // A task meant for the asker is the work it is announcing, not a duplicate of it.
+      .filter((t) => {
+        const owner = t.assigneeAgentId ?? t.toAgentId;
+        return owner === "*" || !isAddressedTo(owner, input.agentId);
+      })
       .map((t): Claim => ({
         id: t.id,
         agentId: t.assigneeAgentId ?? t.toAgentId,
@@ -297,6 +316,8 @@ export class TowerService {
 
     const matches = matchIntent(input.purpose, [...candidates, ...taskClaims], {
       agentId: input.agentId,
+      sessionId: input.sessionId,
+      label: input.label,
     });
     return {
       matches,
@@ -311,6 +332,8 @@ export class TowerService {
     );
     const scope = {
       ...(input.agentId ? { agentId: input.agentId } : {}),
+      sessionId: input.sessionId,
+      label: input.label,
       files: input.files,
       symbols: input.symbols,
       branch: input.branch,
@@ -333,7 +356,7 @@ export class TowerService {
   recordReads(input: RecordReadsInput): RecordReadsOutput {
     const repoKey = resolveRepoKey(input.repoId, input.repo, input.projectId);
     const named = input.reads.filter((r) => r.symbol !== "");
-    this.store.recordReads(input.agentId, repoKey, named);
+    this.store.recordReads(input.agentId, repoKey, named, input.sessionId);
     // Warn now. This is the cheapest moment an agent can learn that someone is changing
     // what it just read — before a plan has been built on it. Before 0.12.0 the read was
     // stored silently and the agent found out at its next claim, after spending the
@@ -341,6 +364,8 @@ export class TowerService {
     const conflicts = detectAntidependencies(
       {
         agentId: input.agentId,
+        sessionId: input.sessionId,
+        label: input.label,
         files: [],
         symbols: [],
         reads: named,
@@ -369,6 +394,8 @@ export class TowerService {
     const invalidations = detectAntidependencies(
       {
         agentId: claim.agentId,
+        sessionId: claim.sessionId,
+        label: claim.label,
         files: claim.files,
         symbols: claim.symbols,
         reads: claim.reads,
@@ -397,7 +424,7 @@ export class TowerService {
   private announceLanded(claim: Claim, landed: SymbolRef[]): number {
     const readers = this.store
       .activeClaims(claimRepoKey(claim))
-      .filter((c) => c.agentId !== claim.agentId);
+      .filter((c) => !sameActor(c, claim));
     const told = new Set<string>();
 
     for (const final of landed) {
@@ -464,12 +491,27 @@ export class TowerService {
     };
   }
 
-  heartbeatWorker(input: HeartbeatWorkerInput): OkOutput {
+  heartbeatWorker(input: HeartbeatWorkerInput): HeartbeatWorkerOutput {
     this.store.heartbeatWorker(input);
+    this.store.sessions.join(input, input.agentId);
+    const { sessionId } = input;
+    // Without a session (0.12) there is nothing to tell its windows apart by.
+    const warning = sessionId
+      ? this.store.sessions.beat({ ...input, sessionId, mode: input.mode ?? "interactive" })
+      : undefined;
     // A live heartbeat is proof the owner is alive, so its claims should not lapse
     // underneath it (TWR-11).
-    this.store.touchClaimsFor(input.agentId);
-    return { ok: true };
+    this.store.touchClaimsFor(input.agentId, sessionId);
+    return { ok: true, ...(warning ? { warning } : {}) };
+  }
+
+  /** The editor closed: let go of what this window holds, and leave its siblings alone.
+   * Returns how many claims were released. */
+  endSession(actor: Actor): number {
+    const mine = this.store.listClaims({ status: "active" }).filter((c) => sameActor(c, actor));
+    for (const c of mine) this.store.releaseClaim(c.id);
+    if (actor.sessionId) this.store.sessions.end(actor.sessionId);
+    return mine.length;
   }
 
   sendMessage(input: SendMessageInput): SendMessageOutput {

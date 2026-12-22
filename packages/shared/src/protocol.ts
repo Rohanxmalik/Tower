@@ -18,8 +18,9 @@ export const TOWER_VERSION = "0.13.0";
 export const SymbolKind = z.enum(["function", "class", "method", "type", "file"]);
 export type SymbolKind = z.infer<typeof SymbolKind>;
 
-/** How an agent session takes work: parked and waiting on Tower, busy with a person at
- * the keyboard, or a `tower work` daemon. */
+/** How work can reach a session: `listening` is an editor session Tower can wake,
+ * `interactive` one it can't (it finds out on its next prompt), `worker` a `tower work`
+ * daemon. */
 export const SessionMode = z.enum(["listening", "interactive", "worker"]);
 export type SessionMode = z.infer<typeof SessionMode>;
 
@@ -87,6 +88,7 @@ export const Claim = z.object({
   createdAt: z.number().int(),
   expiresAt: z.number().int(),
   commitSha: z.string().optional(),
+  ...actorFields,
 });
 export type Claim = z.infer<typeof Claim>;
 
@@ -520,8 +522,8 @@ export type AcceptFailure = z.infer<typeof AcceptFailure>;
 export const AcceptTaskOutput = z.object({
   ok: z.boolean(),
   task: DelegatedTask.nullable(),
-  /* Present only when `ok` is false. A newer server may name a failure this version has never heard of. Losing the word
-   * is better than losing the whole reply to a validation error. */
+  /** Present only when `ok` is false. A newer server may name a failure this version has
+   * never heard of; losing the word is better than losing the whole reply. */
   reason: AcceptFailure.optional().catch(undefined),
   /** When it is worth trying again. */
   retryAfterMs: z.number().int().nonnegative().optional(),
@@ -606,7 +608,7 @@ export const HeartbeatWorkerInput = z.object({
   maxConcurrent,
   /** The id this machine used before 0.13, so what was sent to it still arrives. */
   legacyId: z.string().min(1).optional(),
-  /** Ties one person's agents together across repos and runners. */
+  /** A hash of the git email. Two different ones on one address mean two people share it. */
   personKey: z.string().min(1).optional(),
 });
 export type HeartbeatWorkerInput = z.infer<typeof HeartbeatWorkerInput>;

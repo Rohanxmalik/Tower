@@ -66,6 +66,8 @@ export function makeWorld(): World {
   ];
   for (const dir of [home, repo, bin]) mkdirSync(dir);
   execFileSync("git", ["init", "-q"], { cwd: repo, stdio: "ignore" });
+  // Not whoever this computer belongs to.
+  execFileSync("git", ["config", "user.email", "bob@example.com"], { cwd: repo });
 
   writeFileSync(join(bin, "fake.cjs"), FAKE);
   if (process.platform === "win32") {

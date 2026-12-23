@@ -3,9 +3,9 @@
 //
 // Runs `tower nudge` each time you send a prompt and, if a teammate delegated you a task
 // or sent a message, prints "🗼 Tower: N tasks waiting" — which Claude Code adds to the
-// agent's context. This closes the no-push gap for the INTERACTIVE agent in VS Code: MCP
-// can't wake an idle session, but the nudge surfaces waiting work on your next prompt so
-// the agent can fetch_messages / list_tasks and pick it up.
+// agent's context. For windows that Tower can't wake, such as the chat panel in VS Code:
+// the agent learns of waiting work on your next prompt, and can fetch_messages /
+// list_tasks and pick it up. A terminal opened with `tower start` is woken by itself.
 //
 // Wire it up in .claude/settings.json:
 //   "hooks": { "UserPromptSubmit": [{ "hooks": [

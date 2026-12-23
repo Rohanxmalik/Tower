@@ -133,26 +133,42 @@ export function secondServerWarnings(places: Places, url: string | undefined): s
 
 const WhoAmI = z.object({ person: z.string().optional() });
 
-/** With one token for everybody, anyone holding it can act as anyone. */
-export async function sharedTokenWarning(
+/** Whose token this is: `person` when it is somebody's own. `undefined` when the server doesn't
+ * say, because it is older, out of reach, or refuses. */
+export async function whoseToken(
   url: string,
   token: string | undefined,
   fetchImpl: typeof fetch,
-): Promise<string[]> {
+): Promise<{ person?: string | undefined } | undefined> {
   try {
     const res = await fetchImpl(`${new URL(url).origin}/api/whoami`, {
       headers: token ? { authorization: `Bearer ${token}` } : {},
       redirect: "manual",
       signal: AbortSignal.timeout(5000),
     });
-    // An older server has no such address, and a refusal is no answer.
-    if (!res.ok || WhoAmI.parse(await res.json()).person) return [];
+    return res.ok ? WhoAmI.parse(await res.json()) : undefined;
   } catch {
-    return [];
+    return undefined;
   }
+}
+
+/** With one token for everybody, anyone holding it can act as anyone. */
+export const SHARED_TOKEN = [
+  "You are on a shared token: anyone holding it can pose as anyone and give this window",
+  "work. Give each person their own: tower token <names>",
+];
+
+/** Only bob's own name goes with bob's token, and Tower would refuse every call. */
+export function nameWarning(owner: string, name: string, chosen: boolean): string[] {
+  const elsewhere = `For tower work, tower send and git's hooks, set TOWER_USER=${owner} for good.`;
+  if (!chosen)
+    return [
+      `Your token is ${owner}'s, and git calls you ${shown(name)}. Here you are ${owner}.`,
+      elsewhere,
+    ];
   return [
-    "You are on a shared token: anyone holding it can pose as anyone and give this window",
-    "work. Give each person their own: tower token <names>",
+    `You go by "${shown(name)}", but your token is ${owner}'s, so Tower will refuse what you do.`,
+    elsewhere,
   ];
 }
 

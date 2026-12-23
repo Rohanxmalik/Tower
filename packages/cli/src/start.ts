@@ -2,6 +2,8 @@ import { accessSync, constants, existsSync, lstatSync, readFileSync, statSync } 
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { storeProblem } from "./lib.js";
+import { personOf } from "@tower/shared";
+import { whoAt } from "./identity.js";
 import { findProgram, safeEnv } from "./programs.js";
 import { protectedBranches, writePushRules } from "./push-rules.js";
 import { shown } from "./shown.js";
@@ -13,9 +15,11 @@ import { pasteable } from "./start-print.js";
 import {
   askRuleWarnings,
   secondServerWarnings,
-  sharedTokenWarning,
+  nameWarning,
+  SHARED_TOKEN,
   TEAM_ACCOUNTS,
   versionWarning,
+  whoseToken,
 } from "./start-warnings.js";
 import {
   configPath,
@@ -466,6 +470,12 @@ async function configure(
   };
 }
 
+/** What this person's agents go by here, and whether somebody has said so. */
+function nameHere({ root, env }: Folder): { name: string; chosen: boolean } {
+  const { agentId } = whoAt(root, "claude", env);
+  return { name: personOf(agentId), chosen: Boolean(env.TOWER_USER || env.TOWER_AGENT) };
+}
+
 async function launch(
   deps: StartDeps,
   folder: Folder,
@@ -480,9 +490,11 @@ async function launch(
   const args = argsFor(deps, folder, mode, options);
   if (isUnattended(mode)) warn(askRuleWarnings({ home, root }));
   warn(secondServerWarnings({ home, root }, server?.url));
-  if (isUnattended(mode) && server) {
-    warn(await sharedTokenWarning(server.url, server.token, deps.fetchImpl ?? fetch));
-  }
+  const holder = server && (await whoseToken(server.url, server.token, deps.fetchImpl ?? fetch));
+  if (isUnattended(mode) && holder && !holder.person) warn(SHARED_TOKEN);
+  const { name, chosen } = nameHere(folder);
+  const misnamed = holder?.person !== undefined && name !== holder.person;
+  if (misnamed) warn(nameWarning(holder.person!, name, chosen));
 
   deps.out(TEAM_ACCOUNTS);
   const path = findProgram("claude", folder.env, root, platform);
@@ -501,6 +513,7 @@ async function launch(
       ...safeEnv(env, root, platform),
       ...(!server && inherited ? { TOWER_TOKEN: inherited } : {}),
       ...towerEnv(server),
+      ...(misnamed && !chosen ? { TOWER_USER: holder.person! } : {}),
     },
   };
   warn(versionWarning(await claudeVersion(program)));

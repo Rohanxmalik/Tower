@@ -265,6 +265,32 @@ describe("tower start warnings", { timeout: 30_000 }, () => {
     expect(res.text).not.toContain("tower token");
   });
 
+  describe("when the token is for another name than git knows", () => {
+    const start = (env: NodeJS.ProcessEnv = {}) => {
+      execFileSync("git", ["config", "user.email", "robert.jones@example.com"], { cwd: w.repo });
+      const server = whoami(200, { person: "bob" });
+      const argv = ["--url", URL_A, "--token", TOKEN, "--mode", "manual"];
+      return w.start(argv, { ...server, env: { ...w.env, ...env } });
+    };
+
+    it("goes by the token's, and says what the other commands need", async () => {
+      const { text } = await start();
+      expect(w.started()!.env.TOWER_USER).toBe("bob");
+      expect(text).toMatch(/robert\.jones.*TOWER_USER=bob/s);
+    });
+
+    it("leaves a name that somebody has chosen alone, but says that it won't work", async () => {
+      const { text } = await start({ TOWER_USER: "rob" });
+      expect(w.started()!.env.TOWER_USER).toBe("rob");
+      expect(text).toMatch(/"rob".*refuse.*TOWER_USER=bob/s);
+    });
+
+    it("says nothing when they are the same", async () => {
+      const { text } = await start({ TOWER_USER: "Bob" });
+      expect(text).not.toContain("TOWER_USER");
+    });
+  });
+
   it("starts even when the server can't be reached", async () => {
     const fetchImpl = (async () => {
       throw new Error("ECONNREFUSED");

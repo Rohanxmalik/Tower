@@ -48,6 +48,9 @@ Still 20 tools. 0.12 clients and databases keep working.
   it** unless `--allow-from` names them. Known is who has their own token, is under `members:`
   in `.tower/policy.yaml`, or has run an agent on the repo.
 - `--allow-from alice` now stands for all of alice's agents.
+- **Team rules are for the repository they were set in**, and only somebody the repository
+  knows can set one. Before, any agent's rule went into the prompt of every worker on the
+  server. Rules pinned on the board still go to everyone.
 - The names `tower` and `board` are reserved.
 - `docker-compose.yml` refuses to start without `TOWER_TOKEN`; before, it started open to
   anyone.
@@ -69,6 +72,8 @@ Still 20 tools. 0.12 clients and databases keep working.
   make a new token.
 - Tasks created from the board lost their repository id, unread counts mixed repositories, and
   a shortened message id wasn't found.
+- `tower work` reported "done · no changes" and threw the work away when git couldn't add it,
+  for example because of a file called `nul`, which Git Bash on Windows makes of `2>nul`.
 - `tower work` could commit onto the branch you had checked out if it couldn't create its own,
   and lost what a failed task had changed. It now puts that into `git stash`.
 
@@ -78,6 +83,8 @@ Still 20 tools. 0.12 clients and databases keep working.
   file isn't supported, so copy `.tower/tower.db` first if you may want to.
 - Everyone runs `tower start` once. After switching personal tokens on, everyone restarts their
   editor.
+- If you use the git hooks: run `npx tower-mcp setup --hooks` again. With a token per person,
+  the old ones are refused, and then they let every commit through.
 - If you use the Claude Code hooks: in your Tower clone,
   `git pull && npm install && npm run build && npx tower-mcp init --hooks`.
 

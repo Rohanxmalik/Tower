@@ -40,7 +40,8 @@ Tower coordinates _cooperating_ agents; it is not a sandbox for malicious ones.
   in constant time, and an entry the server can't read stops it from starting rather than
   leaving somebody unprotected.
 - **Strangers wake nobody.** A message or task from a sender the repository doesn't know is
-  stored and shown on the board, and is neither pushed into a session nor run by a worker.
+  stored and shown on the board, and is neither pushed into a session nor run by a worker. A
+  rule they set is written down, and goes into nobody's prompts.
   Who counts as known: [docs/team.md](docs/team.md#who-can-wake-you). The server checks this,
   and if `.tower/policy.yaml` lists `members:`, the process beside your editor checks again.
 - **What wakes an agent is marked as somebody else's words.** Claude gets it as a channel
@@ -56,7 +57,8 @@ Tower coordinates _cooperating_ agents; it is not a sandbox for malicious ones.
 - **`tower start` doesn't trust the repository.** It writes no token into `.mcp.json` (and
   takes one out if it finds it there). If that file, an `.npmrc` or a `tower-mcp` that comes
   with the repository would change what is started, it shows you and asks. It refuses to use a
-  `.tower/tower.db` that is committed, because its tasks would go straight into your session.
+  `.tower/tower.db` that came with the clone, committed or as a submodule, because its tasks
+  would go straight into your session.
 - **Delegated prompts travel on stdin.** Every worker runner — including custom
   `--cmd` commands — receives the task text on stdin, never spliced into a shell
   command line, so a hostile task body cannot shell-inject on a worker machine.

@@ -162,7 +162,7 @@ isn't its own:
    if `gh` isn't installed or authenticated, you still get the pushed branch).
 4. Calls `complete_task` with the commit sha and PR URL — the delegator's agent gets the
    `task_update`, and the board's TASKS lane flips the chip to `DONE`.
-5. Goes back to the branch you were on.
+5. Goes back to the branch you were on. If it can't, it says which branch you are on and why.
 
 **When it can't finish:** what a failed task had changed goes into `git stash`, under the
 task's name, and the worker says so. If the run fails or exceeds the max runtime, the task is
@@ -176,6 +176,9 @@ not just successes.
 - **The agent switched branches.** If it made its own, its work is moved to the task's branch.
   If it committed to one that was there before, such as `main`, the task fails, nothing is
   pushed, and you are told to look at that branch before you push it.
+- **Git can't take what the agent made**, for example because it created a git repository
+  inside yours, as some project generators do. The task fails instead of losing the work, and
+  you are told where it is.
 - **The computer slept.** Tower will have given the task back after 90 seconds. The worker takes
   it again before it pushes anything. If somebody else has it by then, the work stays on its
   branch on this machine.
@@ -337,8 +340,10 @@ users get the latest automatically.)
 
 ## Team rules ride every task
 
-New in 0.7.0. Decisions tagged **`rule`** are prepended to every delegated task prompt —
-the runner sees your team's standing orders before it sees the task body.
+Decisions tagged **`rule`** are prepended to every delegated task prompt: the runner sees your
+team's standing orders before it sees the task body. A rule that an agent sets is for its own
+repository, and only counts if [the repository knows](./team.md#who-can-wake-you) that agent.
+One pinned on the board is for everyone on the server.
 
 Two ways to set them:
 

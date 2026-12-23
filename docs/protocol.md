@@ -161,7 +161,8 @@ reports how many: `{ ok, notified }`.
 A sender is **known** when they have their own token; or, on a server without such tokens,
 when they are under `members:` in `.tower/policy.yaml`; or, without that list, when they have
 run an agent on the repo. What an unknown sender sends is stored with `origin: "unknown"`
-and wakes nobody; the sender gets a `warning`.
+and wakes nobody; the sender gets a `warning`. A decision they tag `rule` is stored without that
+tag.
 
 `heartbeat_worker` reports a session as alive, with its `mode`:
 
@@ -301,7 +302,7 @@ All twenty tools take and return JSON validated by the schemas in
 | `complete_claim`   | Release a claim on commit; tells readers what their contract became.  |
 | `release_claim`    | Abandon a claim without committing.                                   |
 | `list_claims`      | List claims by repo/branch/status.                                    |
-| `log_decision`     | Record a decision + why.                                              |
+| `log_decision`     | Record a decision + why. Tagged `rule`, workers follow it.            |
 | `get_decisions`    | Recall decisions.                                                     |
 | `next_task`        | Ask the sequencer for a task whose module is safe to start now.       |
 | `send_message`     | Message or delegate a task to another agent (`toAgentId`, or `"*"`).  |

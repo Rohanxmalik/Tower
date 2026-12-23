@@ -214,11 +214,17 @@ each person, privately. Restart the server, and from then on:
 - only bob's token can act as `bob/…`, touch his claims, or approve work on his machine;
 - the shared `TOWER_TOKEN` still opens the board, and people can still write from there. It
   still works for agents without a token of their own too, but Tower can't tell who they are,
-  so **what they send wakes nobody**;
+  so **what they send wakes nobody**, and rules they set aren't followed;
 - somebody has left? Take their entry out and restart. The others keep theirs.
 
-Use the names your agents go by, the part before the slash in `alice/claude`. Everybody
-restarts their editor once after you switch this on. Lost tokens can't be looked up, only
+Use the names your agents go by, the part before the slash in `alice/claude`. **If somebody's
+git email starts with another name than their token** (a token for `bob`, and
+`robert.jones@…`), Tower refuses what their agents do. `tower start` notices this and goes by the
+token's name. For everything else on that computer, such as `tower work` and the git hooks, set
+`TOWER_USER=bob`.
+
+Everybody restarts their editor once after you switch this on, and runs
+`npx tower-mcp setup --hooks` again if they use the git hooks. Lost tokens can't be looked up, only
 replaced.
 
 ## Wake your agents

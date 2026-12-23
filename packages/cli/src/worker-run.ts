@@ -57,7 +57,8 @@ const promptFor = (task: DelegatedTask, rules: string, place: Place): string =>
   `Work only within this repository; make the change complete and keep tests green. ` +
   (place.note ? `You ${place.note}. ` : "") +
   `Tower's worker commits and pushes your changes on a fresh branch automatically when ` +
-  `you finish — do NOT run git add / commit / push yourself.)`;
+  `you finish — do NOT run git add / commit / push yourself. Files that git ignores are not ` +
+  `handed over: put results that were asked for somewhere else.)`;
 
 /** Hooks may run a whole test suite. */
 const COMMIT_MS = 10 * 60_000;

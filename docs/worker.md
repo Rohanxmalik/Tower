@@ -190,10 +190,10 @@ not just successes.
   it again before it pushes anything. If somebody else has it by then, the work stays on its
   branch on this machine.
 
-**Files that git ignores are not handed over.** If the agent made some, the result names them.
-In a separate copy that also means that the copy is kept, except for caches such as
-`node_modules`. Delete the folder when you no longer need it: the worker lists the ones that are
-left when it starts.
+**Files that git ignores are not handed over.** The agent is told so, and if it made some, the
+result names them. A separate copy that holds some is kept. Delete the folder when you no longer
+need it: the worker lists the ones that are left when it starts. What can be made again doesn't
+count: caches such as `node_modules`, and what is in `dist`, `build`, `target` or `coverage`.
 
 **Commits of yours that you haven't pushed** are part of what a task starts from, so they are
 pushed along with its branch.

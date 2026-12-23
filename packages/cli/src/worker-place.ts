@@ -8,6 +8,7 @@ import {
   exposed,
   forgetHalfDone,
   ignoredIn,
+  isBuilt,
   isCache,
   isWithin,
   some,
@@ -30,7 +31,7 @@ export interface Place {
    * inside the person's. */
   ceiling?: string;
   /** What git ignored here before the run: the person's, so never to be added. */
-  theirs: readonly string[];
+  theirs: ReadonlySet<string>;
   /** Files that are not in the result, as git ignores them or did so before. */
   leftOut(): Promise<string[]>;
   /** What was put somewhere else in the repository meanwhile, if anything. */
@@ -57,18 +58,20 @@ export type Opened = Place | { problem: string };
 const TAIL_CHARS = 2000;
 export const tail = (s: string): string => s.slice(-TAIL_CHARS).trim();
 
+const NOBODYS: ReadonlySet<string> = new Set();
+
 /** Also true when `git status` itself fails: a tree we cannot read is not safe to run in.
  * `theirs` doesn't count. */
 export async function isDirty(
   exec: Exec,
   cwd: string,
-  theirs: readonly string[] = [],
+  theirs: ReadonlySet<string> = NOBODYS,
 ): Promise<boolean> {
   // Said out loud: git can be set to keep quiet about new files.
   const args = ["status", "--porcelain", "--untracked-files=normal"];
   const status = await exec("git", args, { cwd });
   if (status.code !== 0) return true;
-  if (status.out.trim() === "" || theirs.length === 0) return status.out.trim() !== "";
+  if (status.out.trim() === "" || theirs.size === 0) return status.out.trim() !== "";
   const each = ["status", "--porcelain", "--untracked-files=all", "--no-renames", "-z"];
   const all = await exec("git", each, { cwd, quiet: true });
   const left = all.out.split("\0").filter((entry) => entry && !isTheirs(entry, theirs));
@@ -76,7 +79,7 @@ export async function isDirty(
 }
 
 /** An entry of `git status`: a file of theirs that git doesn't have. */
-const isTheirs = (entry: string, theirs: readonly string[]): boolean =>
+const isTheirs = (entry: string, theirs: ReadonlySet<string>): boolean =>
   entry.startsWith("?? ") && isWithin(entry.slice(3), theirs);
 
 /**
@@ -94,15 +97,23 @@ async function dropNulFiles(exec: Exec, cwd: string): Promise<void> {
   }
 }
 
+/** Git compares each file with each of them, so with very many it would take forever. */
+const MAX_LEFT_OUT = 2_000;
+
 /** Stage everything but `theirs`. When this fails git has staged nothing at all, which isn't
  * the same as having had nothing to stage. */
 export async function addAll(
   exec: Exec,
   cwd: string,
-  theirs: readonly string[] = [],
+  theirs: ReadonlySet<string> = NOBODYS,
 ): ReturnType<Exec> {
   // Git won't hear of the ones that it ignores anyway.
-  const not = (await exposed(exec, cwd, theirs)).map((path) => `:(exclude,top,literal)${path}`);
+  const shown = await exposed(exec, cwd, theirs);
+  if (shown.length > MAX_LEFT_OUT) {
+    const out = `it changed what git ignores, and ${shown.length} files that are not its own would go along.`;
+    return { code: 1, out };
+  }
+  const not = shown.map((path) => `:(exclude,top,literal)${path}`);
   const add = async (): ReturnType<Exec> => {
     if (not.length === 0) return exec("git", ["add", "-A"], { cwd });
     // On stdin, as there may be more of them than fit on a command line.
@@ -120,6 +131,9 @@ export async function addAll(
   return /^warning: could not open directory/m.test(added.out) ? { ...added, code: 1 } : added;
 }
 
+/** Of what git ignores in a copy. */
+const isWorthKeeping = (path: string): boolean => !isCache(path) && !isBuilt(path);
+
 /** Repositories inside this one, of which git records no more than the commit they are at. */
 interface InnerRepositories {
   /** Made by the agent: .gitmodules doesn't say where to get them. */
@@ -134,6 +148,7 @@ export async function innerRepositories(
   exec: Exec,
   cwd: string,
   start: string,
+  isCopy = false,
 ): Promise<InnerRepositories> {
   const git = (...args: string[]) => exec("git", args, { cwd });
   const lines = (out: string): string[] => out.split(/\r?\n/).filter(Boolean);
@@ -156,7 +171,9 @@ export async function innerRepositories(
     const own = await exec("git", ["rev-list", "--count", "--all", "--not", "--remotes"], {
       cwd: inside,
     });
-    return own.out.trim() !== "0" || (await isDirty(exec, inside));
+    if (own.out.trim() !== "0" || (await isDirty(exec, inside))) return true;
+    // In a copy these are the agent's too.
+    return isCopy && [...(await ignoredIn(exec, inside))].some(isWorthKeeping);
   };
   const paths = [...new Set([...changed, ...listed])];
   const kept = await Promise.all(paths.map(isOnlyHere));
@@ -175,7 +192,7 @@ export async function putAside(
   exec: Exec,
   cwd: string,
   label: string,
-  theirs: readonly string[] = [],
+  theirs: ReadonlySet<string> = NOBODYS,
 ): Promise<{ clean: boolean; where?: string }> {
   if (!(await isDirty(exec, cwd, theirs))) return { clean: true };
   // First, because `git stash` skips a file that it can't read, and then deletes it.
@@ -378,10 +395,14 @@ export async function openHere(
       if (!(await isDirty(exec, cwd, theirs))) {
         return sentences(made, (await back()) ?? `This checkout is back on ${orig}.`)!;
       }
+      const shown = await exposed(exec, cwd, theirs);
       return sentences(
         made,
-        `Its unfinished changes are in this checkout, on branch ${branch}. ` +
-          `To go back: git add -A, git stash, then git checkout ${orig}`,
+        `Its unfinished changes are in this checkout, on branch ${branch}.`,
+        shown.length === 0
+          ? `To go back: git add -A, git stash, then git checkout ${orig}`
+          : `They change what git ignores, and now it sees files of yours: ${some(shown)}. So ` +
+              `don't add everything. Undo that change first, then: git checkout ${orig}`,
       )!;
     },
   };
@@ -442,30 +463,41 @@ export async function openApart(
   };
   /** A copy that is kept should not fill the disk with what can be made again. */
   const dropCaches = async (): Promise<void> => {
-    for (const name of (await ignoredIn(exec, path)).filter(isCache)) {
+    for (const name of await ignoredIn(exec, path)) {
+      if (!isCache(name)) continue;
       try {
-        // `resolve` takes off the slash at the end, with which a link would be followed.
-        rmSync(resolve(path, name), { recursive: true, force: true });
+        rmSync(join(path, name), { recursive: true, force: true });
       } catch {
         // in use: then it stays
       }
     }
   };
+  /** A branch with nothing on it is of no use to anybody. */
+  const dropEmptyBranch = async (): Promise<void> => {
+    const end = (await git("rev-parse", `refs/heads/${branch}`)).out.trim();
+    if (end === start) await git("branch", "-D", branch);
+  };
   /** Take the copy away, unless there is something in it that is nowhere else. */
   const tidy = async (): Promise<string | undefined> => {
     if (existsSync(path)) {
-      const { unknown, onlyHere } = await innerRepositories(exec, path, start);
-      const kept = [...new Set([...unknown, ...onlyHere, ...(await leftOut())])];
-      if (kept.length > 0) {
+      const { unknown, onlyHere } = await innerRepositories(exec, path, start, true);
+      const files = (await leftOut()).filter(isWorthKeeping);
+      const kept = [...new Set([...unknown, ...onlyHere, ...files])];
+      const isUnsaved = await isDirty(exec, path);
+      if (kept.length > 0 || isUnsaved) {
         await dropCaches();
-        return `Its working copy is kept, because of what is in ${some(kept)}: ${path}`;
+        // Or nobody could check out its branch, or delete it, as long as the copy is there.
+        if (!isUnsaved) {
+          await exec("git", ["checkout", "--detach"], { cwd: path });
+          await dropEmptyBranch();
+        }
+        return kept.length > 0
+          ? `Its working copy is kept, because of what is in ${some(kept)}: ${path}`
+          : `Its working copy still holds changes: ${path}`;
       }
-      if (await isDirty(exec, path)) return `Its working copy still holds changes: ${path}`;
     }
     if (!(await remove())) return `Its working copy could not be removed: ${path}`;
-    // A branch with nothing on it is of no use to anybody.
-    const end = (await git("rev-parse", `refs/heads/${branch}`)).out.trim();
-    if (end === start) await git("branch", "-D", branch);
+    await dropEmptyBranch();
     return undefined;
   };
 

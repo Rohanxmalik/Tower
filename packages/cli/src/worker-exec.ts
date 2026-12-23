@@ -18,7 +18,7 @@ export interface ExecOptions {
    * macOS that only works in the terminal's own group, so then only it can be stopped, and not
    * what it started. */
   terminal?: boolean;
-  /** Leave out what it says on stderr, for lists that a warning would get mixed up with. */
+  /** For lists: all of it, however long, and without the warnings on stderr. */
   quiet?: boolean;
 }
 
@@ -103,7 +103,8 @@ export const defaultExec: Exec = (cmd, args, opts) =>
       return resolve({ code: 1, out: String(err) });
     }
     const collect = (data: Buffer | string): void => {
-      out = (out + String(data)).slice(-MAX_OUTPUT);
+      out += String(data);
+      if (!opts.quiet) out = out.slice(-MAX_OUTPUT);
     };
     child.stdout?.setEncoding("utf8").on("data", collect);
     child.stderr?.setEncoding("utf8").on("data", opts.quiet ? () => {} : collect);

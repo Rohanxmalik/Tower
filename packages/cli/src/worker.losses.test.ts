@@ -4,6 +4,7 @@ import { rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { markOpen } from "./open-windows.js";
+import { isWithin } from "./worker-inspect.js";
 import { putAside } from "./worker-place.js";
 import { defaultExec, type Exec } from "./worker.js";
 import { git } from "./worker.test-helpers.js";
@@ -69,10 +70,12 @@ describe("files that git ignores", LONG, () => {
     await online();
     const id = task("make a report");
     await reaches(id, "done");
-    expect(resultOf(id)).toMatch(/not handed over.*out\//);
-    await vi.waitFor(() => expect(said()).toMatch(/copy is kept.*out\//), 5_000);
+    expect(resultOf(id)).toMatch(/not handed over.*out/);
+    await vi.waitFor(() => expect(said()).toMatch(/copy is kept.*out/), 5_000);
     expect(read(copy(), "out", "report.csv")).toBe("precious");
     expect(existsSync(join(copy(), "node_modules"))).toBe(false); // or the disk fills up
+    // The branch is free: it can be looked at, or deleted, in the person's own checkout.
+    expect(git(copy(), ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("HEAD");
   });
 
   it("that any tool makes again don't keep a copy", async () => {
@@ -149,6 +152,116 @@ describe("files that git ignores", LONG, () => {
     expect(read(dir, ".env")).toBe("SECRET=1");
     expect(headRef()).toBe(`refs/heads/${branchOf(id)}`);
     expect(ranIn[1]).toContain("worktrees");
+  });
+
+  it.each([
+    ["in the end", "node script.cjs", "done"],
+    ["and failed", "node fail.cjs", "failed"],
+  ])(
+    "don't make what is beside them the person's: the agent wrote there %s",
+    async (_, cmd, end) => {
+      ignore("__pycache__/", "settings.local.json", "dist/");
+      for (const [folder, name] of [
+        ["src/feature/__pycache__", "a.pyc"],
+        [".claude", "settings.local.json"],
+        ["packages/new/dist", "index.js"],
+      ] as const) {
+        mkdirSync(join(dir, folder), { recursive: true });
+        put(join(folder, name), "x");
+      }
+      const mine = ["src/feature/new.py", ".claude/notes.md", "packages/new/index.ts"];
+      const write = (cwd: string) => mine.forEach((name) => writeFileSync(join(cwd, name), "x"));
+      work({ exec: agent(write), cmdTemplate: cmd });
+      await online();
+      const id = task("write the feature");
+      await reaches(id, end);
+      await vi.waitFor(() => expect(headRef()).toBe("refs/heads/main"), 5_000);
+      expect(git(dir, ["status", "--porcelain"])).toBe(""); // or the next task has to wait
+      const where = end === "done" ? branchOf(id) : "stash@{0}";
+      expect(filesOn(where)).toEqual(expect.arrayContaining(mine));
+      if (end === "done") expect(resultOf(id)).not.toContain("not handed over");
+      expect(existsSync(join(dir, "packages", "new", "dist", "index.js"))).toBe(true);
+    },
+  );
+
+  it.each([
+    ["and it worked", "node script.cjs", "done"],
+    ["and it failed", "node fail.cjs", "failed"],
+  ])("in a folder of which the agent un-ignored a part stay too, %s", async (_, cmd, end) => {
+    ignore(".vscode/");
+    mkdirSync(join(dir, ".vscode"));
+    put(join(".vscode", "settings.json"), "SECRET=1");
+    const bare = remote();
+    const part = (cwd: string) =>
+      writeFileSync(join(cwd, ".gitignore"), ".tower/\n.vscode/*\n!.vscode/settings.json\n");
+    work({ push: true, exec: agent(part), cmdTemplate: cmd });
+    await online();
+    await reaches(task("share the settings"), end);
+    await vi.waitFor(() => expect(headRef()).toBe("refs/heads/main"), 5_000);
+    expect(read(dir, ".vscode", "settings.json")).toBe("SECRET=1");
+    expect(git(dir, ["log", "--all", "--name-only", "--format="])).not.toContain("settings.json");
+    expect(git(bare, ["log", "--all", "--name-only", "--format="])).not.toContain("settings.json");
+  });
+
+  it("by the ten thousand don't hold the worker up", () => {
+    const many = new Set(Array.from({ length: 60_000 }, (_, i) => `data/set/${i}.bin`));
+    const began = Date.now();
+    for (const path of many)
+      expect.soft(isWithin(`${path}x`, many) || !isWithin(path, many)).toBe(false);
+    expect(Date.now() - began).toBeLessThan(5_000);
+  });
+
+  it("and were built in a copy are named, but the copy goes", async () => {
+    ignore("dist/", "_/");
+    busy();
+    const build = (cwd: string) => {
+      for (const folder of ["dist", join(".husky", "_")]) {
+        mkdirSync(join(cwd, folder), { recursive: true });
+        writeFileSync(join(cwd, folder, "index.js"), "x");
+      }
+    };
+    work({ exec: agent(build) });
+    await online();
+    const id = task("fix login");
+    await reaches(id, "done");
+    expect(resultOf(id)).toMatch(/not handed over.*dist/);
+    expect(resultOf(id)).not.toContain("husky");
+    await vi.waitFor(() => expect(copies()).toEqual([]), 5_000);
+  });
+
+  it("inside a submodule of a copy keep it as well", async () => {
+    const bare = remote();
+    git(dir, ["remote", "remove", "origin"]);
+    const add = (cwd: string) => {
+      const from = bare.replace(/\\/g, "/");
+      git(cwd, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", from, "lib"]);
+      mkdirSync(join(cwd, "lib", ".tower"));
+      writeFileSync(join(cwd, "lib", ".tower", "report.csv"), "precious");
+    };
+    busy();
+    const { said } = work({ exec: agent(add) });
+    await online();
+    await reaches(task("use the library"), "done");
+    await vi.waitFor(() => expect(said()).toMatch(/copy is kept.*lib/), 5_000);
+    expect(read(copy(), "lib", ".tower", "report.csv")).toBe("precious");
+  });
+
+  it("are not in the advice for going back when the agent changed what is ignored", async () => {
+    ignore(".env");
+    put(".env", "SECRET=1");
+    let running = false;
+    const change = (cwd: string) => (unignore(cwd), (running = true));
+    const forever = `node -e "setInterval(() => {}, 1000)"`;
+    const worker = work({ exec: agent(change), cmdTemplate: forever });
+    await online();
+    task("fix login");
+    await vi.waitFor(() => expect(running).toBe(true), 10_000);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    worker.stop();
+    await worker.done;
+    expect(worker.said()).toMatch(/unfinished changes are in this checkout/);
+    expect(worker.said()).toMatch(/\.env.*don't add/s);
+    expect(worker.said()).not.toContain("git add -A");
   });
 
   it("a link to the person's modules in a copy that is kept leads to no loss", async () => {

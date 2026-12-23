@@ -1,5 +1,5 @@
 import { existsSync, lstatSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import type { Exec } from "./worker-exec.js";
 
 /**
@@ -14,40 +14,71 @@ async function paths(exec: Exec, cwd: string, args: string[]): Promise<string[]>
   return out.split("\0").filter(Boolean);
 }
 
-/** What git was told to ignore, from the top. Whole folders end in a slash. */
-export const ignoredIn = (exec: Exec, cwd: string): Promise<string[]> =>
-  paths(exec, cwd, [
+const topOf = async (exec: Exec, cwd: string): Promise<string> =>
+  (await exec("git", ["rev-parse", "--show-toplevel"], { cwd, quiet: true })).out.trim();
+
+/** Which of these git ignores. Folders without a slash at the end, or `logs/*` would count for
+ * `logs` as well. */
+async function ignoredOf(
+  exec: Exec,
+  cwd: string,
+  names: readonly string[],
+): Promise<ReadonlySet<string>> {
+  if (names.length === 0) return new Set();
+  const args = ["check-ignore", "-z", "--stdin"];
+  const at = { cwd: await topOf(exec, cwd), input: names.join("\0"), quiet: true };
+  const { code, out } = await exec("git", args, at);
+  // 1 is "none of them". Without an answer, nobody knows what is whose.
+  if (code > 1) throw new Error("git can't say which files it ignores");
+  return new Set(out.split("\0").filter(Boolean));
+}
+
+/** What git was told to ignore, from the top: files, and folders as a whole. */
+export async function ignoredIn(exec: Exec, cwd: string): Promise<ReadonlySet<string>> {
+  const listed = await paths(exec, cwd, [
     ...["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"],
     ...["--full-name", "-z", ":/"],
   ]);
-
-/** Made again by whatever made them, so of no use to anybody. */
-const CACHES = new Set([
-  ...["node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".turbo"],
-  ...[".next", ".eslintcache", ".DS_Store", "Thumbs.db"],
-]);
-export const isCache = (path: string): boolean =>
-  /\.(pyc|tsbuildinfo)$/.test(path) || CACHES.has(basename(path));
-
-/** Is it one of these, or inside one of these folders? */
-export const isWithin = (path: string, list: readonly string[]): boolean =>
-  list.some((one) => path === one || (one.endsWith("/") && path.startsWith(one)));
-
-const topOf = async (exec: Exec, cwd: string): Promise<string> =>
-  (await exec("git", ["rev-parse", "--show-toplevel"], { cwd, quiet: true })).out.trim();
+  // Among them are the folders around those, and what else is in there is not ignored at all.
+  return ignoredOf(
+    exec,
+    cwd,
+    listed.map((path) => path.replace(/\/$/, "")),
+  );
+}
 
 /** Those of `theirs` that git would take now, as the agent has changed what is ignored. */
 export async function exposed(
   exec: Exec,
   cwd: string,
-  theirs: readonly string[],
+  theirs: ReadonlySet<string>,
 ): Promise<string[]> {
-  if (theirs.length === 0) return [];
-  const input = theirs.join("\0");
-  const args = ["check-ignore", "-z", "--stdin"];
-  const still = await exec("git", args, { cwd: await topOf(exec, cwd), input, quiet: true });
-  const ignored = new Set(still.out.split("\0"));
-  return theirs.filter((path) => !ignored.has(path));
+  const still = await ignoredOf(exec, cwd, [...theirs]);
+  return [...theirs].filter((path) => !still.has(path));
+}
+
+const hasPart = (path: string, parts: ReadonlySet<string>): boolean =>
+  path.split("/").some((part) => parts.has(part));
+
+/** Made again by whatever made them, so of no use to anybody. */
+const CACHES = new Set([
+  ...["node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".turbo"],
+  ...[".next", ".venv", ".eslintcache", ".DS_Store", "Thumbs.db"],
+]);
+export const isCache = (path: string): boolean =>
+  /\.(pyc|tsbuildinfo)$|(^|\/)\.husky\/_(\/|$)/.test(path) || hasPart(path, CACHES);
+
+/** Built from what is in the commit. Worth a word, but not worth keeping a copy for. */
+const BUILT = new Set(["dist", "build", "target", "coverage"]);
+export const isBuilt = (path: string): boolean => hasPart(path, BUILT);
+
+/** Is it one of these, or inside one of these folders? */
+export function isWithin(path: string, list: ReadonlySet<string>): boolean {
+  if (list.has(path)) return true;
+  for (let end = path.lastIndexOf("/"); end > 0; end = path.lastIndexOf("/", end - 1)) {
+    if (list.has(path.slice(0, end))) return true;
+  }
+  return false;
 }
 
 /** The first few by name. */
@@ -134,7 +165,7 @@ export async function isPlain(exec: Exec, cwd: string): Promise<boolean> {
 export interface Watch {
   /** What git ignored in the person's checkout before the run. It is theirs, whatever the
    * agent has made of .gitignore since, so it is never added. */
-  theirs: readonly string[];
+  theirs: ReadonlySet<string>;
   /** Why nothing here may be touched, if that is so. */
   trouble(): Promise<string | undefined>;
   /** Files that are not in the result, as git ignores them or did so before. */
@@ -149,7 +180,7 @@ export async function watch(
   isCopy: boolean,
 ): Promise<Watch> {
   const gitDir = await gitDirOf(exec, cwd);
-  const theirs = isCopy ? [] : await ignoredIn(exec, cwd);
+  const theirs = isCopy ? new Set<string>() : await ignoredIn(exec, cwd);
 
   const look = async (): Promise<string | undefined> => {
     // Without a repository of its own, git goes looking for one further up. For a copy that is
@@ -169,7 +200,7 @@ export async function watch(
         `before you use git in ${cwd}`
       );
     }
-    if (theirs.length === 0) return undefined;
+    if (theirs.size === 0) return undefined;
     const added = ["--name-only", "--no-renames", "--diff-filter=A", "-z"];
     const names = [
       ...(await paths(exec, cwd, ["diff", "--cached", ...added, start])),
@@ -190,7 +221,7 @@ export async function watch(
     // Once, right after the run: later on it is us who changed things.
     trouble: () => (looked ??= look()),
     async leftOut() {
-      const ignored = (await ignoredIn(exec, cwd)).filter((path) => !isWithin(path, theirs));
+      const ignored = [...(await ignoredIn(exec, cwd))].filter((path) => !isWithin(path, theirs));
       const top = await topOf(exec, cwd);
       const shown = (await exposed(exec, cwd, theirs)).filter((path) =>
         existsSync(join(top, path)),

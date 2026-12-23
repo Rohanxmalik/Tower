@@ -90,6 +90,21 @@ describe.skipIf(!built)("the hooks, spawned against the built CLI", { timeout: 3
     expect(res.status).toBe(2);
   });
 
+  it("the edit hook honours TOWER_AGENT like the other hooks", async () => {
+    await aliceHoldsVerify();
+    // alice's own session: under TOWER_AGENT her claim is hers, not a stranger's.
+    const res = runHook(
+      "pretooluse-tower.mjs",
+      {
+        tool_name: "Edit",
+        tool_input: { file_path: join(dir, "auth.ts"), old_string: "return !!token;" },
+      },
+      "alice",
+    );
+    expect(res.stderr).not.toContain("Tower:");
+    expect(res.status).toBe(0);
+  });
+
   it("PostToolUse on a Read hands the agent the warning as additionalContext, exit 0", async () => {
     await aliceHoldsVerify();
     const res = runHook("posttooluse-tower.mjs", {

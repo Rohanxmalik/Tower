@@ -15,6 +15,7 @@ Thumbs.db
 .tower/tower.db
 .tower/*.db
 .tower/claim-id
+.tower/windows/
 
 # Local secrets / machine-specific config — never commit
 .env

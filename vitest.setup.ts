@@ -9,6 +9,8 @@
  *
  * Tests must never depend on, or reach, the machine's ambient configuration.
  */
-const AMBIENT = ["TOWER_URL", "TOWER_TOKEN", "TOWER_AGENT"] as const;
+// Every one of Tower's own settings, so that a new one can't be forgotten here, and what
+// Claude Code sets, which would decide which window a test is.
+const AMBIENT = /^(TOWER_.*|CLAUDE_PID|CLAUDE_CODE_SESSION_ID)$/i;
 
-for (const key of AMBIENT) delete process.env[key];
+for (const key of Object.keys(process.env)) if (AMBIENT.test(key)) delete process.env[key];

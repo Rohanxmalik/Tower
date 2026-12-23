@@ -8,6 +8,25 @@ import {
 } from "./repo.js";
 
 describe("normalizeRepoUrl", () => {
+  it("leaves out login details, which some clone addresses carry", () => {
+    for (const url of [
+      "https://alice:ghp_secret@github.com/Acme/App.git",
+      "https://ghp_secret@github.com/acme/app",
+      "HTTPS://alice:p@ss@github.com/acme/app",
+      "ssh://alice@github.com/acme/app.git",
+    ]) {
+      expect(normalizeRepoUrl(url), url).toBe("github.com/acme/app");
+    }
+    expect(normalizeRepoUrl("me@home")).toBe("me@home"); // a folder's name
+    // As our own git hooks send it, who take the https:// off themselves.
+    const taken = ["bob@github.com", "alice:ghp_secret@github.com", "git@github.com"];
+    for (const bare of taken.map((host) => `${host}/acme/app`)) {
+      expect(normalizeRepoUrl(bare), bare).toBe("github.com/acme/app");
+    }
+    expect(normalizeRepoUrl("git@github.com:123/app.git")).toBe("github.com/123/app"); // no port
+    expect(normalizeRepoUrl("me@host:acme/app")).toBe("me@host:acme/app"); // ssh's own way
+  });
+
   it("collapses every spelling of one remote to a single id", () => {
     // T3 — the field failure: one team split into isolated groups by URL spelling.
     const expected = "github.com/acme/app";

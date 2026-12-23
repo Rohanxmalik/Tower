@@ -3,9 +3,9 @@
 //
 // Runs `tower nudge` each time you send a prompt and, if a teammate delegated you a task
 // or sent a message, prints "🗼 Tower: N tasks waiting" — which Claude Code adds to the
-// agent's context. This closes the no-push gap for the INTERACTIVE agent in VS Code: MCP
-// can't wake an idle session, but the nudge surfaces waiting work on your next prompt so
-// the agent can fetch_messages / list_tasks and pick it up.
+// agent's context. For windows that Tower can't wake, such as the chat panel in VS Code:
+// the agent learns of waiting work on your next prompt, and can fetch_messages /
+// list_tasks and pick it up. A terminal opened with `tower start` is woken by itself.
 //
 // Wire it up in .claude/settings.json:
 //   "hooks": { "UserPromptSubmit": [{ "hooks": [
@@ -20,7 +20,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { finish } from "./_tower-lib.mjs";
+import { finish, loadCommands } from "./_tower-lib.mjs";
 
 function readStdin() {
   try {
@@ -43,7 +43,12 @@ try {
     throw new Error("the built CLI is missing — run `npm run build` in your Tower clone");
   }
 
-  const out = execFileSync(process.execPath, [localCli, "nudge"], {
+  // Ask for the address and window the other hooks use, or this checks the wrong inbox.
+  const { hookIdentity } = await loadCommands(here);
+  const { agentId, sessionId } = hookIdentity(cwd, input);
+  const who = ["--agent", agentId, ...(sessionId ? ["--session", sessionId] : [])];
+
+  const out = execFileSync(process.execPath, [localCli, "nudge", ...who], {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],

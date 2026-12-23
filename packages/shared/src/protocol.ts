@@ -9,7 +9,7 @@ import { z } from "zod";
 /** One version string for the whole release: the MCP server, the remote client and
  * `/health` all report this, and the worker warns when major.minor drifts from the
  * server it talks to. Bump together with packages/cli/package.json. */
-export const TOWER_VERSION = "0.12.1";
+export const TOWER_VERSION = "0.13.0";
 
 // ---------------------------------------------------------------------------
 // Core domain types
@@ -17,6 +17,22 @@ export const TOWER_VERSION = "0.12.1";
 
 export const SymbolKind = z.enum(["function", "class", "method", "type", "file"]);
 export type SymbolKind = z.infer<typeof SymbolKind>;
+
+/** How work can reach a session: `listening` is an editor session Tower can wake,
+ * `interactive` one it can't (it finds out on its next prompt), `worker` a `tower work`
+ * daemon. */
+export const SessionMode = z.enum(["listening", "interactive", "worker"]);
+export type SessionMode = z.infer<typeof SessionMode>;
+
+/** One `<person>/<runner>` address can be running several times at once; these tell the
+ * instances apart. Optional everywhere, because older clients send neither. */
+const actorFields = {
+  sessionId: z.string().min(1).optional(),
+  label: z.string().min(1).optional(),
+};
+
+/** Caps how much unfinished work an agent is handed at once. */
+const maxConcurrent = z.number().int().positive().optional();
 
 /** A reference to a code symbol an agent intends to touch. `symbol: ""` means the whole file. */
 export const SymbolRef = z.object({
@@ -72,6 +88,7 @@ export const Claim = z.object({
   createdAt: z.number().int(),
   expiresAt: z.number().int(),
   commitSha: z.string().optional(),
+  ...actorFields,
 });
 export type Claim = z.infer<typeof Claim>;
 
@@ -128,6 +145,11 @@ export type Task = z.infer<typeof Task>;
 export const MessageKind = z.enum(["message", "task", "task_update"]);
 export type MessageKind = z.infer<typeof MessageKind>;
 
+/** Who a message is from, as far as Tower knows: a person, an agent, Tower itself, or a
+ * sender this repo has never seen, who wakes nobody. */
+export const MessageOrigin = z.enum(["human", "agent", "system", "unknown"]);
+export type MessageOrigin = z.infer<typeof MessageOrigin>;
+
 /** An async agent-to-agent message (the "Slack" in Slack-for-agents). */
 export const Message = z.object({
   id: z.string(),
@@ -141,6 +163,13 @@ export const Message = z.object({
   replyTo: z.string().optional(),
   createdAt: z.number().int(),
   readAt: z.number().int().optional(),
+  /** The conversation this belongs to. */
+  threadId: z.string().optional(),
+  expectsReply: z.boolean().optional(),
+  /** Stored but not waking anyone — see `SendMessageOutput.heldReason`. */
+  held: z.boolean().optional(),
+  /** Left out for an ordinary agent. */
+  origin: MessageOrigin.optional(),
 });
 export type Message = z.infer<typeof Message>;
 
@@ -171,6 +200,7 @@ export const ClaimIntentInput = z.object({
   etaMinutes: z.number().int().positive().optional(),
   /** Claim anyway despite a hard conflict. Recorded, so the board shows who forced what. */
   force: z.boolean().optional(),
+  ...actorFields,
 });
 export type ClaimIntentInput = z.infer<typeof ClaimIntentInput>;
 
@@ -246,6 +276,7 @@ export const ProposeIntentInput = z.object({
   projectId: z.string().optional(),
   /** Plain English: "write a blog post about prompt injection". */
   purpose: z.string().min(1),
+  ...actorFields,
 });
 export type ProposeIntentInput = z.infer<typeof ProposeIntentInput>;
 
@@ -268,6 +299,7 @@ export const CheckCollisionInput = z.object({
   /** Declarations this work was written against — see `ClaimIntentInput.reads`. */
   reads: z.array(SymbolRef).optional(),
   agentId: z.string().optional(),
+  ...actorFields,
 });
 export type CheckCollisionInput = z.infer<typeof CheckCollisionInput>;
 
@@ -299,6 +331,7 @@ export const RecordReadsInput = z.object({
   /** So a read of work happening on another branch is warned as `soft`, not `hard`. */
   branch: z.string().optional(),
   reads: z.array(SymbolRef).default([]),
+  ...actorFields,
 });
 export type RecordReadsInput = z.infer<typeof RecordReadsInput>;
 
@@ -367,7 +400,7 @@ export const LogDecisionInput = z.object({
 });
 export type LogDecisionInput = z.infer<typeof LogDecisionInput>;
 
-export const LogDecisionOutput = z.object({ id: z.string() });
+export const LogDecisionOutput = z.object({ id: z.string(), warning: z.string().optional() });
 export type LogDecisionOutput = z.infer<typeof LogDecisionOutput>;
 
 export const GetDecisionsInput = z.object({
@@ -433,6 +466,16 @@ export const DelegatedTask = z.object({
   filesChanged: z.number().int().nonnegative().optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
+  /** Files the task is expected to touch. */
+  files: z.array(z.string()).optional(),
+  /** When an accepted task stops being the assignee's unless they are still alive. */
+  leaseUntil: z.number().int().optional(),
+  /** How many times it has been accepted. */
+  attempts: z.number().int().nonnegative().optional(),
+  /** Sent by somebody this repo doesn't know. A worker should leave it alone. */
+  unknownSender: z.boolean().optional(),
+  /** Waiting for a person to release it: see `SendMessageOutput.heldReason`. */
+  held: z.boolean().optional(),
 });
 export type DelegatedTask = z.infer<typeof DelegatedTask>;
 
@@ -443,10 +486,13 @@ export type TaskSize = z.infer<typeof TaskSize>;
 /** Create a delegated task directly (used by the board's mobile send box). */
 export const CreateTaskInput = z.object({
   repo: z.string().min(1),
+  repoId: z.string().optional(),
+  projectId: z.string().optional(),
   body: z.string().min(1),
   fromAgentId: z.string().min(1).default("board"),
   toAgentId: z.string().min(1).default("*"),
   size: TaskSize.optional(),
+  files: z.array(z.string()).optional(),
 });
 export type CreateTaskInput = z.infer<typeof CreateTaskInput>;
 
@@ -454,6 +500,8 @@ export type CreateTaskInput = z.infer<typeof CreateTaskInput>;
 export const RequestApprovalInput = z.object({
   taskId: z.string().min(1),
   agentId: z.string().min(1),
+  sessionId: actorFields.sessionId,
+  mode: SessionMode.optional(),
 });
 export type RequestApprovalInput = z.infer<typeof RequestApprovalInput>;
 
@@ -467,6 +515,9 @@ export type ResolveApprovalInput = z.infer<typeof ResolveApprovalInput>;
 export const AcceptTaskInput = z.object({
   taskId: z.string().min(1),
   agentId: z.string().min(1),
+  sessionId: actorFields.sessionId,
+  mode: SessionMode.optional(),
+  maxConcurrent,
 });
 export type AcceptTaskInput = z.infer<typeof AcceptTaskInput>;
 
@@ -477,14 +528,20 @@ export const AcceptFailure = z.enum([
   "already_accepted",
   "awaiting_approval",
   "rejected",
+  "not_addressed",
+  "held_for_session",
+  "at_capacity",
 ]);
 export type AcceptFailure = z.infer<typeof AcceptFailure>;
 
 export const AcceptTaskOutput = z.object({
   ok: z.boolean(),
   task: DelegatedTask.nullable(),
-  /** Present only when `ok` is false. */
-  reason: AcceptFailure.optional(),
+  /** Present only when `ok` is false. A newer server may name a failure this version has
+   * never heard of; losing the word is better than losing the whole reply. */
+  reason: AcceptFailure.optional().catch(undefined),
+  /** When it is worth trying again. */
+  retryAfterMs: z.number().int().nonnegative().optional(),
 });
 export type AcceptTaskOutput = z.infer<typeof AcceptTaskOutput>;
 
@@ -498,6 +555,7 @@ export const CompleteTaskInput = z.object({
   /** How many files the run changed (0 = no-op). Surfaced on the board so a task that
    * committed nothing doesn't read as a green success. */
   filesChanged: z.number().int().nonnegative().optional(),
+  sessionId: actorFields.sessionId,
 });
 export type CompleteTaskInput = z.infer<typeof CompleteTaskInput>;
 
@@ -560,16 +618,23 @@ export const HeartbeatWorkerInput = z.object({
   projectId: z.string().optional(),
   runner: z.string().default(""),
   status: WorkerStatus.default("ok"),
+  sessionId: actorFields.sessionId,
+  mode: SessionMode.optional(),
+  maxConcurrent,
+  /** The id this machine used before 0.13, so what was sent to it still arrives. */
+  legacyId: z.string().min(1).optional(),
+  /** A hash of the git email. Two different ones on one address mean two people share it. */
+  personKey: z.string().min(1).optional(),
+  /** The session named by `sessionId` is over: let go of what it holds. The only way a
+   * client on another machine can say so; a 0.12 server ignores it. */
+  ended: z.boolean().optional(),
 });
 export type HeartbeatWorkerInput = z.infer<typeof HeartbeatWorkerInput>;
 
-/** A browser push subscription (the board's "notify my phone" opt-in). HTTP-only —
- * not an MCP tool; validated at the /api/push-subscribe boundary. */
-export const PushSubscriptionInput = z.object({
-  endpoint: z.string().url(),
-  keys: z.object({ p256dh: z.string().min(1), auth: z.string().min(1) }),
+export const HeartbeatWorkerOutput = OkOutput.extend({
+  warning: z.string().optional(),
 });
-export type PushSubscriptionInput = z.infer<typeof PushSubscriptionInput>;
+export type HeartbeatWorkerOutput = z.infer<typeof HeartbeatWorkerOutput>;
 
 export const SendMessageInput = z.object({
   fromAgentId: z.string().min(1),
@@ -584,10 +649,25 @@ export const SendMessageInput = z.object({
   replyTo: z.string().optional(),
   /** Advisory size for kind:"task" — see TaskSize. */
   size: TaskSize.optional(),
+  sessionId: actorFields.sessionId,
+  /** The sender is waiting on an answer. */
+  expectsReply: z.boolean().optional(),
+  /** Files the message or task is about. */
+  files: z.array(z.string()).optional(),
 });
 export type SendMessageInput = z.infer<typeof SendMessageInput>;
 
-export const SendMessageOutput = z.object({ id: z.string() });
+/** Why a message was stored without waking its recipient. */
+export const HeldReason = z.enum(["limit", "repeating", "stopped"]);
+export type HeldReason = z.infer<typeof HeldReason>;
+
+export const SendMessageOutput = z.object({
+  id: z.string(),
+  threadId: z.string().optional(),
+  held: z.boolean().optional(),
+  heldReason: HeldReason.optional(),
+  warning: z.string().optional(),
+});
 export type SendMessageOutput = z.infer<typeof SendMessageOutput>;
 
 export const FetchMessagesInput = z.object({
@@ -599,6 +679,10 @@ export const FetchMessagesInput = z.object({
   projectId: z.string().optional(),
   /** Default true: only unread; fetching marks them read. */
   unreadOnly: z.boolean().default(true),
+  /** Leaves out what was meant for another window of the same agent. */
+  sessionId: actorFields.sessionId,
+  /** Only these. For a client that has shown them already and wants them marked as read. */
+  ids: z.array(z.string()).optional(),
 });
 export type FetchMessagesInput = z.infer<typeof FetchMessagesInput>;
 
@@ -614,6 +698,7 @@ export const PendingInput = z.object({
   repoId: z.string().optional(),
   /** Hand-set team override from `.tower/policy.yaml`; beats `repoId`. */
   projectId: z.string().optional(),
+  sessionId: actorFields.sessionId,
 });
 export type PendingInput = z.infer<typeof PendingInput>;
 
@@ -622,6 +707,56 @@ export const PendingOutput = z.object({
   openTasks: z.number().int().nonnegative(),
 });
 export type PendingOutput = z.infer<typeof PendingOutput>;
+
+// ---------------------------------------------------------------------------
+// The push stream (HTTP only, not an MCP tool): GET /api/stream
+// ---------------------------------------------------------------------------
+
+export const EventType = z.enum(["message", "task_offered", "task_update", "claim_freed"]);
+export type EventType = z.infer<typeof EventType>;
+
+/** Something that should wake an agent. */
+export const TowerEvent = z.object({
+  /** The same thing twice has the same key: after a reconnect it can arrive again. */
+  key: z.string(),
+  type: EventType,
+  from: z.string(),
+  to: z.string(),
+  repo: z.string(),
+  body: z.string(),
+  createdAt: z.number().int(),
+  /** Pass this as `replyTo` to answer. Absent on an offer. */
+  messageId: z.string().optional(),
+  taskId: z.string().optional(),
+  replyTo: z.string().optional(),
+  threadId: z.string().optional(),
+  expectsReply: z.boolean().optional(),
+  files: z.array(z.string()).optional(),
+  size: TaskSize.optional(),
+});
+export type TowerEvent = z.infer<typeof TowerEvent>;
+
+export const StreamQuery = z.object({
+  agent: z.string().min(1),
+  session: z.string().min(1).optional(),
+  repo: z.string().min(1),
+  repoId: z.string().optional(),
+  projectId: z.string().optional(),
+  /** Answer once with JSON instead of holding the connection open. */
+  poll: z.enum(["1"]).optional(),
+});
+export type StreamQuery = z.infer<typeof StreamQuery>;
+
+/** The `poll=1` answer. Send `id` back as `Last-Event-ID` to carry on from there. */
+export const StreamPage = z.object({
+  id: z.string(),
+  /** Everything that is waiting, because the server couldn't tell where you were. */
+  reset: z.boolean(),
+  events: z.array(TowerEvent),
+  /** There is more to fetch right now. */
+  more: z.boolean().optional(),
+});
+export type StreamPage = z.infer<typeof StreamPage>;
 
 /** Registry consumed by the MCP server to declare tools. */
 export const TOOL_SCHEMAS = {
@@ -642,7 +777,7 @@ export const TOOL_SCHEMAS = {
   list_tasks: { input: ListTasksInput, output: ListTasksOutput },
   request_approval: { input: RequestApprovalInput, output: OkOutput },
   resolve_approval: { input: ResolveApprovalInput, output: OkOutput },
-  heartbeat_worker: { input: HeartbeatWorkerInput, output: OkOutput },
+  heartbeat_worker: { input: HeartbeatWorkerInput, output: HeartbeatWorkerOutput },
   propose_intent: { input: ProposeIntentInput, output: ProposeIntentOutput },
   record_reads: { input: RecordReadsInput, output: RecordReadsOutput },
 } as const;

@@ -1,6 +1,6 @@
 {
   "name": "tower-mcp",
-  "version": "0.12.1",
+  "version": "0.13.0",
   "mcpName": "io.github.Rohanxmalik/tower",
   "description": "Multiplayer for AI coding agents — delegate tasks across machines, see every claim, task and reply on one shared board, and catch collisions before the first keystroke. Over MCP, model-agnostic (Claude Code, Cursor, Codex).",
   "type": "module",
@@ -44,7 +44,8 @@
     "prepublishOnly": "cd ../.. && npm run build"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.13.0",
+    "@modelcontextprotocol/sdk": "~1.31.0",
+    "eventsource-parser": "^3.1.1",
     "express": "^4.21.2",
     "tree-sitter-wasms": "^0.1.12",
     "web-push": "^3.6.7",

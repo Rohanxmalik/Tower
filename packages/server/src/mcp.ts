@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { TOOL_SCHEMAS, TOWER_VERSION } from "@tower/shared";
+import { TOOL_SCHEMAS, TOWER_VERSION, withoutLogin, type ToolName } from "@tower/shared";
 import type {
   Conflict,
   ClaimIntentInput,
@@ -24,6 +24,7 @@ import type {
   ResolveApprovalInput,
   HeartbeatWorkerInput,
 } from "@tower/shared";
+import { CHANNEL_INSTRUCTIONS } from "./channel-instructions.js";
 import { TowerService } from "./service.js";
 
 // One source of truth for the release version — see TOWER_VERSION in @tower/shared.
@@ -57,7 +58,7 @@ const TOOL_DESCRIPTIONS: Record<keyof typeof TOOL_SCHEMAS, string> = {
   propose_intent:
     "BEFORE you research or write anything: say in plain English what you plan to work on. Returns anyone already doing the same work, matched on meaning rather than file paths — so it catches a duplicate even when you would have picked a different filename. One call per task; it is the cheapest check Tower offers and the only one that fires before your tokens are spent.",
   send_message:
-    "Send an async message or task to another agent (toAgentId, or '*' to broadcast). Delivered on their next Tower contact. kind 'task' delegates work; reply with kind 'task_update' (replyTo=the task id) when done.",
+    "Send an async message or task to another agent (toAgentId, or '*' to broadcast). It wakes them if their window or worker is listening; otherwise they see it when they next use Tower. kind 'task' delegates work; reply with kind 'task_update' (replyTo=the task id) when done.",
   fetch_messages:
     "Read your inbox (marks messages read). Call whenever claim_intent reports unreadMessages > 0.",
   pending:
@@ -123,6 +124,48 @@ export function withIdentity(
   return Object.keys(patch).length ? { ...record, ...patch } : args;
 }
 
+/** For the server that runs next to an editor, one per window. */
+export interface EditorOptions {
+  /** Completes a call before it is made: the window's own name and session. With this the
+   * model needn't give a name, and is better off not making one up. */
+  prepare?: (tool: ToolName, args: unknown) => unknown;
+  /** The model has called a tool, whatever came of it. */
+  called?: (tool: ToolName, args: Record<string, unknown>) => void;
+  /** Be a Claude Code channel, so that Tower can wake the session. */
+  channel?: boolean;
+}
+
+function newServer({ channel }: EditorOptions = {}): McpServer {
+  if (!channel) return new McpServer(SERVER_INFO);
+  return new McpServer(SERVER_INFO, {
+    capabilities: { experimental: { "claude/channel": {} } },
+    instructions: CHANNEL_INSTRUCTIONS,
+  });
+}
+
+/** A tool's input as advertised to the model. */
+function inputFor(name: ToolName, { prepare }: EditorOptions = {}) {
+  const { input } = TOOL_SCHEMAS[name];
+  if (!prepare) return input;
+  const loose = input as unknown as { partial(mask: Record<string, true>): typeof input };
+  return loose.partial({ agentId: true, fromAgentId: true, author: true });
+}
+
+/** Run a tool for the model at the editor. */
+async function runFor<T>(
+  editor: EditorOptions,
+  name: ToolName,
+  args: unknown,
+  run: (args: unknown) => T | Promise<T>,
+): Promise<T> {
+  const complete = editor.prepare ? editor.prepare(name, args) : args;
+  try {
+    return await run(complete);
+  } finally {
+    editor.called?.(name, complete as Record<string, unknown>);
+  }
+}
+
 export type RemoteCall = (tool: string, args: Record<string, unknown>) => Promise<unknown>;
 
 /**
@@ -138,20 +181,25 @@ export type RemoteCall = (tool: string, args: Record<string, unknown>) => Promis
 export function buildProxyMcpServer(
   call: RemoteCall,
   identity: { repoId?: string; projectId?: string },
+  editor: EditorOptions = {},
 ): McpServer {
-  const server = new McpServer(SERVER_INFO);
+  const server = newServer(editor);
   for (const name of Object.keys(TOOL_SCHEMAS) as (keyof typeof TOOL_SCHEMAS)[]) {
-    const { input, output } = TOOL_SCHEMAS[name];
+    const { output } = TOOL_SCHEMAS[name];
+    const inputSchema = inputFor(name, editor);
     server.registerTool(
       name,
-      { description: TOOL_DESCRIPTIONS[name], inputSchema: input, outputSchema: output },
-      async (args: unknown): Promise<CallToolResult> => {
-        const result = await call(
-          name,
-          withIdentity(name, args, identity) as Record<string, unknown>,
+      { description: TOOL_DESCRIPTIONS[name], inputSchema, outputSchema: output },
+      async (given: unknown): Promise<CallToolResult> => {
+        const result = await runFor(editor, name, given, (args) =>
+          call(name, withIdentity(name, args, identity) as Record<string, unknown>),
         );
+        // A newer server may say more than the schema advertised to the editor allows,
+        // and the editor rejects the whole reply for it. Keep only what we know; a reply
+        // that won't parse at all goes through as it is, to fail the way it would have.
+        const known = output.safeParse(result);
         return {
-          structuredContent: result as Record<string, unknown>,
+          structuredContent: (known.success ? known.data : result) as Record<string, unknown>,
           content: [{ type: "text", text: summarize(name, result) }],
         };
       },
@@ -170,6 +218,7 @@ export function buildProxyMcpServer(
 function touchPresence(service: TowerService, args: unknown): void {
   if (typeof args !== "object" || args === null) return;
   const a = args as Record<string, unknown>;
+  if (a.ended) return; // a goodbye
   const agentId = typeof a.agentId === "string" ? a.agentId : (a.fromAgentId as string | undefined);
   const repo = typeof a.repo === "string" ? a.repo : undefined;
   if (typeof agentId !== "string" || !repo) return;
@@ -181,9 +230,31 @@ function touchPresence(service: TowerService, args: unknown): void {
   );
 }
 
+/** Older clients send a clone's address as it is, and that may hold a password or a token.
+ * The whole team sees what is stored. */
+function withoutRepoLogin(args: unknown): unknown {
+  const { repo } = (args ?? {}) as { repo?: unknown };
+  return typeof repo === "string" ? { ...(args as object), repo: withoutLogin(repo) } : args;
+}
+
+/** What the transport knows about whoever is calling. */
+export interface McpContext {
+  /** Why this caller may not make this call, or `undefined` when it may. */
+  refuse?: (tool: ToolName, args: unknown) => string | undefined;
+  /** Leaves out what this caller shouldn't see. */
+  redact?: (tool: ToolName, result: unknown) => unknown;
+  /** Cuts a reply down for a client that may be too old to take all of it. */
+  legacyOutput?: (tool: ToolName, result: unknown) => unknown;
+  /** On a server with a token per person: did the caller use their own? */
+  proven?: boolean | undefined;
+  /** Set when this server is the one next to an editor. */
+  editor?: EditorOptions;
+}
+
 /** Build an MCP server exposing Tower's 20 tools, delegating to the given service. */
-export function buildMcpServer(service: TowerService): McpServer {
-  const server = new McpServer(SERVER_INFO);
+export function buildMcpServer(service: TowerService, ctx: McpContext = {}): McpServer {
+  const { editor = {} } = ctx;
+  const server = newServer(editor);
 
   // Each handler receives args already validated by the SDK against the tool's
   // inputSchema, so the cast to the parsed input type is safe.
@@ -191,19 +262,19 @@ export function buildMcpServer(service: TowerService): McpServer {
     claim_intent: (a) => service.claimIntent(a as ClaimIntentInput),
     check_collision: (a) => service.checkCollision(a as CheckCollisionInput),
     heartbeat: (a) => service.heartbeat(a as HeartbeatInput),
-    complete_claim: (a) => service.completeClaim(a as CompleteClaimInput),
+    complete_claim: (a) => service.completeClaim(a as CompleteClaimInput, { proven: ctx.proven }),
     release_claim: (a) => service.releaseClaim(a as ReleaseClaimInput),
     list_claims: (a) => service.listClaims(a as ListClaimsInput),
-    log_decision: (a) => service.logDecision(a as LogDecisionInput),
+    log_decision: (a) => service.logDecision(a as LogDecisionInput, { proven: ctx.proven }),
     get_decisions: (a) => service.getDecisions(a as GetDecisionsInput),
     next_task: (a) => service.nextTask(a as NextTaskInput),
     propose_intent: (a) => service.proposeIntent(a as ProposeIntentInput),
     record_reads: (a) => service.recordReads(a as RecordReadsInput),
-    send_message: (a) => service.sendMessage(a as SendMessageInput),
+    send_message: (a) => service.sendMessage(a as SendMessageInput, { proven: ctx.proven }),
     fetch_messages: (a) => service.fetchMessages(a as FetchMessagesInput),
     pending: (a) => service.pending(a as PendingInput),
     accept_task: (a) => service.acceptTask(a as AcceptTaskInput),
-    complete_task: (a) => service.completeTask(a as CompleteTaskInput),
+    complete_task: (a) => service.completeTask(a as CompleteTaskInput, { proven: ctx.proven }),
     list_tasks: (a) => service.listTasks(a as ListTasksInput),
     request_approval: (a) => service.requestApproval(a as RequestApprovalInput),
     resolve_approval: (a) => service.resolveApproval(a as ResolveApprovalInput),
@@ -211,22 +282,30 @@ export function buildMcpServer(service: TowerService): McpServer {
   };
 
   for (const name of Object.keys(TOOL_SCHEMAS) as (keyof typeof TOOL_SCHEMAS)[]) {
-    const { input, output } = TOOL_SCHEMAS[name];
+    const { output } = TOOL_SCHEMAS[name];
+    const answer = (given: unknown): CallToolResult => {
+      const args = withoutRepoLogin(given);
+      const refused = ctx.refuse?.(name, args);
+      if (refused) return { isError: true, content: [{ type: "text", text: refused }] };
+      touchPresence(service, args);
+      const full = handlers[name](args);
+      const result = ctx.redact ? ctx.redact(name, full) : full;
+      // The words come before that cut, so a stripped one still says what happened.
+      const text = summarize(name, result);
+      const structured = ctx.legacyOutput ? ctx.legacyOutput(name, result) : result;
+      return {
+        structuredContent: structured as Record<string, unknown>,
+        content: [{ type: "text", text }],
+      };
+    };
     server.registerTool(
       name,
       {
         description: TOOL_DESCRIPTIONS[name],
-        inputSchema: input,
+        inputSchema: inputFor(name, editor),
         outputSchema: output,
       },
-      (args: unknown): CallToolResult => {
-        touchPresence(service, args);
-        const result = handlers[name](args);
-        return {
-          structuredContent: result as Record<string, unknown>,
-          content: [{ type: "text", text: summarize(name, result) }],
-        };
-      },
+      (args: unknown) => runFor(editor, name, args, answer),
     );
   }
 

@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { TOWER_VERSION } from "@tower/shared";
 import type { Writer } from "./commands.js";
 import { requireModernNode } from "./hush.js";
+import { checkoutRoot, findProgram, safeEnv } from "./programs.js";
 
 /**
  * `tower doctor` — setup diagnostics. Answers "why doesn't delegation work on this
@@ -39,14 +40,18 @@ export function shellSafeExec(
   return shell ? { file: [cmd, ...args].join(" "), args: [] } : { file: cmd, args };
 }
 
+/** Run in a checkout nobody may have looked at yet, so never a program it brought along. */
 export const realExec: CheckExec = (cmd, args, shell) =>
   new Promise((resolve) => {
-    const spawned = shellSafeExec(cmd, args, shell);
+    const root = checkoutRoot(process.cwd());
+    const { TOWER_TOKEN: _, ...env } = safeEnv(process.env, root);
+    const found = shell ? undefined : findProgram(cmd, process.env, root);
+    const spawned = shellSafeExec(found ?? cmd, args, shell);
     execFile(
       spawned.file,
       spawned.args,
       // shell:true lets the Windows .cmd shims (claude/codex/gh) spawn at all.
-      { ...(shell ? { shell: true } : {}), timeout: 15_000 },
+      { ...(shell ? { shell: true } : {}), env, timeout: 15_000 },
       (err, stdout, stderr) => {
         const code = err ? (typeof err.code === "number" ? err.code : 1) : 0;
         resolve({ code, out: `${stdout ?? ""}${stderr ?? ""}` });
@@ -85,7 +90,7 @@ export async function runChecks(
         },
   );
 
-  // git present + inside a repo + clean tree (the worker refuses dirty trees).
+  // git present + inside a repo + clean tree (the worker leaves a dirty one alone).
   const inTree = await deps.exec("git", ["rev-parse", "--is-inside-work-tree"]);
   if (inTree.code !== 0) {
     results.push({
@@ -101,7 +106,9 @@ export async function runChecks(
         ? {
             name: "worktree",
             level: "warn",
-            detail: "dirty — the worker refuses tasks until it's clean (commit or stash)",
+            detail:
+              "uncommitted changes — the worker leaves them alone, and works in a separate copy " +
+              "of the last commit",
           }
         : { name: "worktree", level: "ok", detail: "clean" },
     );

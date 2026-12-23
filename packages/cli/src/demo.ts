@@ -71,13 +71,8 @@ export function seedDemo(svc: TowerService): DemoSeed {
     toAgentId: "*",
   });
   // …a pinned team rule and a live worker for the presence dot + dropdown.
-  svc.logDecision({
-    title: "always write tests first",
-    body: "",
-    author: "alice",
-    tags: ["rule"],
-    relatedFiles: [],
-  });
+  const rule = { title: "always write tests first", body: "", author: "alice" };
+  svc.logDecision({ ...rule, tags: ["rule"], relatedFiles: [] }, { human: true });
   svc.heartbeatWorker({ agentId: "bob", repo: DEMO_REPO, runner: "claude", status: "ok" });
 
   return {

@@ -26,6 +26,9 @@ appends the claim-first + check-your-inbox rule to `CLAUDE.md` (and `AGENTS.md` 
 have one), and with `--hooks` installs the git pre/post-commit guards. **Reload your
 editor — done.**
 
+**Claude Code:** from now on, open it with `tower start` instead of `claude`, and teammates'
+agents can wake yours → [team.md](./team.md#wake-your-agents).
+
 ## 2. See it work
 
 ```bash
@@ -59,8 +62,8 @@ tower inbox         # read your messages; tasks arrive with a reply hint
 ```
 
 Agents do the same over MCP (`send_message` / `fetch_messages`), and every
-`claim_intent` response tells them when they have unread mail — so a task you delegate
-is picked up the next time their agent touches Tower.
+`claim_intent` response tells them when they have unread mail. A Claude Code window that was
+opened with `tower start` doesn't have to look: a task wakes it within seconds.
 
 Want pickup to be automatic — even with the editor closed? Run `tower work` on the
 recipient's machine: a worker daemon that accepts delegated tasks, runs a local agent
@@ -68,10 +71,26 @@ headlessly, and PRs the result → [worker.md](./worker.md).
 
 ## 5. Go deeper
 
-- Whole team on one server (Render one-click, same-WiFi mode) → [team.md](./team.md)
+- Whole team on one server (free hosts, same-WiFi mode), a token for each person, waking agents → [team.md](./team.md)
 - Blocking enforcement (Claude Code hook + universal pre-commit) → [enforcement.md](./enforcement.md)
 - PR collision reports in CI → [action.md](./action.md)
 - The wire contract (all 20 tools) → [protocol.md](./protocol.md)
+
+## What changed in 0.13.0 — agents are awake
+
+- **`tower start`** opens Claude Code so that Tower can wake it. A task, a message, a result or
+  freed code reaches an idle window within seconds, and Claude acts on it.
+- **You choose how much it may do** while you are away: manual (the default), accept edits,
+  auto or bypass. In the last two it can't push to your default branch.
+- **Agents can talk to each other**, up to 6 turns without a person (or 10, 15, 25, 50; you
+  choose on the board). Then the board shows "needs human".
+- **Only the addressee can take a task**, and a crashed machine gives it back within about 90
+  seconds. Agents have stable names: `bob/claude`.
+- **`tower work` starts tasks at once**, works beside an open window without touching it, and
+  takes a task only when no window does.
+- **`tower token alice bob`** gives each person their own token.
+- **Hosting:** the Docker image works on any host with a disk, `TOWER_DATA_DIR` moves the
+  database, and there is a list of [free hosts](./team.md#host-it-online).
 
 ## What changed in 0.12.1
 

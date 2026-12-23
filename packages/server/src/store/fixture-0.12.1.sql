@@ -1,0 +1,34 @@
+-- A Tower 0.12.1 database, written by the released 0.12.1 code and dumped as SQL.
+-- Frozen: the upgrade test must start from what is really on people's disks.
+CREATE TABLE claims ( id TEXT PRIMARY KEY, agentId TEXT NOT NULL, repo TEXT NOT NULL, branch TEXT NOT NULL, repoId TEXT, repoKey TEXT, files TEXT NOT NULL, symbols TEXT NOT NULL, purpose TEXT NOT NULL, status TEXT NOT NULL, etaMinutes INTEGER, createdAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL, commitSha TEXT, forced INTEGER , reads TEXT);
+CREATE TABLE conflicts ( id TEXT PRIMARY KEY, repoKey TEXT, kind TEXT NOT NULL, severity TEXT NOT NULL, forced INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL );
+CREATE TABLE decisions ( id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, author TEXT NOT NULL, tags TEXT NOT NULL, relatedFiles TEXT NOT NULL, createdAt INTEGER NOT NULL , repoKey TEXT, repo TEXT);
+CREATE TABLE kv ( k TEXT PRIMARY KEY, v TEXT NOT NULL );
+CREATE TABLE message_reads ( messageId TEXT NOT NULL, agentId TEXT NOT NULL, readAt INTEGER NOT NULL, PRIMARY KEY (messageId, agentId) );
+CREATE TABLE messages ( id TEXT PRIMARY KEY, repo TEXT NOT NULL, fromAgentId TEXT NOT NULL, toAgentId TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, replyTo TEXT, createdAt INTEGER NOT NULL, readAt INTEGER , repoKey TEXT);
+CREATE TABLE push_subs ( endpoint TEXT PRIMARY KEY, sub TEXT NOT NULL, createdAt INTEGER NOT NULL );
+CREATE TABLE reads ( id TEXT PRIMARY KEY, agentId TEXT NOT NULL, repoKey TEXT, file TEXT NOT NULL, symbol TEXT NOT NULL, sig TEXT, sigText TEXT, createdAt INTEGER NOT NULL );
+CREATE TABLE tasks ( id TEXT PRIMARY KEY, repo TEXT NOT NULL, fromAgentId TEXT NOT NULL, toAgentId TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, assigneeAgentId TEXT, approval TEXT, size TEXT, commitSha TEXT, prUrl TEXT, result TEXT, filesChanged INTEGER, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL , repoKey TEXT);
+CREATE TABLE waiters ( agentId TEXT NOT NULL, claimId TEXT NOT NULL, repo TEXT NOT NULL, repoKey TEXT, createdAt INTEGER NOT NULL, PRIMARY KEY (agentId, claimId) );
+CREATE TABLE workers ( agentId TEXT NOT NULL, repo TEXT NOT NULL, runner TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ok', lastSeen INTEGER NOT NULL, repoKey TEXT, PRIMARY KEY (agentId, repo) );
+CREATE INDEX idx_claims_scope ON claims (repoKey, status);
+CREATE INDEX idx_conflicts_scope ON conflicts (repoKey, createdAt);
+CREATE INDEX idx_messages_inbox ON messages (toAgentId, readAt);
+CREATE INDEX idx_reads_agent ON reads (agentId, repoKey);
+CREATE INDEX idx_tasks_status ON tasks (status, toAgentId);
+INSERT INTO claims (id, agentId, repo, branch, repoId, repoKey, files, symbols, purpose, status, etaMinutes, createdAt, expiresAt, commitSha, forced, reads) VALUES ('cdc7b54d-04d5-4743-8cd3-8f1bfedfbd68', 'alice', 'github.com/acme/app', 'main', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '["src/auth.ts"]', '[]', 'rate limits', 'active', NULL, 1760000004000, 1760000904000, NULL, NULL, NULL);
+INSERT INTO conflicts (id, repoKey, kind, severity, forced, createdAt) VALUES ('d60738a3-843f-4e29-8815-500e91cca646', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'write_write', 'hard', 0, 1797933767733);
+INSERT INTO decisions (id, title, body, author, tags, relatedFiles, createdAt, repoKey, repo) VALUES ('5a41eb5a-4352-4868-ab6e-fc4494010a82', 'Rate limit everything', '', 'alice', '["rule"]', '[]', 1760000024000, NULL, NULL);
+INSERT INTO message_reads (messageId, agentId, readAt) VALUES ('53437795-f7cf-4ad1-9612-664bf8bd2c3c', 'carol', 1760000021000);
+INSERT INTO message_reads (messageId, agentId, readAt) VALUES ('5abcf91d-11e7-40d9-9c04-27aab34116d8', 'carol', 1760000021000);
+INSERT INTO messages (id, repo, fromAgentId, toAgentId, kind, body, replyTo, createdAt, readAt, repoKey) VALUES ('65d73c13-14d7-423e-9c67-af6324358fae', 'github.com/acme/app', 'alice', 'bob', 'task', 'open task', NULL, 1760000010000, NULL, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+INSERT INTO messages (id, repo, fromAgentId, toAgentId, kind, body, replyTo, createdAt, readAt, repoKey) VALUES ('79c011e6-d687-4c4a-9984-9f21b1340cc8', 'github.com/acme/app', 'alice', 'bob', 'task', 'accepted task', NULL, 1760000012000, NULL, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+INSERT INTO messages (id, repo, fromAgentId, toAgentId, kind, body, replyTo, createdAt, readAt, repoKey) VALUES ('53437795-f7cf-4ad1-9612-664bf8bd2c3c', 'github.com/acme/app', 'alice', '*', 'task', 'finished task', NULL, 1760000014000, NULL, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+INSERT INTO messages (id, repo, fromAgentId, toAgentId, kind, body, replyTo, createdAt, readAt, repoKey) VALUES ('80deea39-113e-456f-a0b6-a99aa543619a', 'github.com/acme/app', 'bob', 'alice', 'task_update', '[done] ok', '53437795-f7cf-4ad1-9612-664bf8bd2c3c', 1760000019000, NULL, 'github.com/acme/app');
+INSERT INTO messages (id, repo, fromAgentId, toAgentId, kind, body, replyTo, createdAt, readAt, repoKey) VALUES ('5abcf91d-11e7-40d9-9c04-27aab34116d8', 'github.com/acme/app', 'alice', '*', 'message', 'hello all', NULL, 1760000020000, NULL, 'github.com/acme/app');
+INSERT INTO reads (id, agentId, repoKey, file, symbol, sig, sigText, createdAt) VALUES ('63c26cb4-990f-4eba-862f-3f8456a5b323', 'bob', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'src/auth.ts', 'verify', 'c1:one', 'verify(token: string)', 1797933767738);
+INSERT INTO tasks (id, repo, fromAgentId, toAgentId, body, status, assigneeAgentId, approval, size, commitSha, prUrl, result, filesChanged, createdAt, updatedAt, repoKey) VALUES ('65d73c13-14d7-423e-9c67-af6324358fae', 'github.com/acme/app', 'alice', 'bob', 'open task', 'open', NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1760000011000, 1760000011000, 'github.com/acme/app');
+INSERT INTO tasks (id, repo, fromAgentId, toAgentId, body, status, assigneeAgentId, approval, size, commitSha, prUrl, result, filesChanged, createdAt, updatedAt, repoKey) VALUES ('79c011e6-d687-4c4a-9984-9f21b1340cc8', 'github.com/acme/app', 'alice', 'bob', 'accepted task', 'accepted', 'bob', NULL, NULL, NULL, NULL, NULL, NULL, 1760000013000, 1760000016000, 'github.com/acme/app');
+INSERT INTO tasks (id, repo, fromAgentId, toAgentId, body, status, assigneeAgentId, approval, size, commitSha, prUrl, result, filesChanged, createdAt, updatedAt, repoKey) VALUES ('53437795-f7cf-4ad1-9612-664bf8bd2c3c', 'github.com/acme/app', 'alice', '*', 'finished task', 'done', 'bob', NULL, NULL, NULL, NULL, 'ok', NULL, 1760000015000, 1760000018000, 'github.com/acme/app');
+INSERT INTO waiters (agentId, claimId, repo, repoKey, createdAt) VALUES ('claude-1111aaaa', 'cdc7b54d-04d5-4743-8cd3-8f1bfedfbd68', 'github.com/acme/app', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1760000007000);
+INSERT INTO workers (agentId, repo, runner, status, lastSeen, repoKey) VALUES ('bob', 'github.com/acme/app', 'claude', 'ok', 1760000022000, 'github.com/acme/app');

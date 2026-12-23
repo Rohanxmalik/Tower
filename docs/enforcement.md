@@ -86,12 +86,18 @@ session, and it prints that coordination was not enforced so you can tell the di
 | Hook               | Job                                                                                          |
 | ------------------ | -------------------------------------------------------------------------------------------- |
 | `SessionStart`     | registers the session, so the board shows you without waiting for a heartbeat                |
-| `UserPromptSubmit` | prints "N tasks waiting" only when a teammate actually delegated something                   |
+| `UserPromptSubmit` | prints "N tasks waiting" on your next prompt, for windows Tower can't wake by itself         |
 | `PostToolUse`      | refreshes presence; on `Read`, records what you read and warns you if someone is changing it |
 | `SessionEnd`       | releases your claims, so a closed editor stops blocking teammates                            |
 
 Silence is what makes this affordable: a hook that exits without printing adds **zero
 tokens**, so per-edit checking is free across a whole session.
+
+**Who the hooks act as.** Since 0.13 they use the same name as the MCP server beside your
+editor, `<person>/claude`, and the same window id. So a claim made by a hook and one made by
+Claude itself belong together, and two of your windows still block each other. (Before, a hook
+called itself `claude-<8 characters>`, and tasks sent to you by name never matched it.)
+`TOWER_AGENT` still overrides the name.
 
 ### Enable it
 
@@ -129,6 +135,24 @@ own hooks are never changed, and running it twice changes nothing the second tim
   },
 }
 ```
+
+## What an unattended agent may push
+
+The layers above are about two agents in the same code. This one is about an agent that works
+while nobody watches. In the modes `auto` and `bypass`, [`tower start`](./team.md#wake-your-agents)
+and [`tower work`](./worker.md) hand Claude Code a settings file from `~/.tower/claude/` with
+rules that refuse:
+
+- pushes to `main`, `master` and the repository's default branch, and pushes that don't name a
+  branch;
+- force pushes, `--all` and `--mirror`;
+- merging pull requests.
+
+Claude is told to name its own branch and to leave the rest to a person. If your default branch
+has another name than `main`, let git know it: `git remote set-head origin --auto`.
+
+The rules compare the text of a command, so an unusual way to write it can slip through. Turn
+on branch protection where your repository is hosted: that is the lock, this is the net.
 
 ## Scope & limits (honest)
 

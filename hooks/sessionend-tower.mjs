@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Tower SessionEnd hook for Claude Code.
 //
-// Releases every claim this session holds when the editor closes.
+// Releases what this window holds — claims, reads and tasks — when its session ends.
 //
 // Without it, a closed session keeps blocking the files it was editing until its lease
 // lapses — up to the full TTL. That is the phantom-block half of TWR-11: a crashed or
@@ -17,7 +17,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
-import { agentIdFor, finish, loadCommands } from "./_tower-lib.mjs";
+import { finish, loadCommands } from "./_tower-lib.mjs";
 
 function readStdin() {
   try {
@@ -31,8 +31,12 @@ const input = readStdin();
 const cwd = input.cwd ?? process.cwd();
 
 try {
-  const { cmdRelease } = await loadCommands(dirname(fileURLToPath(import.meta.url)));
-  await cmdRelease(cwd, agentIdFor(input), () => {});
+  const here = dirname(fileURLToPath(import.meta.url));
+  const { closeWindow, cmdRelease, hookIdentity } = await loadCommands(here);
+  const { agentId, sessionId } = hookIdentity(cwd, input);
+  // /clear and /resume keep the window and its MCP server, so the window keeps its id.
+  closeWindow(cwd, input.reason);
+  await cmdRelease(cwd, agentId, () => {}, sessionId);
 } catch (err) {
   process.stderr.write(
     `Tower: claims NOT released — ${err?.message || err}\n` +

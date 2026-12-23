@@ -20,6 +20,7 @@ export default defineConfig({
   // web-tree-sitter / tree-sitter-wasms MUST be external: they load .wasm from node_modules.
   external: [
     "@modelcontextprotocol/sdk",
+    "eventsource-parser",
     "express",
     "web-tree-sitter",
     "tree-sitter-wasms",

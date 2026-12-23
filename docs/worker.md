@@ -9,14 +9,15 @@ whoever delegated — all with _your_ machine, _your_ tokens, _your_ git identit
 
 1. **alice** (or her agent) delegates: `tower send --to bob --task --body "add rate
 limiting to /login"` — or her agent calls `send_message` with `kind: "task"`.
-2. **bob's machine wakes up.** His `tower work` daemon has been polling for open tasks;
-   it sees this one, accepts it (the task flips `open → accepted` so nobody else grabs
-   it), and launches a local agent headlessly with the task body as the prompt.
+2. **bob's machine wakes up.** Tower tells his `tower work` at once; it accepts the task (the
+   task flips `open → accepted`, so nobody else gets it) and launches a local agent
+   headlessly with the task body as the prompt.
 3. The agent does the work in bob's clone. The worker commits on a fresh branch
    (`tower/task-<id8>`), pushes, and opens a PR via `gh` (best-effort — no `gh`, no PR,
    still fine).
 4. The task completes (`accepted → done`, or `failed`), and alice's agent receives a
-   `task_update` with the commit sha and PR link on its next Tower contact. The whole
+   `task_update` with the commit sha and PR link: at once if her window was opened with
+   [`tower start`](./team.md#wake-your-agents), else on its next Tower contact. The whole
    exchange is visible on `/board` — the TASKS lane shows every task's status chip.
 
 Bob never opened his editor. His editor doesn't even need to be installed — just a repo
@@ -33,6 +34,10 @@ npx -y tower-mcp work --approve remote   # approve from the board — including 
 npx -y tower-mcp work --auto             # unattended: accept and run without prompting
 ```
 
+**With an editor window open as well?** Fine. The window gets each task first. The worker takes
+it when the window is busy or closed, or hasn't accepted it within 10 seconds. Each task
+runs once.
+
 By default the worker **asks you before running each task** — you see who sent it and
 what it says, and approve or skip. `--auto` removes the prompt for fully unattended
 operation; read the [Security](#security--read-this-before---auto) section first.
@@ -45,7 +50,8 @@ and **Reject** buttons. Open that URL on your phone, tap Approve, and the worker
 laptop accepts the task and runs it. Reject, and it never runs — rejection is enforced in
 the store (the task is marked `failed` and can never be accepted), so it holds even if
 another worker on the same inbox is running `--auto`. The delegator gets a `task_update`
-about the rejection instead of waiting forever.
+about the rejection instead of waiting forever. Tap **Approve** and the worker starts within a
+second or so.
 
 The board doubles as a **remote control**: its send box delegates a new task
 (`POST /api/task`), so you can queue work for your own agent from the couch and approve it
@@ -55,25 +61,35 @@ can open your board can drive your worker, so treat the token accordingly.
 > The flags below describe the shipped behavior at a high level; the exact, current CLI
 > surface is always `tower work --help` (it prints the full command list, including every
 > `work` flag: `--agent`, `--repo`, `--runner`, `--cmd`, `--interval` (seconds, default
-> 15), `--max-minutes` (per task, default 15), `--budget`, `--allow-from`,
-> `--permission-mode`, `--no-push`, `--no-pr`).
+> 15: how often to ask when Tower can't tell the worker by itself), `--max-minutes` (per
+> task, default 15), `--max-concurrent`, `--budget`, `--allow-from`, `--permission-mode`,
+> `--no-push`, `--no-pr`).
 
 ## The task lifecycle
 
 ```
                  accept_task            complete_task
-                 (first accept wins)    (success)
+                 (addressee only,       (success)
+                  once)
    open ────────────► accepted ────────────► done
-                          │
+     ▲                    │
+     └────────────────────┤ the machine crashed, slept or was closed
+       within ~90 s       │
                           │ complete_task (failure) / max-runtime kill
                           ▼
                         failed
 ```
 
 - A `kind: "task"` message **is** the task — same id, tracked as a `DelegatedTask`.
-- **First-accept-wins:** `accept_task` atomically flips `open → accepted` and records
-  the assignee. A task broadcast to `*` can be seen by every worker on the team, but
-  only one wins the accept — a broadcast task runs **exactly once**.
+- **Who may accept:** a task for `bob` can be accepted by bob's agents, one for `bob/codex` by
+  that one, and one for `*` by everyone. Anybody else gets `not_addressed`.
+- **Exactly once:** `accept_task` atomically flips `open → accepted` and records the assignee.
+  Everybody can see a task for `*`, but only one wins.
+- **A dead worker doesn't keep a task.** While it works, the worker reports every 20 seconds.
+  If it is silent for 90, the task is open again and the delegator is told. After three
+  failed attempts like that, the task is marked `failed` instead of going round for ever.
+- **No answer, no loss.** If the server is away when a task ends, the worker goes on trying
+  to report it until it is back.
 - On completion the server auto-sends a `task_update` back to the delegator with the
   result, commit sha, and PR URL, threaded to the original task.
 
@@ -84,7 +100,7 @@ The worker runs whatever local agent you point it at:
 | Runner   | Command it drives                         | Notes                              |
 | -------- | ----------------------------------------- | ---------------------------------- |
 | `claude` | `claude -p --permission-mode acceptEdits` | Claude Code headless mode          |
-| `codex`  | `codex exec --full-auto`                  | Codex CLI non-interactive mode     |
+| `codex`  | `codex exec --full-auto -`                | Codex CLI non-interactive mode     |
 | `cmd`    | your own command (`--cmd "..."`)          | Reads the task prompt on **stdin** |
 
 ### Letting a task run git, tests, or a build (`--permission-mode`)
@@ -96,17 +112,25 @@ to approve it. So by default a delegated task can write code but cannot `git pul
 "I couldn't push" — which is doubly confusing because the **worker** does the committing
 and pushing, not the runner.)
 
+| `--permission-mode`     | What a task may do                                               | Use it                                               |
+| ----------------------- | ---------------------------------------------------------------- | ---------------------------------------------------- |
+| `acceptEdits` (default) | edit files                                                       | anywhere                                             |
+| `auto`                  | nearly everything, with Claude's own safety check on each action | for unattended work                                  |
+| `bypass`                | anything (`--dangerously-skip-permissions`)                      | in a container or VM, or where you approve each task |
+
 ```bash
-tower work --approve remote --permission-mode bypass
+tower work --auto --permission-mode auto               # works while you sleep
+tower work --approve remote --permission-mode bypass   # you tap Approve for each
 ```
 
-`bypass` runs the runner with `--dangerously-skip-permissions`, so an approved task can
-run the commands it needs.
+In `auto` and `bypass`, Claude also gets rules that refuse pushes to `main`, `master` and your
+default branch, force pushes, and merging pull requests. They are a safety net, not a lock:
+protect your default branch on GitHub as well. Your own `ask` rules in Claude's settings
+apply here too, and with nobody to ask, they refuse.
 
-> ⚠️ **This lets an approved task run any command on that machine.** Only use it where a
-> human approves each task (`--approve remote`, or the default terminal confirmation), or
-> on a dedicated clone/VM. That trust boundary is the point of the flag — but it is a real
-> one. `acceptEdits` remains the default; any other value is rejected.
+> ⚠️ **With `bypass`, an approved task can run any command on that machine.** Only use it
+> where a human approves each task (`--approve remote`, or the default terminal
+> confirmation), or on a dedicated clone/VM.
 
 ### Did the task actually change anything?
 
@@ -124,19 +148,59 @@ defaults below exist.
 
 ## The git flow
 
-The worker never touches the branch you have checked out:
+The worker never commits to the branch you have checked out, and never touches work that
+isn't its own:
 
-1. **Preflight:** refuses to start unless the working tree is clean — your half-finished
-   work is never mixed into a task's commit.
+1. **Where it works.** Normally in this checkout. A task gets **a separate copy** of the last
+   commit, under `.tower/worktrees/`, if there are uncommitted changes here, an editor window is
+   open here, another worker is running here, or `--max-concurrent` is above 1. So it does if
+   the checkout isn't in its plain state: in the middle of a merge or rebase, still on the
+   branch of an earlier task, or with files marked `--assume-unchanged`. The worker says why.
+   (A copy has no `node_modules`, so a task that needs them has to install them; the agent and
+   the sender are told.)
 2. Creates a branch **`tower/task-<id8>`** (the first 8 chars of the task id) and runs
    the agent there.
 3. Commits the changes, **pushes** the branch, and tries `gh pr create` (best-effort:
    if `gh` isn't installed or authenticated, you still get the pushed branch).
 4. Calls `complete_task` with the commit sha and PR URL — the delegator's agent gets the
    `task_update`, and the board's TASKS lane flips the chip to `DONE`.
+5. Goes back to the branch you were on. If it can't, it says which branch you are on and why.
 
-If the run fails or exceeds the max runtime, the task is completed as `failed` with the
-error as the result — the delegator hears about failures too, not just successes.
+**When it can't finish:** what a failed task had changed goes into `git stash`, under the
+task's name, and the worker says so. If the run fails or exceeds the max runtime, the task is
+completed as `failed` with the error as the result: the delegator hears about failures too,
+not just successes.
+
+**When something unexpected happens in the checkout**, it leaves things alone and tells you:
+
+- **You opened a window there while a task was running**, even if you closed it again: it
+  commits nothing, resets nothing, and says which branch you are on and how to go back.
+- **The agent switched branches.** If it made its own, its work is moved to the task's branch.
+  If it committed to one that was there before, such as `main`, the task fails, nothing is
+  pushed, and you are told to look at that branch before you push it.
+- **Git can't take what the agent made**, for example because it created a git repository
+  inside yours, as some project generators do. The task fails instead of losing the work, and
+  you are told where it is.
+- **The agent put your ignored files in git**, such as `.env`. The task fails, nothing is
+  pushed, and the files stay where they are. If it only changed `.gitignore`, your files are
+  left out of the commit.
+- **The agent left a rebase half done, removed the repository it worked in, or made a link to a
+  folder elsewhere.** The task fails, and you are told what it did and where to look.
+- **The computer slept.** Tower will have given the task back after 90 seconds. The worker takes
+  it again before it pushes anything. If somebody else has it by then, the work stays on its
+  branch on this machine.
+
+**Files that git ignores are not handed over.** The agent is told so, and if it made some, the
+result names them. In this checkout they stay where they are. A separate copy that holds some is
+kept. Delete the folder when you no longer
+need it: the worker lists the ones that are left when it starts. What can be made again doesn't
+count: caches such as `node_modules`, what is in `dist`, `build` or `target`, and test reports.
+
+**Commits of yours that you haven't pushed** are part of what a task starts from, so they are
+pushed along with its branch.
+
+The worker can't notice an editor that doesn't use Tower. If you edit in the same folder with
+one while tasks run, give the worker [a clone of its own](#security--read-this-before---auto).
 
 ## When a task hits a conflict
 
@@ -162,7 +226,8 @@ happens next depends on the rule `tower setup` wrote into that clone:
 ## Keeping the worker alive
 
 `tower work` is a foreground process: close the terminal (or drop the SSH session) and
-the worker dies with it. A machine that should pick up tasks around the clock needs a
+the worker stops with it. The agent it is running is stopped too, and the task goes back to
+open at once. A machine that should pick up tasks around the clock needs a
 supervisor that restarts the worker on crash and starts it at boot.
 
 **One rule for every recipe below:** a supervised worker has no terminal to confirm on,
@@ -243,7 +308,8 @@ journalctl -u tower-worker -f          # tail the worker's log
 
 The kill switch still works under every supervisor: create `.tower/STOP` in the repo and
 the worker exits **cleanly**, so `Restart=on-failure` (and pm2/NSSM equivalents) won't
-resurrect it. Delete the file and restart the service to resume.
+resurrect it. Delete the file and restart the service to resume. A task that is running is
+finished first; to stop that as well, press Ctrl+C or stop the service.
 
 ## Capacity & budget
 
@@ -269,6 +335,8 @@ worker from burning a whole subscription overnight.
 **Size tags.** A task can carry an advisory size (`s` / `m` / `l`) so senders can signal
 weight — big tasks prefer workers with capacity. It's advisory only; nothing enforces it.
 
+**`--max-concurrent <n>`** runs that many tasks at once (default 1), each in its own copy.
+
 Why this matters: **delegating costs the sender approximately nothing** — the tokens are
 spent on the machine that runs the task. An out-of-tokens teammate can still push work to
 a machine with budget left: alice's rate-limited agent hands the actual work to bob's
@@ -280,14 +348,18 @@ treat `low` as a strong hint, not a guarantee.
 New in 0.7.0. On startup, a worker pointed at a team server (`TOWER_URL` set) compares
 its own version with the server's `/health` version and **warns** when the major.minor
 differs — e.g. a 0.7 worker against a 0.6 server. It never blocks: a drifted worker
-still polls and runs tasks. The warning is your cue to `npm i -g tower-mcp@latest` on
-the worker machine, or redeploy the server, whichever is behind. (`npx -y tower-mcp`
+still runs tasks. The warning is your cue to `npm i -g tower-mcp@latest` on
+the worker machine, or redeploy the server, whichever is behind. With a server older than
+0.13 the worker can't be told about new tasks, so it asks every `--interval` seconds, and a
+crashed worker's task stays accepted. (`npx -y tower-mcp`
 users get the latest automatically.)
 
 ## Team rules ride every task
 
-New in 0.7.0. Decisions tagged **`rule`** are prepended to every delegated task prompt —
-the runner sees your team's standing orders before it sees the task body.
+Decisions tagged **`rule`** are prepended to every delegated task prompt: the runner sees your
+team's standing orders before it sees the task body. A rule that an agent sets is for its own
+repository, and only counts if [the repository knows](./team.md#who-can-wake-you) that agent.
+One pinned on the board is for everyone on the server.
 
 Two ways to set them:
 
@@ -310,7 +382,7 @@ body itself, and visible to everyone on the board.
 
 ## Security — read this before `--auto`
 
-**Running a worker means teammates who hold the `TOWER_TOKEN` can execute code on your
+**Running a worker means teammates who hold a Tower token can execute code on your
 machine.** That is the feature — delegation _is_ remote code execution within your
 team's trust boundary. Treat the token accordingly: it's not just push access anymore,
 it's "run an agent on every machine with a worker".
@@ -319,19 +391,24 @@ Defaults that protect you:
 
 - **Confirm-per-task** unless you explicitly pass `--auto` — you review sender and body
   before anything runs.
-- **`--allow-from`** — an allowlist of sender agent ids; tasks from anyone else are
-  ignored. Use it even with confirm mode, and especially with `--auto`. Note: agent ids
-  are self-declared, so any token holder can send as an allow-listed name — this filters
-  accidents and noise, not malice. The token itself is the security boundary.
-- **Kill switch** — create a file at **`.tower/STOP`** in the worker's repo and the
-  daemon stops before its next task (delete the file to run again). Works from any
-  editor or SSH session while the worker is mid-run.
+- **Strangers are skipped.** A task from somebody this repository doesn't know
+  ([who is known](./team.md#who-can-wake-you)) isn't run. The worker says so, and leaves it
+  open.
+- **`--allow-from alice,carol/claude`** — only run tasks from these: `alice` stands for all of
+  her agents. This also lets in somebody the repository doesn't know, because you named
+  them. With one shared token, a name is only a claim, so this filters accidents, not malice;
+  with [a token for each person](./team.md#a-token-for-each-person) it is checked.
+- **Kill switch** — create a file at **`.tower/STOP`** in the worker's repo: the worker
+  finishes the task it is on, takes no other, and stops. (Delete the file to run again.)
+  Ctrl+C stops the running task too.
 - **Max runtime** — a runaway agent is killed (the whole process tree, including the
   Windows shell shims), and the task marked `failed`.
 - **Prompt on stdin** — task text never touches the runner's command line, so a task
   body can't shell-inject on your machine.
 - **Branch isolation** — the worker only ever commits to `tower/task-<id8>` branches,
-  never to the branch you're on, and refuses to run on a dirty tree.
+  never to the branch you're on, and never runs on top of your uncommitted changes.
+- **Nothing from the repository is run by accident** — `git`, `gh`, `claude` and `codex` are
+  taken from your PATH, never from the folder the task is in.
 
 Advice for unattended use:
 
@@ -339,10 +416,11 @@ Advice for unattended use:
   working copy.
 - **Review the PRs before merging** — the worker opens PRs precisely so a human gate
   stays in the loop; don't wire it to auto-merge.
-- **Rotate `TOWER_TOKEN` when someone leaves the team** — restart the server with a new
-  token. Old token = old teammate can still queue tasks for your workers.
+- **Give each person their own token** ([how](./team.md#a-token-for-each-person)), and take
+  theirs out when they leave. With only the shared `TOWER_TOKEN`, someone leaving means a new
+  token for everyone: until then they can still queue tasks for your workers.
 - **`/board#token=…` links carry the token.** One-tap auth is convenient, but pasting
   that link into a chat or email exposes the token to that channel's history — share it
   the way you'd share the token itself.
 
-More on the shared-token trust model: [SECURITY.md](../SECURITY.md).
+More on the trust model: [SECURITY.md](../SECURITY.md).

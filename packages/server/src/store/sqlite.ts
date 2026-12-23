@@ -7,24 +7,34 @@ import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 const nodeRequire = createRequire(import.meta.url);
 const { DatabaseSync } = nodeRequire("node:sqlite") as typeof import("node:sqlite");
 import type {
+  Actor,
   Claim,
   ClaimStatus,
   ConflictKind,
   Severity,
   Decision,
-  ApprovalState,
   DelegatedTask,
+  TowerEvent,
   ListClaimsInput,
   GetDecisionsInput,
   Message,
-  MessageKind,
   SymbolRef,
-  TaskStatus,
   Worker,
-  AcceptFailure,
 } from "@tower/shared";
 import { normalizeRepoUrl, resolveRepoKey } from "@tower/shared";
 import { releaseNotice, type ReleaseKind } from "../engine/notices.js";
+import { EventStore, type Audience, type Batch } from "./events.js";
+import { MessageStore } from "./messages.js";
+import { migrate } from "./migrations.js";
+import type { RepoScope } from "./scope.js";
+import { SessionStore } from "./sessions.js";
+import { OfferStore, type Window } from "./offers.js";
+import { ReminderStore } from "./reminders.js";
+import { ThreadStore } from "./threads.js";
+import { TaskStore, type AcceptResult, type TaskOutcome } from "./tasks.js";
+import { inTransaction, snapshot, transaction } from "./tx.js";
+
+export type { RepoScope } from "./scope.js";
 
 /** Default time-to-live for a claim before it auto-expires (ms). Refreshed by heartbeat. */
 export const DEFAULT_TTL_MS = 15 * 60 * 1000;
@@ -35,75 +45,11 @@ export const DEFAULT_PRUNE_MS = 7 * 24 * 60 * 60 * 1000;
 /** Minimum gap between opportunistic prunes triggered by `sweepExpired()` (ms). */
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 
-const DDL = `
-CREATE TABLE IF NOT EXISTS claims (
-  id TEXT PRIMARY KEY, agentId TEXT NOT NULL, repo TEXT NOT NULL, branch TEXT NOT NULL,
-  repoId TEXT, repoKey TEXT,
-  files TEXT NOT NULL, symbols TEXT NOT NULL, purpose TEXT NOT NULL, status TEXT NOT NULL,
-  etaMinutes INTEGER, createdAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL, commitSha TEXT,
-  forced INTEGER
-);
--- Claims are looked up by repoKey + status; branch is deliberately NOT in the key, so
--- agents on different branches still see each other (they still produce one merge).
-CREATE INDEX IF NOT EXISTS idx_claims_scope ON claims (repoKey, status);
--- Every collision Tower reports, as counts only. No file names, no symbol names, no
--- code — nothing that could leak a private repo's shape if this file were shared.
--- Exists because Tower detected collisions for four versions and forgot every one, so
--- "how often does this actually happen, and which kind" had no answer.
-CREATE TABLE IF NOT EXISTS conflicts (
-  id TEXT PRIMARY KEY, repoKey TEXT, kind TEXT NOT NULL, severity TEXT NOT NULL,
-  forced INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_conflicts_scope ON conflicts (repoKey, createdAt);
--- What an agent read, recorded by the PostToolUse hook as it reads. Consumed by the
--- next claim_intent from that agent, so a read set costs the agent no extra call and
--- no extra tokens — it never has to remember what it looked at.
-CREATE TABLE IF NOT EXISTS reads (
-  id TEXT PRIMARY KEY, agentId TEXT NOT NULL, repoKey TEXT, file TEXT NOT NULL,
-  symbol TEXT NOT NULL, sig TEXT, sigText TEXT, createdAt INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_reads_agent ON reads (agentId, repoKey);
--- Agents refused by a claim, told when it stops blocking them. Before 0.12.0 a refused
--- agent learned nothing until it retried, so "wait" meant "poll". Rows are transient:
--- deleted the moment the notice is sent. Keyed per (agent, claim) so a retry storm
--- still produces one message.
-CREATE TABLE IF NOT EXISTS waiters (
-  agentId TEXT NOT NULL, claimId TEXT NOT NULL, repo TEXT NOT NULL, repoKey TEXT,
-  createdAt INTEGER NOT NULL, PRIMARY KEY (agentId, claimId)
-);
-CREATE TABLE IF NOT EXISTS decisions (
-  id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, author TEXT NOT NULL,
-  tags TEXT NOT NULL, relatedFiles TEXT NOT NULL, createdAt INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS messages (
-  id TEXT PRIMARY KEY, repo TEXT NOT NULL, fromAgentId TEXT NOT NULL, toAgentId TEXT NOT NULL,
-  kind TEXT NOT NULL, body TEXT NOT NULL, replyTo TEXT, createdAt INTEGER NOT NULL,
-  readAt INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages (toAgentId, readAt);
-CREATE TABLE IF NOT EXISTS tasks (
-  id TEXT PRIMARY KEY, repo TEXT NOT NULL, fromAgentId TEXT NOT NULL, toAgentId TEXT NOT NULL,
-  body TEXT NOT NULL, status TEXT NOT NULL, assigneeAgentId TEXT, approval TEXT, size TEXT,
-  commitSha TEXT, prUrl TEXT,
-  result TEXT, filesChanged INTEGER, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status, toAgentId);
-CREATE TABLE IF NOT EXISTS message_reads (
-  messageId TEXT NOT NULL, agentId TEXT NOT NULL, readAt INTEGER NOT NULL,
-  PRIMARY KEY (messageId, agentId)
-);
-CREATE TABLE IF NOT EXISTS workers (
-  agentId TEXT NOT NULL, repo TEXT NOT NULL, runner TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'ok', lastSeen INTEGER NOT NULL,
-  PRIMARY KEY (agentId, repo)
-);
-CREATE TABLE IF NOT EXISTS push_subs (
-  endpoint TEXT PRIMARY KEY, sub TEXT NOT NULL, createdAt INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS kv (
-  k TEXT PRIMARY KEY, v TEXT NOT NULL
-);
-`;
+/** The newest rows already looked at for ones an older Tower wrote. */
+interface Adopted {
+  messages: number;
+  tasks: number;
+}
 
 export interface StoreOptions {
   /** File path, or ":memory:" (default) for an ephemeral DB. */
@@ -112,15 +58,8 @@ export interface StoreOptions {
   now?: () => number;
   /** Claim TTL in ms. */
   ttlMs?: number;
-}
-
-/** Identity every repo-scoped write carries, resolved through `resolveRepoKey`. */
-export interface RepoScope {
-  repo: string;
-  /** Root commit sha — identical across clones and forks. */
-  repoId?: string;
-  /** Hand-set team override from `.tower/policy.yaml`; beats `repoId`. */
-  projectId?: string;
+  /** How long a worker leaves a new task to the person's open session. */
+  sessionFirstMs?: number;
 }
 
 export interface NewClaim {
@@ -139,6 +78,9 @@ export interface NewClaim {
   projectId?: string;
   /** Registered despite a hard conflict, via `force`. */
   forced?: boolean;
+  /** Which window of the agent, and which helper inside it. */
+  sessionId?: string;
+  label?: string;
 }
 
 interface ClaimRow {
@@ -158,71 +100,8 @@ interface ClaimRow {
   expiresAt: number;
   commitSha: string | null;
   forced: number | null;
-}
-
-// NOTE: the legacy `messages.readAt` column still exists in the schema for
-// compatibility with old DB files, but read state now lives in `message_reads`
-// (per-agent), so the column is neither read nor written anymore.
-interface MessageRow {
-  id: string;
-  repo: string;
-  fromAgentId: string;
-  toAgentId: string;
-  kind: string;
-  body: string;
-  replyTo: string | null;
-  createdAt: number;
-}
-
-function rowToMessage(r: MessageRow): Message {
-  return {
-    id: r.id,
-    repo: r.repo,
-    fromAgentId: r.fromAgentId,
-    toAgentId: r.toAgentId,
-    kind: r.kind as MessageKind,
-    body: r.body,
-    ...(r.replyTo != null ? { replyTo: r.replyTo } : {}),
-    createdAt: r.createdAt,
-  };
-}
-
-interface TaskRow {
-  id: string;
-  repo: string;
-  fromAgentId: string;
-  toAgentId: string;
-  body: string;
-  status: string;
-  assigneeAgentId: string | null;
-  approval: string | null;
-  size: string | null;
-  commitSha: string | null;
-  prUrl: string | null;
-  result: string | null;
-  filesChanged: number | null;
-  createdAt: number;
-  updatedAt: number;
-}
-
-function rowToTask(r: TaskRow): DelegatedTask {
-  return {
-    id: r.id,
-    repo: r.repo,
-    fromAgentId: r.fromAgentId,
-    toAgentId: r.toAgentId,
-    body: r.body,
-    status: r.status as TaskStatus,
-    ...(r.assigneeAgentId != null ? { assigneeAgentId: r.assigneeAgentId } : {}),
-    ...(r.approval != null ? { approval: r.approval as ApprovalState } : {}),
-    ...(r.size != null ? { size: r.size as DelegatedTask["size"] } : {}),
-    ...(r.commitSha != null ? { commitSha: r.commitSha } : {}),
-    ...(r.prUrl != null ? { prUrl: r.prUrl } : {}),
-    ...(r.result != null ? { result: r.result } : {}),
-    ...(r.filesChanged != null ? { filesChanged: r.filesChanged } : {}),
-    createdAt: r.createdAt,
-    updatedAt: r.updatedAt,
-  };
+  sessionId: string | null;
+  label: string | null;
 }
 
 interface DecisionRow {
@@ -252,6 +131,8 @@ function rowToClaim(r: ClaimRow): Claim {
     createdAt: r.createdAt,
     expiresAt: r.expiresAt,
     ...(r.commitSha != null ? { commitSha: r.commitSha } : {}),
+    ...(r.sessionId != null ? { sessionId: r.sessionId } : {}),
+    ...(r.label != null ? { label: r.label } : {}),
   };
 }
 
@@ -272,8 +153,20 @@ function rowToDecision(r: DecisionRow): Decision {
  * `node:sqlite` so there is no native module to compile — `npx tower serve` just works.
  */
 export class TowerStore {
+  /** Who is running, and who belongs to each repo. */
+  readonly sessions: SessionStore;
+  readonly tasks: TaskStore;
+  /** What the push stream sends, in order. */
+  readonly events: EventStore;
+  readonly offers: OfferStore;
+  readonly reminders: ReminderStore;
+  readonly messages: MessageStore;
+  readonly threads: ThreadStore;
+  /** The store's clock, for what decides things by how long ago they happened. */
+  readonly now: () => number;
+  /** The newest rows {@link adoptForeign} has looked at. */
+  private adopted: Adopted;
   private readonly db: DatabaseSyncType;
-  private readonly now: () => number;
   private readonly ttlMs: number;
   /** Clock time of the last opportunistic prune run by sweepExpired(). */
   private lastPruneAt = 0;
@@ -282,64 +175,26 @@ export class TowerStore {
     this.db = new DatabaseSync(opts.path ?? ":memory:");
     this.now = opts.now ?? Date.now;
     this.ttlMs = opts.ttlMs ?? DEFAULT_TTL_MS;
-    this.db.exec(DDL);
-    this.migrate();
-  }
-
-  /** In-place upgrades for DB files created by older versions (CREATE TABLE IF NOT
-   * EXISTS never touches an existing table, so new columns must be ALTERed in). */
-  private migrate(): void {
-    const addColumn = (table: string, column: string, ddl: string): void => {
-      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as unknown as {
-        name: string;
-      }[];
-      if (cols.length > 0 && !cols.some((c) => c.name === column)) {
-        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
-      }
-    };
-    addColumn("tasks", "approval", "approval TEXT"); // 0.5.0 → 0.6.x
-    addColumn("tasks", "size", "size TEXT"); // 0.6.x → 0.7.0
-    addColumn("workers", "status", "status TEXT NOT NULL DEFAULT 'ok'"); // 0.6.x → 0.7.0
-    addColumn("tasks", "filesChanged", "filesChanged INTEGER"); // 0.7.1 → 0.8.0
-    // 0.8.0 → 0.9.0 — repository identity. repoKey is the partition claims are compared
-    // on; repoId is the fork-proof root commit when the caller supplied one.
-    addColumn("claims", "repoId", "repoId TEXT");
-    addColumn("claims", "repoKey", "repoKey TEXT");
-    addColumn("claims", "forced", "forced INTEGER");
-    // 0.9.0 partitioned claims but left messages, tasks, workers and decisions keyed
-    // on the raw repo string — so a fork split coordination in half even when claims
-    // matched. Every repo-scoped table now carries the same key. (0.10.0)
-    for (const table of ["messages", "tasks", "workers", "decisions"]) {
-      addColumn(table, "repoKey", "repoKey TEXT");
+    // The server, the CLI and the hooks share one file. Without this a second writer
+    // throws "database is locked" at once instead of waiting its turn.
+    this.db.exec("PRAGMA busy_timeout = 5000");
+    this.db.function("norm_repo", { deterministic: true }, (repo) =>
+      normalizeRepoUrl(String(repo)),
+    );
+    try {
+      migrate(this.db);
+    } catch (err) {
+      this.db.close(); // or Windows keeps the file locked for as long as this process lives
+      throw err;
     }
-    addColumn("decisions", "repo", "repo TEXT");
-    // 0.10.x → version-aware claims: what an agent read, and what it was written
-    // against, so a moved declaration can be reported to the reader.
-    addColumn("claims", "reads", "reads TEXT");
-    this.backfillRepoKeys();
-  }
-
-  /**
-   * Give rows written before their table had a repoKey one now, so history partitions
-   * alongside new writes instead of becoming invisible. Uses the same normalizer every
-   * other path uses. Decisions predate repo scoping entirely and may have no repo at
-   * all — those stay global, which is what they were.
-   */
-  private backfillRepoKeys(): void {
-    for (const table of ["claims", "messages", "tasks", "workers", "decisions"]) {
-      const hasRepo = (
-        this.db.prepare(`PRAGMA table_info(${table})`).all() as unknown as { name: string }[]
-      ).some((c) => c.name === "repo");
-      if (!hasRepo) continue;
-      const rows = this.db
-        .prepare(
-          `SELECT rowid AS rid, repo FROM ${table} WHERE repoKey IS NULL AND repo IS NOT NULL`,
-        )
-        .all() as unknown as { rid: number; repo: string }[];
-      if (rows.length === 0) continue;
-      const update = this.db.prepare(`UPDATE ${table} SET repoKey = ? WHERE rowid = ?`);
-      for (const row of rows) update.run(normalizeRepoUrl(row.repo), row.rid);
-    }
+    this.sessions = new SessionStore(this.db, this.now);
+    this.tasks = new TaskStore(this.db, this.now, opts.sessionFirstMs);
+    this.offers = new OfferStore(this.db, this.now);
+    this.reminders = new ReminderStore(this.db, this.now);
+    this.threads = new ThreadStore(this.db, this.now);
+    this.events = new EventStore(this.db, this.now);
+    this.messages = new MessageStore(this.db, this.now, this.events, (fn) => this.transaction(fn));
+    this.adopted = this.readAdopted() ?? this.saveAdopted(this.newestRows());
   }
 
   // -- claims ---------------------------------------------------------------
@@ -361,11 +216,13 @@ export class TowerStore {
       ...(input.etaMinutes != null ? { etaMinutes: input.etaMinutes } : {}),
       createdAt,
       expiresAt: createdAt + this.ttlMs,
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...(input.label ? { label: input.label } : {}),
     };
     this.db
       .prepare(
-        `INSERT INTO claims (id,agentId,repo,repoId,repoKey,branch,files,symbols,reads,purpose,status,etaMinutes,createdAt,expiresAt,commitSha,forced)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        `INSERT INTO claims (id,agentId,repo,repoId,repoKey,branch,files,symbols,reads,purpose,status,etaMinutes,createdAt,expiresAt,commitSha,forced,sessionId,label)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         claim.id,
@@ -384,6 +241,8 @@ export class TowerStore {
         claim.expiresAt,
         null,
         input.forced ? 1 : null,
+        input.sessionId ?? null,
+        input.label ?? null,
       );
     return claim;
   }
@@ -400,22 +259,40 @@ export class TowerStore {
    */
   sweepExpired(): number {
     const now = this.now();
-    // Collected before the update so their waiters can be told. Expiry is the release
-    // nobody calls anything for, which is exactly why it has to notify from here.
-    const expiring = (
-      this.db
-        .prepare(`SELECT id FROM claims WHERE status = 'active' AND expiresAt < ?`)
-        .all(now) as unknown as { id: string }[]
-    ).map((r) => r.id);
-    const res = this.db
-      .prepare(`UPDATE claims SET status = 'expired' WHERE status = 'active' AND expiresAt < ?`)
-      .run(now);
-    for (const id of expiring) this.notifyWaiters(id, "expired");
+    const expired = this.expiredClaims(now).length > 0 ? this.expireClaims(now) : 0;
     if (now - this.lastPruneAt >= PRUNE_INTERVAL_MS) {
       this.lastPruneAt = now;
       this.prune();
     }
-    return Number(res.changes);
+    return expired;
+  }
+
+  private expiredClaims(now: number): { id: string }[] {
+    return this.db
+      .prepare(`SELECT id FROM claims WHERE status = 'active' AND expiresAt < ?`)
+      .all(now) as unknown as { id: string }[];
+  }
+
+  /** Expiry is the release nobody calls anything for, which is exactly why it has to
+   * notify from here. Looks again inside the lock: another process may have done it. */
+  private expireClaims(now: number): number {
+    return this.transaction(() => {
+      const expiring = this.expiredClaims(now);
+      for (const { id } of expiring) this.endClaim(id, "expired");
+      return expiring.length;
+    });
+  }
+
+  /** End a claim and tell whoever was waiting for it: both, or neither. */
+  private endClaim(id: string, how: ReleaseKind, commitSha?: string): boolean {
+    return this.transaction(() => {
+      const res = this.db
+        .prepare(`UPDATE claims SET status = ?, commitSha = ? WHERE id = ? AND status = 'active'`)
+        .run(how, commitSha ?? null, id);
+      const changed = Number(res.changes) > 0;
+      if (changed) this.notifyWaiters(id, how, commitSha);
+      return changed;
+    });
   }
 
   /**
@@ -435,7 +312,10 @@ export class TowerStore {
     const claims = this.db
       .prepare(`DELETE FROM claims WHERE status != 'active' AND createdAt < ?`)
       .run(cutoff);
-    const messages = this.db.prepare(`DELETE FROM messages WHERE createdAt < ?`).run(cutoff);
+    // What is held waits for a person, however long they take, and then for its reader.
+    const messages = this.db
+      .prepare(`DELETE FROM messages WHERE COALESCE(releasedAt, createdAt) < ? AND heldAt IS NULL`)
+      .run(cutoff);
     this.db
       .prepare(`DELETE FROM message_reads WHERE messageId NOT IN (SELECT id FROM messages)`)
       .run();
@@ -445,6 +325,11 @@ export class TowerStore {
         `DELETE FROM waiters WHERE claimId NOT IN (SELECT id FROM claims WHERE status = 'active')`,
       )
       .run();
+    this.sessions.prune(cutoff);
+    this.db.prepare(`DELETE FROM reads WHERE createdAt < ?`).run(cutoff);
+    this.events.prune(cutoff);
+    this.offers.prune();
+    this.db.prepare(`DELETE FROM threads WHERE updatedAt < ? AND needsHuman IS NULL`).run(cutoff);
     // Finished tasks age out; open/accepted work is never dropped.
     this.db
       .prepare(`DELETE FROM tasks WHERE status IN ('done','failed') AND createdAt < ?`)
@@ -501,35 +386,36 @@ export class TowerStore {
   }
 
   completeClaim(id: string, commitSha?: string): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE claims SET status = 'completed', commitSha = ? WHERE id = ? AND status = 'active'`,
-      )
-      .run(commitSha ?? null, id);
-    const changed = Number(res.changes) > 0;
-    if (changed) this.notifyWaiters(id, "completed", commitSha);
-    return changed;
+    return this.endClaim(id, "completed", commitSha);
   }
 
   releaseClaim(id: string): boolean {
-    const res = this.db
-      .prepare(`UPDATE claims SET status = 'released' WHERE id = ? AND status = 'active'`)
-      .run(id);
-    const changed = Number(res.changes) > 0;
-    if (changed) this.notifyWaiters(id, "released");
-    return changed;
+    return this.endClaim(id, "released");
   }
 
   // -- waiters (refused agents, told when the blocker ends) -------------------
 
-  /** Register an agent refused by `claimId`. Idempotent per (agent, claim). */
-  /** Returns false when this agent was already waiting on this claim — a retry. */
-  addWaiter(input: { agentId: string; claimId: string; repo: string; repoKey?: string }): boolean {
+  /** Register an agent refused by `claimId`. Idempotent per (agent, session, claim).
+   * Returns false when this agent was already waiting on this claim — a retry. */
+  addWaiter(input: {
+    agentId: string;
+    sessionId?: string;
+    claimId: string;
+    repo: string;
+    repoKey?: string;
+  }): boolean {
     const { changes } = this.db
       .prepare(
-        `INSERT OR IGNORE INTO waiters (agentId, claimId, repo, repoKey, createdAt) VALUES (?,?,?,?,?)`,
+        `INSERT OR IGNORE INTO waiters (agentId, sessionId, claimId, repo, repoKey, createdAt) VALUES (?,?,?,?,?,?)`,
       )
-      .run(input.agentId, input.claimId, input.repo, input.repoKey ?? null, this.now());
+      .run(
+        input.agentId,
+        input.sessionId ?? "",
+        input.claimId,
+        input.repo,
+        input.repoKey ?? null,
+        this.now(),
+      );
     return Number(changes) > 0;
   }
 
@@ -549,8 +435,13 @@ export class TowerStore {
    */
   private notifyWaiters(claimId: string, how: ReleaseKind, commitSha?: string): void {
     const waiters = this.db
-      .prepare(`SELECT agentId, repo, repoKey FROM waiters WHERE claimId = ?`)
-      .all(claimId) as unknown as { agentId: string; repo: string; repoKey: string | null }[];
+      .prepare(`SELECT agentId, sessionId, repo, repoKey FROM waiters WHERE claimId = ?`)
+      .all(claimId) as unknown as {
+      agentId: string;
+      sessionId: string;
+      repo: string;
+      repoKey: string | null;
+    }[];
     if (waiters.length === 0) return;
     const claim = this.getClaim(claimId);
     this.db.prepare(`DELETE FROM waiters WHERE claimId = ?`).run(claimId);
@@ -560,9 +451,12 @@ export class TowerStore {
       this.sendMessage({
         fromAgentId: "tower",
         toAgentId: w.agentId,
+        ...(w.sessionId ? { toSessionId: w.sessionId } : {}),
         repo: w.repo,
         ...(w.repoKey ? { repoKey: w.repoKey } : {}),
         kind: "message",
+        eventType: "claim_freed",
+        origin: "system",
         body,
       });
     }
@@ -582,305 +476,178 @@ export class TowerStore {
     return rows.map(rowToClaim);
   }
 
-  // -- messages (agent inbox) -------------------------------------------------
+  // -- messages (agent inbox): kept in messages.ts ------------------------------
 
-  sendMessage(input: {
-    fromAgentId: string;
-    toAgentId: string;
-    repo: string;
-    repoId?: string;
-    projectId?: string;
-    /** Store-internal: file the message under this partition as-is. Not reachable from
-     * the wire — `SendMessageInput` has no such field and zod strips unknown keys. */
-    repoKey?: string;
-    kind: MessageKind;
-    body: string;
-    replyTo?: string;
-  }): Message {
-    const msg: Message = {
-      id: randomUUID(),
-      repo: input.repo,
-      fromAgentId: input.fromAgentId,
-      toAgentId: input.toAgentId,
-      kind: input.kind,
-      body: input.body,
-      ...(input.replyTo ? { replyTo: input.replyTo } : {}),
-      createdAt: this.now(),
-    };
-    this.db
-      .prepare(
-        `INSERT INTO messages (id,repo,repoKey,fromAgentId,toAgentId,kind,body,replyTo,createdAt)
-         VALUES (?,?,?,?,?,?,?,?,?)`,
-      )
-      .run(
-        msg.id,
-        msg.repo,
-        input.repoKey ?? resolveRepoKey(input.repoId, input.repo, input.projectId),
-        msg.fromAgentId,
-        msg.toAgentId,
-        msg.kind,
-        msg.body,
-        msg.replyTo ?? null,
-        msg.createdAt,
-      );
-    return msg;
+  sendMessage(input: Parameters<MessageStore["send"]>[0]): Message {
+    return this.messages.send(input);
   }
 
-  /**
-   * Unread messages addressed to the agent (directly or broadcast), excluding their own.
-   * Read state is per-agent (message_reads), so a broadcast stays unread for each
-   * teammate until they fetch it themselves.
-   */
-  unreadCount(agentId: string): number {
-    const row = this.db
-      .prepare(
-        `SELECT COUNT(*) AS n FROM messages m
-         WHERE m.fromAgentId != ? AND (m.toAgentId = ? OR m.toAgentId = '*')
-           AND NOT EXISTS (
-             SELECT 1 FROM message_reads r WHERE r.messageId = m.id AND r.agentId = ?
-           )`,
-      )
-      .get(agentId, agentId, agentId) as unknown as { n: number };
-    return Number(row.n);
+  unreadCount(agentId: string, scope?: RepoScope, sessionId?: string): number {
+    return this.messages.unreadCount(agentId, scope, sessionId);
   }
 
-  /**
-   * The agent's inbox. `unreadOnly` (default) also marks the fetched messages read —
-   * for this agent only, via a message_reads receipt — so a broadcast ("*") remains
-   * unread for every other teammate until they fetch it too.
-   */
-  fetchMessages(filter: {
-    agentId: string;
-    repo?: string;
-    repoId?: string;
-    projectId?: string;
-    unreadOnly?: boolean;
-  }): Message[] {
-    const unreadOnly = filter.unreadOnly ?? true;
-    const clauses = [`fromAgentId != ?`, `(toAgentId = ? OR toAgentId = '*')`];
-    const params: (string | number)[] = [filter.agentId, filter.agentId];
-    if (unreadOnly) {
-      clauses.push(
-        `NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.messageId = messages.id AND r.agentId = ?)`,
-      );
-      params.push(filter.agentId);
-    }
-    if (filter.repo) {
-      clauses.push("repoKey = ?");
-      params.push(resolveRepoKey(filter.repoId, filter.repo, filter.projectId));
-    }
-    const rows = this.db
-      .prepare(`SELECT * FROM messages WHERE ${clauses.join(" AND ")} ORDER BY createdAt ASC`)
-      .all(...params) as unknown as MessageRow[];
-    const messages = rows.map(rowToMessage);
-    if (unreadOnly && messages.length) {
-      const readAt = this.now();
-      const mark = this.db.prepare(
-        `INSERT OR IGNORE INTO message_reads (messageId, agentId, readAt) VALUES (?,?,?)`,
-      );
-      for (const m of messages) mark.run(m.id, filter.agentId, readAt);
-    }
-    return messages;
+  fetchMessages(filter: Parameters<MessageStore["fetch"]>[0]): Message[] {
+    return this.messages.fetch(filter);
   }
 
   /** Recent messages across all agents, newest first — the board's comms feed. */
-  listMessages(
-    filter: { repo?: string; repoId?: string; projectId?: string; limit?: number } = {},
-  ): Message[] {
-    const limit = filter.limit ?? 50;
-    const rows = (filter.repo
-      ? this.db
-          .prepare(`SELECT * FROM messages WHERE repoKey = ? ORDER BY createdAt DESC LIMIT ?`)
-          .all(resolveRepoKey(filter.repoId, filter.repo, filter.projectId), limit)
-      : this.db
-          .prepare(`SELECT * FROM messages ORDER BY createdAt DESC LIMIT ?`)
-          .all(limit)) as unknown as MessageRow[];
-    return rows.map(rowToMessage);
+  listMessages(filter?: Parameters<MessageStore["list"]>[0]): Message[] {
+    return this.messages.list(filter);
   }
 
-  // -- delegated tasks (lifecycle: open → accepted → done | failed) ----------
+  // -- delegated tasks: the rules are in tasks.ts --------------------------------
 
-  createTask(input: {
-    id: string;
-    repo: string;
-    repoId?: string;
-    projectId?: string;
-    fromAgentId: string;
-    toAgentId: string;
-    body: string;
-    size?: DelegatedTask["size"];
-  }): DelegatedTask {
-    const now = this.now();
-    this.db
-      .prepare(
-        `INSERT INTO tasks (id,repo,repoKey,fromAgentId,toAgentId,body,status,assigneeAgentId,approval,size,commitSha,prUrl,result,createdAt,updatedAt)
-         VALUES (?,?,?,?,?,?,'open',NULL,NULL,?,NULL,NULL,NULL,?,?)`,
-      )
-      .run(
-        input.id,
-        input.repo,
-        resolveRepoKey(input.repoId, input.repo, input.projectId),
-        input.fromAgentId,
-        input.toAgentId,
-        input.body,
-        input.size ?? null,
-        now,
-        now,
-      );
-    return this.getTask(input.id)!;
+  createTask(input: Parameters<TaskStore["create"]>[0]): DelegatedTask {
+    return this.tasks.create(input);
   }
 
-  getTask(id: string): DelegatedTask | undefined {
-    const row = this.db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(id) as unknown as
-      TaskRow | undefined;
-    return row ? rowToTask(row) : undefined;
+  getTask(id: string, agentId?: string): DelegatedTask | undefined {
+    return this.tasks.get(id, agentId);
   }
 
-  /** First accept wins: only an `open` task can be accepted, atomically. A task that
-   * was parked for approval can only be accepted once approved — so a human's Reject
-   * (or a still-pending gate) holds even against `--auto` workers on the same inbox. */
-  /**
-   * Resolve a task id, accepting a unique **prefix** — the CLI and board both print ids
-   * truncated to 8 characters, so an agent copying what it sees should not get
-   * `not_found`. Ambiguous prefixes resolve to nothing rather than guessing.
-   */
-  resolveTaskId(idOrPrefix: string): string | undefined {
-    const exact = this.db
-      .prepare(`SELECT id FROM tasks WHERE id = ?`)
-      .get(idOrPrefix) as unknown as { id: string } | undefined;
-    if (exact) return exact.id;
-    const matches = this.db
-      .prepare(`SELECT id FROM tasks WHERE id LIKE ? LIMIT 2`)
-      .all(`${idOrPrefix}%`) as unknown as { id: string }[];
-    return matches.length === 1 ? matches[0]!.id : undefined;
+  acceptTask(id: string, agentId: string): AcceptResult {
+    return this.tasks.accept(id, { agentId });
   }
 
-  /**
-   * First-accept-wins, atomically. Returns why it failed rather than a bare `false`:
-   * "already taken by someone else" is the *normal* outcome of a broadcast and must be
-   * distinguishable from a bad id (TWR-10).
-   */
-  acceptTask(id: string, agentId: string): { ok: boolean; reason?: AcceptFailure } {
-    const resolved = this.resolveTaskId(id);
-    if (!resolved) return { ok: false, reason: "not_found" };
-    const res = this.db
-      .prepare(
-        `UPDATE tasks SET status = 'accepted', assigneeAgentId = ?, updatedAt = ?
-         WHERE id = ? AND status = 'open' AND (approval IS NULL OR approval = 'approved')`,
-      )
-      .run(agentId, this.now(), resolved);
-    if (Number(res.changes) > 0) return { ok: true };
-
-    // The update matched nothing — say which of the three reasons it was.
-    const row = this.db
-      .prepare(`SELECT status, approval FROM tasks WHERE id = ?`)
-      .get(resolved) as unknown as { status: string; approval: string | null } | undefined;
-    if (!row) return { ok: false, reason: "not_found" };
-    if (row.approval === "pending") return { ok: false, reason: "awaiting_approval" };
-    if (row.approval === "rejected") return { ok: false, reason: "rejected" };
-    return { ok: false, reason: "already_accepted" };
-  }
-
-  /** Park an open task for human approval (remote-approve worker mode). Only an
-   * ungated task can be parked — re-parking must never reset a human's decision. */
   requestApproval(id: string, agentId: string): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE tasks SET approval = 'pending', assigneeAgentId = ?, updatedAt = ?
-         WHERE id = ? AND status = 'open' AND approval IS NULL`,
-      )
-      .run(agentId, this.now(), id);
-    return Number(res.changes) > 0;
+    return this.tasks.requestApproval(id, { agentId });
   }
 
-  /** A human approves or rejects a pending task (from the board / mobile).
-   * Reject is terminal: the task is marked failed so no worker mode ever runs it
-   * and the 7-day pruner can age it out. */
   resolveApproval(id: string, approved: boolean): boolean {
-    const res = approved
-      ? this.db
-          .prepare(
-            `UPDATE tasks SET approval = 'approved', updatedAt = ? WHERE id = ? AND approval = 'pending'`,
-          )
-          .run(this.now(), id)
-      : this.db
-          .prepare(
-            `UPDATE tasks SET approval = 'rejected', status = 'failed',
-               result = 'rejected by a human on the board', updatedAt = ?
-             WHERE id = ? AND approval = 'pending'`,
-          )
-          .run(this.now(), id);
-    return Number(res.changes) > 0;
+    return this.tasks.resolveApproval(id, approved);
   }
 
-  /** Only the assignee can finish its accepted task. */
-  completeTask(
+  completeTask(id: string, agentId: string, outcome: TaskOutcome): boolean {
+    return this.tasks.complete(id, agentId, outcome);
+  }
+
+  listTasks(filter: Parameters<TaskStore["list"]>[0] = {}): DelegatedTask[] {
+    return this.tasks.list(filter);
+  }
+
+  /** Throws when nothing can be written. SQLite opens a file it may only read as well, and even
+   * begins a transaction there; it takes a statement that writes, if only to no row. */
+  checkWritable(): void {
+    this.db.exec("UPDATE kv SET v = v WHERE 0");
+  }
+
+  /** Several writes that must all happen, or none. Whoever is listening is told once they
+   * have: sooner, and they would look and find nothing. */
+  transaction<T>(fn: () => T): T {
+    const result = transaction(this.db, fn);
+    if (!inTransaction(this.db)) this.events.announce();
+    return result;
+  }
+
+  // -- the push stream --------------------------------------------------------------
+
+  /** Offer a task to whoever it is for, or to `to` one window whose turn has come.
+   * `again` when it may have been offered to them before. */
+  offerTask(
     id: string,
-    agentId: string,
-    outcome: {
-      success: boolean;
-      result: string;
-      commitSha?: string;
-      prUrl?: string;
-      filesChanged?: number;
-    },
-  ): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE tasks SET status = ?, result = ?, commitSha = ?, prUrl = ?, filesChanged = ?, updatedAt = ?
-         WHERE id = ? AND status = 'accepted' AND assigneeAgentId = ?`,
-      )
-      .run(
-        outcome.success ? "done" : "failed",
-        outcome.result,
-        outcome.commitSha ?? null,
-        outcome.prUrl ?? null,
-        outcome.filesChanged ?? null,
-        this.now(),
-        id,
-        agentId,
-      );
-    return Number(res.changes) > 0;
+    opts: { to?: Window; fromSessionId?: string | undefined; again?: boolean } = {},
+  ): void {
+    const { to } = opts;
+    this.transaction(() => {
+      const offer = this.tasks.offer(id, opts.again || to ? this.events.latest() + 1 : undefined);
+      if (!offer) return;
+      if (to) {
+        const offeredAt = this.tasks.stillOffered(id, offer.event.key, to);
+        if (offeredAt === undefined) return; // no room, so let it come up again when there is
+        // Now and not on delivery: it is waiting for them even while they are away.
+        this.offers.told(id, to, offeredAt);
+      }
+      this.events.append({
+        event: { ...offer.event, ...(to ? { to: to.agentId } : {}) },
+        repoKey: offer.repoKey,
+        refId: id,
+        toSessionId: to?.sessionId,
+        fromSessionId: opts.fromSessionId,
+      });
+    });
   }
 
-  listTasks(
-    filter: {
-      repo?: string;
-      repoId?: string;
-      projectId?: string;
-      status?: TaskStatus;
-      /** Tasks addressed to this agent, including "*" broadcasts. */
-      forAgentId?: string;
-      assigneeAgentId?: string;
-      /** Cap the result set (newest first) — the board uses this. */
-      limit?: number;
-    } = {},
-  ): DelegatedTask[] {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
-    if (filter.repo) {
-      clauses.push("repoKey = ?");
-      params.push(resolveRepoKey(filter.repoId, filter.repo, filter.projectId));
+  /** Events since `seq` that are still worth sending to this agent. */
+  eventsAfter(seq: number, to: Audience): Batch {
+    return snapshot(this.db, () => this.worthSending(this.events.after(seq, to), to));
+  }
+
+  private worthSending(batch: Batch, to: Audience): Batch {
+    const { agentId, sessionId } = to;
+    const window = sessionId ? { agentId, sessionId } : undefined;
+    return {
+      ...batch,
+      events: batch.events.filter((e) => {
+        if (e.type !== "task_offered") return true;
+        const offeredAt = this.tasks.stillOffered(e.refId, e.key, to);
+        // One made to this window by name was noted when it was made.
+        if (window && offeredAt === undefined && e.byName) this.offers.notTold(e.refId, window);
+        if (window && offeredAt !== undefined && !e.byName) {
+          this.offers.told(e.refId, window, offeredAt);
+        }
+        return offeredAt !== undefined;
+      }),
+    };
+  }
+
+  /**
+   * A 0.12 process sharing this file stores messages and tasks without events, because it
+   * has never heard of them. Add those, so what it sends is pushed like the rest. Looks
+   * only at rows added since last time; what was there before is found by a sync.
+   */
+  adoptForeign(): void {
+    const top = this.newestRows();
+    if (top.messages === this.adopted.messages && top.tasks === this.adopted.tasks) return;
+    const orphans = (from: number) =>
+      this.db
+        .prepare(
+          `SELECT id FROM tasks WHERE rowid > ? AND status = 'open'
+             AND NOT EXISTS (SELECT 1 FROM events WHERE refId = tasks.id) ORDER BY rowid`,
+        )
+        .all(from);
+    this.adopted = this.transaction(() => {
+      // Read again under the lock: another server on this file may have been here already.
+      const { messages, tasks } = this.readAdopted() ?? this.adopted;
+      const now = this.newestRows();
+      this.messages.adopt(Math.min(messages, now.messages));
+      const work = orphans(Math.min(tasks, now.tasks));
+      for (const row of work) this.offerTask(String(row.id));
+      return this.saveAdopted(now);
+    });
+  }
+
+  /** Kept in the file, so that what was written while no server ran is found as well. */
+  private readAdopted(): Adopted | undefined {
+    const row = this.db.prepare(`SELECT v FROM kv WHERE k = 'stream.adopted'`).get();
+    return row && (JSON.parse(String(row.v)) as Adopted);
+  }
+
+  private saveAdopted(rows: Adopted): Adopted {
+    this.db
+      .prepare(`INSERT OR REPLACE INTO kv (k, v) VALUES ('stream.adopted', ?)`)
+      .run(JSON.stringify(rows));
+    return rows;
+  }
+
+  private newestRows(): Adopted {
+    const top = (table: string): number =>
+      Number(this.db.prepare(`SELECT COALESCE(MAX(rowid), 0) AS n FROM ${table}`).get()!.n);
+    return { messages: top("messages"), tasks: top("tasks") };
+  }
+
+  /** For an agent that just arrived: its unread mail, and the tasks it could take. Marks
+   * nothing read, because sending is not the same as being heard. */
+  waitingFor(to: Audience): TowerEvent[] {
+    const session = to.sessionId ?? null;
+    const offers = this.tasks.openTo(to, to);
+    if (session !== null) {
+      const window = { agentId: to.agentId, sessionId: session };
+      for (const { taskId, key } of offers) {
+        const offeredAt = this.tasks.stillOffered(taskId!, key, to);
+        if (offeredAt !== undefined) this.offers.told(taskId!, window, offeredAt);
+      }
     }
-    if (filter.status) {
-      clauses.push("status = ?");
-      params.push(filter.status);
-    }
-    if (filter.forAgentId) {
-      clauses.push("(toAgentId = ? OR toAgentId = '*')");
-      params.push(filter.forAgentId);
-    }
-    if (filter.assigneeAgentId) {
-      clauses.push("assigneeAgentId = ?");
-      params.push(filter.assigneeAgentId);
-    }
-    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    const limitSql = filter.limit != null ? ` LIMIT ?` : "";
-    if (filter.limit != null) params.push(filter.limit);
-    const rows = this.db
-      .prepare(`SELECT * FROM tasks ${where} ORDER BY createdAt DESC${limitSql}`)
-      .all(...params) as unknown as TaskRow[];
-    return rows.map(rowToTask);
+    return [...this.messages.waiting(to), ...offers].sort((a, b) => a.createdAt - b.createdAt);
   }
 
   // -- worker presence ------------------------------------------------------
@@ -917,7 +684,7 @@ export class TowerStore {
       .prepare(
         `INSERT INTO workers (agentId,repo,repoKey,runner,status,lastSeen) VALUES (?,?,?,?,?,?)
          ON CONFLICT(agentId,repo) DO UPDATE SET runner=excluded.runner,
-           status=excluded.status, lastSeen=excluded.lastSeen`,
+           status=excluded.status, lastSeen=excluded.lastSeen, repoKey=excluded.repoKey`,
       )
       .run(
         input.agentId,
@@ -979,10 +746,16 @@ export class TowerStore {
    * Claims used to expire on wall-clock TTL alone, so a live agent on a slow task could
    * have its claim lapse underneath it while a crashed agent kept blocking a file.
    */
-  touchClaimsFor(agentId: string): number {
+  touchClaimsFor(agentId: string, sessionId?: string): number {
+    // Only this window's: another window of the same agent may have crashed, and its
+    // claims must be allowed to lapse. So must one that names no window, or it would stay
+    // for as long as its person is working anywhere.
     const res = this.db
-      .prepare(`UPDATE claims SET expiresAt = ? WHERE agentId = ? AND status = 'active'`)
-      .run(this.now() + this.ttlMs, agentId);
+      .prepare(
+        `UPDATE claims SET expiresAt = ? WHERE agentId = ? AND status = 'active'
+           AND (? IS NULL OR sessionId = ?)`,
+      )
+      .run(this.now() + this.ttlMs, agentId, sessionId ?? null, sessionId ?? null);
     return Number(res.changes ?? 0);
   }
 
@@ -1057,7 +830,10 @@ export class TowerStore {
         JSON.stringify(decision.relatedFiles),
         decision.createdAt,
         input.repo ?? null,
-        input.repo ? resolveRepoKey(input.repoId, input.repo, input.projectId) : null,
+        // An editor adds the id it knows, also when its model names no repo.
+        input.repo || input.repoId || input.projectId
+          ? resolveRepoKey(input.repoId, input.repo ?? "", input.projectId)
+          : null,
       );
     return decision;
   }
@@ -1071,9 +847,15 @@ export class TowerStore {
     const rows = (filter.repo
       ? this.db
           .prepare(
-            `SELECT * FROM decisions WHERE repoKey = ? OR repoKey IS NULL ORDER BY createdAt DESC`,
+            // Whoever wrote it may not have known the id, or have said `acme/app` or `app`.
+            `SELECT * FROM decisions WHERE repoKey IN (@key, @name) OR repoKey IS NULL
+               OR '/' || repoKey = substr(@name, -length(repoKey) - 1)
+             ORDER BY createdAt DESC`,
           )
-          .all(resolveRepoKey(filter.repoId, filter.repo, filter.projectId))
+          .all({
+            "@key": resolveRepoKey(filter.repoId, filter.repo, filter.projectId),
+            "@name": normalizeRepoUrl(filter.repo),
+          })
       : this.db
           .prepare(`SELECT * FROM decisions ORDER BY createdAt DESC`)
           .all()) as unknown as DecisionRow[];
@@ -1155,55 +937,66 @@ export class TowerStore {
   }
 
   /**
-   * Record declarations an agent has read. Upserted per (agent, repo, file, symbol), so
-   * re-reading a file replaces rather than accumulates — the latest read is the version
-   * the agent is actually working from.
+   * Record declarations an agent has read. Re-reading a file replaces rather than
+   * accumulates — the latest read is the version the agent is actually working from.
    */
-  recordReads(agentId: string, repoKey: string | undefined, reads: SymbolRef[]): void {
+  recordReads(actor: Actor, repoKey: string | undefined, reads: SymbolRef[]): void {
+    const who = [actor.agentId, repoKey ?? null, actor.sessionId ?? null, actor.label ?? null];
     const del = this.db.prepare(
-      `DELETE FROM reads WHERE agentId = ? AND ifnull(repoKey,'') = ifnull(?,'')
+      `DELETE FROM reads WHERE agentId = ? AND repoKey IS ? AND sessionId IS ? AND label IS ?
          AND file = ? AND symbol = ?`,
     );
     const ins = this.db.prepare(
-      `INSERT INTO reads (id, agentId, repoKey, file, symbol, sig, sigText, createdAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO reads (agentId, repoKey, sessionId, label, file, symbol, id, sig, sigText, createdAt)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`,
     );
-    const now = Date.now();
     for (const r of reads) {
       if (r.symbol === "") continue; // file granularity is too coarse to be worth a row
-      del.run(agentId, repoKey ?? null, r.file, r.symbol);
-      ins.run(
-        randomUUID(),
-        agentId,
-        repoKey ?? null,
-        r.file,
-        r.symbol,
-        r.sig ?? null,
-        r.sigText ?? null,
-        now,
-      );
+      del.run(...who, r.file, r.symbol);
+      ins.run(...who, r.file, r.symbol, randomUUID(), r.sig ?? null, r.sigText ?? null, this.now());
     }
   }
 
-  /** The declarations this agent has read in this repo. */
-  takeReads(agentId: string, repoKey?: string): SymbolRef[] {
+  /**
+   * The declarations this agent has read in this repo, each as it last saw it. A read
+   * recorded without a session or label may be the caller's own (the hook that watches
+   * reads knows no label), so it counts, but never over a more recent one.
+   */
+  takeReads(agentId: string, repoKey?: string, sessionId?: string, label?: string): SymbolRef[] {
     const rows = this.db
       .prepare(
         `SELECT file, symbol, sig, sigText FROM reads
-         WHERE agentId = ? AND ifnull(repoKey,'') = ifnull(?,'')`,
+         WHERE agentId = ? AND repoKey IS ?
+           AND (sessionId IS NULL OR ? IS NULL OR sessionId = ?)
+           AND (label IS NULL OR ? IS NULL OR label = ?)
+         ORDER BY createdAt, rowid`,
       )
-      .all(agentId, repoKey ?? null) as unknown as {
+      .all(
+        agentId,
+        repoKey ?? null,
+        sessionId ?? null,
+        sessionId ?? null,
+        label ?? null,
+        label ?? null,
+      ) as unknown as {
       file: string;
       symbol: string;
       sig: string | null;
       sigText: string | null;
     }[];
-    return rows.map((r) => ({
+    // Oldest first, so the last one written to each key is the newest.
+    const latest = new Map(rows.map((r) => [`${r.file}#${r.symbol}`, r]));
+    return [...latest.values()].map((r) => ({
       file: r.file,
       symbol: r.symbol,
       ...(r.sig ? { sig: r.sig } : {}),
       ...(r.sigText ? { sigText: r.sigText } : {}),
     }));
+  }
+
+  /** A closed window is not coming back to build on what it read. */
+  forgetReads(sessionId: string): void {
+    this.db.prepare(`DELETE FROM reads WHERE sessionId = ?`).run(sessionId);
   }
 
   close(): void {

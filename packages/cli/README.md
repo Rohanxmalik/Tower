@@ -60,6 +60,23 @@ Joining a team server instead:
 npx -y tower-mcp setup --url https://your-tower.onrender.com/mcp --token <team-secret> --hooks
 ```
 
+## Wake your agents
+
+Open Claude Code with this instead of `claude`:
+
+```bash
+npx -y tower-mcp start        # add --url <server> --token <token> the first time, with a team
+```
+
+A teammate's task or message then wakes an idle window within seconds, and Claude acts on it. It
+asks once how much Claude may do while you are away (manual, accept edits, auto or bypass).
+Two agents can talk for 6 turns before a person has to look; you can allow up to 50 on the
+board, but long chats burn tokens.
+
+Needs Claude Code in a terminal. It uses Claude Code's channels, a research preview, so it shows
+a warning at each start. With another editor, or none open, `tower work` starts tasks as they
+come in.
+
 ## What you get
 
 - **Duplicate work caught before it starts.** An agent says what it _plans_ to do in plain
@@ -90,11 +107,13 @@ npx -y tower-mcp setup --url https://your-tower.onrender.com/mcp --token <team-s
   Claims are compared across **all branches** too (another branch reports as a soft warning).
 - **Agent-to-agent messaging** — async notes, questions, and broadcasts across tools and
   machines.
-- **Cross-machine task delegation** — `tower work` turns any machine into a worker: it
-  picks up delegated tasks, runs `claude -p` / `codex exec` headlessly, commits on a fresh
+- **Cross-machine task delegation** — only the addressee can take a task, it runs once, and a
+  machine that dies gives it back. `tower work` turns any machine into a worker: it starts
+  delegated tasks as they come in, runs `claude -p` / `codex exec` headlessly, commits on a fresh
   branch, opens a PR, and reports the sha back.
 - **A live board** — every active claim, task and message on one page, refreshed every 2s.
-  Drive it from your phone, with one-tap approve/reject and push notifications.
+  Drive it from your phone, with one-tap approve/reject and push notifications. It also shows
+  what your agents say to each other, and which conversation needs you.
 - **20 MCP tools**, zero native dependencies, Node 22.13+, MIT.
 
 ## Trust and data

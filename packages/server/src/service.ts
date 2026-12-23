@@ -36,6 +36,7 @@ import type {
   RequestApprovalInput,
   ResolveApprovalInput,
   HeartbeatWorkerInput,
+  HeartbeatWorkerOutput,
 } from "@tower/shared";
 import type {
   Claim,
@@ -46,7 +47,14 @@ import type {
   SymbolRef,
   Worker,
 } from "@tower/shared";
-import { resolveRepoKey, looksLikeForkSplit } from "@tower/shared";
+import {
+  isAddressedTo,
+  looksLikeForkSplit,
+  normalizeRepoUrl,
+  resolveRepoKey,
+  sameActor,
+} from "@tower/shared";
+import type { Actor } from "@tower/shared";
 
 /**
  * "Actively doing something." Short on purpose — it answers a different question from
@@ -70,6 +78,8 @@ export const RECENT_INTENT_MS = 6 * 60 * 60 * 1000;
  * how the code currently hangs together. */
 export const DEPENDENCY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 import { TowerStore } from "./store/sqlite.js";
+import { Delegation } from "./delegation.js";
+import type { Conversations, Sender, ThreadSummary } from "./conversations.js";
 import {
   claimRepoKey,
   detectCollisions,
@@ -97,15 +107,25 @@ export interface BoardSnapshot {
   workers: Worker[];
   /** Pinned team rules (decisions tagged "rule") — every delegated prompt carries them. */
   rules: Decision[];
+  /** The windows and workers that are there right now, and how each can be reached. */
+  sessions: ReturnType<TowerStore["sessions"]["present"]>;
+  /** Conversations, the most recently active. */
+  threads: ThreadSummary[];
+  /** Turn limits people have set for whole repos. */
+  turnSettings: { repoKey: string; repo?: string; turns: number }[];
   /** Server clock (ms) so the board can render TTL countdowns without clock skew. */
   now: number;
 }
 
+/** The tag that makes a decision a standing order. */
+const RULE = "rule";
 const EMPTY_POLICY: Policy = { modules: [], maxAgentsPerModule: null };
 
 export interface TowerServiceOptions {
   store?: TowerStore;
   policy?: Policy;
+  /** How many messages one address may send in a minute. */
+  messagesPerMin?: number;
 }
 
 /**
@@ -116,11 +136,29 @@ export interface TowerServiceOptions {
 export class TowerService {
   readonly store: TowerStore;
   private policy: Policy;
+  private readonly delegation: Delegation;
 
   constructor(opts: TowerServiceOptions = {}) {
     this.store = opts.store ?? new TowerStore();
     this.policy = opts.policy ?? EMPTY_POLICY;
+    this.delegation = new Delegation(
+      this.store,
+      {
+        finished: (task) => this.onTaskCompleted?.(task),
+        needsApproval: (task) => this.onApprovalRequested?.(task),
+        threadPaused: (thread) => this.onThreadPaused?.(thread),
+      },
+      { policy: () => this.policy, messagesPerMin: opts.messagesPerMin },
+    );
   }
+
+  /** What people do with threads: continue, stop, set limits. No MCP tool reaches this. */
+  get conversations(): Conversations {
+    return this.delegation.conversations;
+  }
+
+  /** Optional hook fired when a conversation starts to need a person. */
+  onThreadPaused?: (thread: ThreadSummary) => void;
 
   setPolicy(policy: Policy): void {
     this.policy = policy;
@@ -135,10 +173,13 @@ export class TowerService {
    * recorded so the board can show who did.
    */
   claimIntent(input: ClaimIntentInput): ClaimIntentOutput {
+    this.heardFrom(input.sessionId);
     const repoKey = resolveRepoKey(input.repoId, input.repo, input.projectId);
     const active = this.store.activeClaims(repoKey);
     const scope = {
       agentId: input.agentId,
+      sessionId: input.sessionId,
+      label: input.label,
       files: input.files,
       symbols: input.symbols,
       branch: input.branch,
@@ -146,7 +187,9 @@ export class TowerService {
     // The read set the caller sent, or — when it sent none — what the PostToolUse hook
     // watched this agent actually read. An agent that never learns to declare reads
     // still gets covered, which matters because agents are unreliable narrators.
-    const reads = input.reads?.length ? input.reads : this.store.takeReads(input.agentId, repoKey);
+    const reads = input.reads?.length
+      ? input.reads
+      : this.store.takeReads(input.agentId, repoKey, input.sessionId, input.label);
 
     // Two passes over the same active set. The write-write pass cannot see an
     // antidependency — different file, different symbol, so it exits on its first
@@ -158,7 +201,7 @@ export class TowerService {
 
     // "You've got mail" rides along on every claim, so agents notice their inbox
     // without polling (MCP has no push channel).
-    const unread = this.store.unreadCount(input.agentId);
+    const unread = this.store.unreadCount(input.agentId, input, input.sessionId);
     const mail = unread > 0 ? { unreadMessages: unread } : {};
     const split = this.forkSplitWarning(repoKey, input.repo);
 
@@ -183,8 +226,14 @@ export class TowerService {
       // expiry — expiry never passes through here, so it could not be done from here.
       let fresh = false;
       for (const claimId of new Set(blocking.map((c) => c.claimId))) {
-        if (this.store.addWaiter({ agentId: input.agentId, claimId, repo: input.repo, repoKey }))
-          fresh = true;
+        const waiter = {
+          agentId: input.agentId,
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          claimId,
+          repo: input.repo,
+          repoKey,
+        };
+        if (this.store.addWaiter(waiter)) fresh = true;
       }
       // A hook retries a blocked edit every time the agent reaches for it. That is one
       // collision, not one per attempt — the waiter row already says this agent saw it.
@@ -224,6 +273,8 @@ export class TowerService {
       purpose: input.purpose,
       ...(input.etaMinutes != null ? { etaMinutes: input.etaMinutes } : {}),
       ...(hard && input.force ? { forced: true } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...(input.label ? { label: input.label } : {}),
     });
     return {
       claimId: claim.id,
@@ -265,6 +316,7 @@ export class TowerService {
    * ever fires. One call per task, at the moment the agent decides what to do.
    */
   proposeIntent(input: ProposeIntentInput): ProposeIntentOutput {
+    this.heardFrom(input.sessionId);
     const repoKey = resolveRepoKey(input.repoId, input.repo, input.projectId);
     const cutoff = Date.now() - RECENT_INTENT_MS;
     const candidates = this.store
@@ -281,7 +333,12 @@ export class TowerService {
         ...(input.repoId ? { repoId: input.repoId } : {}),
         ...(input.projectId ? { projectId: input.projectId } : {}),
       })
-      .filter((t) => t.status === "open" || t.status === "accepted")
+      .filter((t) => (t.status === "open" || t.status === "accepted") && !t.held)
+      // A task meant for the asker is the work it is announcing, not a duplicate of it.
+      .filter((t) => {
+        const owner = t.assigneeAgentId ?? t.toAgentId;
+        return owner === "*" || !isAddressedTo(owner, input.agentId);
+      })
       .map((t): Claim => ({
         id: t.id,
         agentId: t.assigneeAgentId ?? t.toAgentId,
@@ -297,6 +354,8 @@ export class TowerService {
 
     const matches = matchIntent(input.purpose, [...candidates, ...taskClaims], {
       agentId: input.agentId,
+      sessionId: input.sessionId,
+      label: input.label,
     });
     return {
       matches,
@@ -306,11 +365,14 @@ export class TowerService {
   }
 
   checkCollision(input: CheckCollisionInput): CheckCollisionOutput {
+    this.heardFrom(input.sessionId);
     const active = this.store.activeClaims(
       resolveRepoKey(input.repoId, input.repo, input.projectId),
     );
     const scope = {
       ...(input.agentId ? { agentId: input.agentId } : {}),
+      sessionId: input.sessionId,
+      label: input.label,
       files: input.files,
       symbols: input.symbols,
       branch: input.branch,
@@ -331,9 +393,10 @@ export class TowerService {
   /** Record what an agent read, so its next claim carries a read set it never had to
    * remember. Fed by the PostToolUse hook watching Read. */
   recordReads(input: RecordReadsInput): RecordReadsOutput {
+    this.heardFrom(input.sessionId);
     const repoKey = resolveRepoKey(input.repoId, input.repo, input.projectId);
     const named = input.reads.filter((r) => r.symbol !== "");
-    this.store.recordReads(input.agentId, repoKey, named);
+    this.store.recordReads(input, repoKey, named);
     // Warn now. This is the cheapest moment an agent can learn that someone is changing
     // what it just read — before a plan has been built on it. Before 0.12.0 the read was
     // stored silently and the agent found out at its next claim, after spending the
@@ -341,6 +404,8 @@ export class TowerService {
     const conflicts = detectAntidependencies(
       {
         agentId: input.agentId,
+        sessionId: input.sessionId,
+        label: input.label,
         files: [],
         symbols: [],
         reads: named,
@@ -363,12 +428,15 @@ export class TowerService {
   heartbeat(input: HeartbeatInput): HeartbeatOutput {
     const beat = { ...this.store.heartbeat(input.claimId), invalidations: [] as Conflict[] };
     const claim = this.store.getClaim(input.claimId);
+    this.heardFrom(claim?.sessionId);
     if (!beat.ok || !claim || !claim.reads?.length) return beat;
 
     const repoKey = claimRepoKey(claim);
     const invalidations = detectAntidependencies(
       {
         agentId: claim.agentId,
+        sessionId: claim.sessionId,
+        label: claim.label,
         files: claim.files,
         symbols: claim.symbols,
         reads: claim.reads,
@@ -382,11 +450,12 @@ export class TowerService {
     return invalidations.length ? { ...beat, invalidations } : beat;
   }
 
-  completeClaim(input: CompleteClaimInput): CompleteClaimOutput {
+  completeClaim(input: CompleteClaimInput, sender: Sender = {}): CompleteClaimOutput {
     const before = this.store.getClaim(input.claimId);
+    this.heardFrom(before?.sessionId);
     const ok = this.store.completeClaim(input.claimId, input.commitSha);
     if (!ok || !before || !input.symbols?.length) return { ok, notified: 0 };
-    return { ok, notified: this.announceLanded(before, input.symbols) };
+    return { ok, notified: this.announceLanded(before, input.symbols, sender) };
   }
 
   /**
@@ -394,10 +463,10 @@ export class TowerService {
    * could have been told something now untrue: the declaration moved, or its holder had
    * declared a contract — which it may or may not have kept. Returns agents messaged.
    */
-  private announceLanded(claim: Claim, landed: SymbolRef[]): number {
+  private announceLanded(claim: Claim, landed: SymbolRef[], sender: Sender): number {
     const readers = this.store
       .activeClaims(claimRepoKey(claim))
-      .filter((c) => c.agentId !== claim.agentId);
+      .filter((c) => !sameActor(c, claim));
     const told = new Set<string>();
 
     for (const final of landed) {
@@ -419,12 +488,17 @@ export class TowerService {
           (r) => r.file === final.file && r.symbol === final.symbol,
         );
         if (!read) continue;
+        // From the holder: the signature is their text, and Tower doesn't vouch for it.
         this.store.sendMessage({
-          fromAgentId: "tower",
+          fromAgentId: claim.agentId,
+          ...(claim.sessionId ? { sessionId: claim.sessionId } : {}),
           toAgentId: reader.agentId,
+          ...(reader.sessionId ? { toSessionId: reader.sessionId } : {}),
           repo: reader.repo,
           ...(reader.repoKey ? { repoKey: reader.repoKey } : {}),
           kind: "message",
+          // It carries the holder's text, so a stranger's wakes nobody.
+          origin: this.conversations.knows(claim.agentId, reader, sender) ? "system" : "unknown",
           body,
         });
         told.add(reader.agentId);
@@ -434,6 +508,7 @@ export class TowerService {
   }
 
   releaseClaim(input: ReleaseClaimInput): OkOutput {
+    this.heardFrom(this.store.getClaim(input.claimId)?.sessionId);
     return { ok: this.store.releaseClaim(input.claimId) };
   }
 
@@ -441,9 +516,20 @@ export class TowerService {
     return { claims: this.store.listClaims(input) };
   }
 
-  logDecision(input: LogDecisionInput): LogDecisionOutput {
-    const d = this.store.logDecision(input);
-    return { id: d.id };
+  /** One tagged "rule" goes into the prompt of every worker on the repo. So it takes somebody
+   * the repo knows, as waking an agent does. */
+  logDecision(input: LogDecisionInput, sender: Sender = {}): LogDecisionOutput {
+    const { author, repo, repoId, projectId } = input;
+    const scope = repo || repoId || projectId ? { repo: repo ?? "", repoId, projectId } : undefined;
+    const mayRule = sender.human || this.conversations.knows(author, scope, sender);
+    if (mayRule || !input.tags.includes(RULE)) return { id: this.store.logDecision(input).id };
+    const tags = input.tags.filter((tag) => tag !== RULE);
+    return {
+      id: this.store.logDecision({ ...input, tags }).id,
+      warning:
+        "Written down as a decision, not as a rule: this repo doesn't know you, and rules go " +
+        "into everybody's prompts. A person can pin it on the board.",
+    };
   }
 
   getDecisions(input: GetDecisionsInput): GetDecisionsOutput {
@@ -451,53 +537,99 @@ export class TowerService {
   }
 
   boardSnapshot(): BoardSnapshot {
-    const claims = this.store.listClaims({ status: "active" });
+    // One name for each repo, however its clones spell their address.
+    const named = <T extends { repo: string }>(rows: T[]): T[] =>
+      rows.map((row) => ({ ...row, repo: normalizeRepoUrl(row.repo) }));
+    const claims = named(this.store.listClaims({ status: "active" }));
+    // Newest first, so of an agent seen under two spellings the later one counts.
+    const workers = named(this.store.listWorkers(WORKER_CONNECTED_MS, WORKER_ONLINE_MS));
+    const isFirst = (w: Worker, i: number): boolean =>
+      workers.findIndex((other) => other.agentId === w.agentId && other.repo === w.repo) === i;
     return {
       claims,
       conflicts: pairwiseCollisions(claims),
-      messages: this.store.listMessages({ limit: 50 }),
+      messages: named(this.store.listMessages({ limit: 50 })),
       // Newest 100 — matches the 50-message reply window and keeps the DOM bounded.
-      tasks: this.store.listTasks({ limit: 100 }),
-      workers: this.store.listWorkers(WORKER_CONNECTED_MS, WORKER_ONLINE_MS),
-      rules: this.store.getDecisions({ tags: ["rule"] }).slice(0, 20),
+      tasks: named(this.store.listTasks({ limit: 100 })),
+      workers: workers.filter(isFirst),
+      rules: this.store.getDecisions({ tags: [RULE] }).slice(0, 20),
+      sessions: this.store.sessions.present(),
+      threads: named(this.conversations.summaries()),
+      turnSettings: this.store.threads.allRepoTurns(),
       now: Date.now(),
     };
   }
 
-  heartbeatWorker(input: HeartbeatWorkerInput): OkOutput {
+  heartbeatWorker(input: HeartbeatWorkerInput): HeartbeatWorkerOutput {
+    // A goodbye, not a sign of life: registering it would bring the session back.
+    if (input.ended) {
+      const { agentId, sessionId } = input;
+      if (sessionId) this.endSession({ agentId, sessionId });
+      return { ok: true };
+    }
     this.store.heartbeatWorker(input);
+    this.store.sessions.join(input, input.agentId);
+    const { sessionId } = input;
+    // Without a session (0.12) there is nothing to tell its windows apart by.
+    const warning = sessionId
+      ? this.store.sessions.beat({ ...input, sessionId, mode: input.mode ?? "interactive" })
+      : undefined;
     // A live heartbeat is proof the owner is alive, so its claims should not lapse
     // underneath it (TWR-11).
-    this.store.touchClaimsFor(input.agentId);
-    return { ok: true };
+    this.store.touchClaimsFor(input.agentId, sessionId);
+    // Not heardFrom: a heartbeat comes from a timer and says nothing about whether the agent
+    // is getting anywhere, which is what the board wants to know.
+    if (sessionId) this.store.tasks.renewLeases(sessionId);
+    return { ok: true, ...(warning ? { warning } : {}) };
   }
 
-  sendMessage(input: SendMessageInput): SendMessageOutput {
-    const msg = this.store.sendMessage(input);
-    // A task message is also a lifecycle object (same id) the worker can accept/complete.
-    if (input.kind === "task") {
-      this.store.createTask({
-        id: msg.id,
-        repo: input.repo,
-        fromAgentId: input.fromAgentId,
-        toAgentId: input.toAgentId,
-        body: input.body,
-        ...(input.size ? { size: input.size } : {}),
-      });
+  /** The editor closed: let go of what this window holds, and leave its siblings alone.
+   * Returns how many claims were released. */
+  endSession(actor: Actor): number {
+    const { sessionId } = actor;
+    // A claim naming no session belongs to no window, and runs out by itself. 0.12 hooks
+    // put the window in their name instead.
+    const windows = (c: Claim): boolean =>
+      !sessionId
+        ? sameActor(c, actor)
+        : c.agentId === `claude-${sessionId.slice(0, 8)}` ||
+          (c.sessionId === sessionId && sameActor(c, actor));
+    const mine = this.store.listClaims({ status: "active" }).filter(windows);
+    for (const c of mine) this.store.releaseClaim(c.id);
+    if (actor.sessionId) {
+      this.store.forgetReads(actor.sessionId);
+      this.store.sessions.end(actor.sessionId);
+      this.delegation.sessionClosed(actor.sessionId);
     }
-    return { id: msg.id };
+    return mine.length;
+  }
+
+  sendMessage(input: SendMessageInput, sender: Sender = {}, threadId?: string): SendMessageOutput {
+    this.heardFrom(input.sessionId);
+    return this.delegation.send(input, sender, threadId);
   }
 
   fetchMessages(input: FetchMessagesInput): FetchMessagesOutput {
+    // With `ids` it is the window's own client, marking what it has shown. That says nothing
+    // about whether the agent is doing anything.
+    if (!input.ids) this.heardFrom(input.sessionId);
     return { messages: this.store.fetchMessages(input) };
   }
 
   /** Read-only count of what's waiting for an agent: unread messages + open tasks
    * addressed to it (or "*"). Marks nothing read — this is the interactive nudge. */
   pending(input: PendingInput): PendingOutput {
-    const unreadMessages = this.store.unreadCount(input.agentId);
+    this.heardFrom(input.sessionId);
+    const { repo } = input;
+    const unreadMessages = this.store.unreadCount(
+      input.agentId,
+      repo ? { ...input, repo } : undefined,
+      input.sessionId,
+    );
     const openTasks = this.store.listTasks({
-      ...(input.repo ? { repo: input.repo } : {}),
+      ...(repo ? { repo } : {}),
+      ...(input.repoId ? { repoId: input.repoId } : {}),
+      ...(input.projectId ? { projectId: input.projectId } : {}),
       forAgentId: input.agentId,
       status: "open",
     }).length;
@@ -505,52 +637,30 @@ export class TowerService {
   }
 
   acceptTask(input: AcceptTaskInput): AcceptTaskOutput {
-    const result = this.store.acceptTask(input.taskId, input.agentId);
-    if (!result.ok) {
-      return { ok: false, task: null, ...(result.reason ? { reason: result.reason } : {}) };
-    }
-    const id = this.store.resolveTaskId(input.taskId) ?? input.taskId;
-    return { ok: true, task: this.store.getTask(id) ?? null };
+    this.heardFrom(input.sessionId);
+    return this.delegation.accept(input);
+  }
+
+  /** Expire what has run out and give back what silent agents were holding. */
+  sweep(): void {
+    this.store.sweepExpired();
+    this.delegation.sweep();
+  }
+
+  /** Any call from a session proves it is alive, so it keeps the tasks it holds. */
+  private heardFrom(sessionId: string | undefined): void {
+    if (!sessionId) return;
+    this.store.sessions.touch(sessionId);
+    this.store.tasks.renewLeases(sessionId);
   }
 
   /** Optional hook fired when a task finishes (done or failed) — the HTTP transport
    * wires web push here so the delegator's phone hears the outcome. */
   onTaskCompleted?: (task: DelegatedTask) => void;
 
-  completeTask(input: CompleteTaskInput): OkOutput {
-    const ok = this.store.completeTask(input.taskId, input.agentId, {
-      success: input.success,
-      result: input.result,
-      ...(input.commitSha ? { commitSha: input.commitSha } : {}),
-      ...(input.prUrl ? { prUrl: input.prUrl } : {}),
-      ...(input.filesChanged != null ? { filesChanged: input.filesChanged } : {}),
-    });
-    if (ok) {
-      // Close the loop on the COMMS channel so the delegator hears the outcome.
-      const task = this.store.getTask(input.taskId)!;
-      // A "done" run that changed nothing isn't really a success — call it out so the
-      // delegator doesn't read a green update as "work landed".
-      const outcome = !input.success
-        ? "FAILED"
-        : input.filesChanged === 0
-          ? "done · no changes"
-          : "done";
-      const refs = [input.commitSha, input.prUrl].filter(Boolean).join(" · ");
-      const files =
-        input.filesChanged != null && input.filesChanged > 0
-          ? ` · ${input.filesChanged} file${input.filesChanged === 1 ? "" : "s"} changed`
-          : "";
-      this.store.sendMessage({
-        fromAgentId: input.agentId,
-        toAgentId: task.fromAgentId,
-        repo: task.repo,
-        kind: "task_update",
-        body: `[${outcome}] ${input.result || task.body}${refs ? ` (${refs})` : ""}${files}`,
-        replyTo: task.id,
-      });
-      this.onTaskCompleted?.(task);
-    }
-    return { ok };
+  completeTask(input: CompleteTaskInput, sender: Sender = {}): OkOutput {
+    this.heardFrom(input.sessionId);
+    return { ok: this.delegation.complete(input, sender) };
   }
 
   listTasks(input: ListTasksInput): ListTasksOutput {
@@ -559,14 +669,11 @@ export class TowerService {
 
   /** Create a delegated task directly (the board's mobile send box). */
   createTask(input: CreateTaskInput): SendMessageOutput {
-    return this.sendMessage({
-      fromAgentId: input.fromAgentId,
-      toAgentId: input.toAgentId,
-      repo: input.repo,
-      kind: "task",
-      body: input.body,
-      ...(input.size ? { size: input.size } : {}),
-    });
+    const { size, files, ...rest } = input;
+    return this.sendMessage(
+      { ...rest, kind: "task", ...(size ? { size } : {}), ...(files ? { files } : {}) },
+      { human: true },
+    );
   }
 
   /** Optional hook fired when a worker parks a task for human approval — the HTTP
@@ -574,27 +681,12 @@ export class TowerService {
   onApprovalRequested?: (task: DelegatedTask) => void;
 
   requestApproval(input: RequestApprovalInput): OkOutput {
-    const ok = this.store.requestApproval(input.taskId, input.agentId);
-    if (ok) this.onApprovalRequested?.(this.store.getTask(input.taskId)!);
-    return { ok };
+    this.heardFrom(input.sessionId);
+    return { ok: this.delegation.requestApproval(input) };
   }
 
   resolveApproval(input: ResolveApprovalInput): OkOutput {
-    const ok = this.store.resolveApproval(input.taskId, input.approved);
-    if (ok && !input.approved) {
-      // Rejection is terminal (the store marks the task failed) — tell the delegator
-      // instead of leaving them waiting on a task that will never run.
-      const task = this.store.getTask(input.taskId)!;
-      this.store.sendMessage({
-        fromAgentId: task.assigneeAgentId ?? "board",
-        toAgentId: task.fromAgentId,
-        repo: task.repo,
-        kind: "task_update",
-        body: `[FAILED] rejected by a human on the board — ${task.body.slice(0, 120)}`,
-        replyTo: task.id,
-      });
-    }
-    return { ok };
+    return { ok: this.delegation.resolveApproval(input) };
   }
 
   nextTask(input: NextTaskInput): NextTaskOutput {
@@ -603,6 +695,8 @@ export class TowerService {
     // that only knows the repo string.
     const active = this.store.listClaims({
       repo: input.repo,
+      ...(input.repoId ? { repoId: input.repoId } : {}),
+      ...(input.projectId ? { projectId: input.projectId } : {}),
       ...(input.repoId ? { repoId: input.repoId } : {}),
       ...(input.projectId ? { projectId: input.projectId } : {}),
       status: "active",

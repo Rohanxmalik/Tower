@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, readFileSync } from "node:fs";
+import { execSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { AddressInfo } from "node:net";
 import {
   cmdClaim,
@@ -185,6 +186,35 @@ describe("cmdServe", () => {
     } finally {
       await new Promise<void>((r) => server!.close(() => r()));
     }
+  });
+
+  it("holds each person in TOWER_MEMBERS to their own token", async () => {
+    const [alice, bob] = ["alice-token-0123456789", "bob-token-0123456789ab"];
+    const { out, lines } = collect();
+    const env = { TOWER_MEMBERS: `alice:${alice},bob:${bob}` };
+    const server = await cmdServe(dir, { http: true, port: 0 }, out, { env });
+    try {
+      const { port } = server!.address() as AddressInfo;
+      const send = async (token?: string) => {
+        const res = await fetch(`http://127.0.0.1:${port}/api/task`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(token ? { authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ repo: "acme/app", body: "x", fromAgentId: "bob" }),
+        });
+        return res.status;
+      };
+      expect([await send(), await send(alice), await send(bob)]).toEqual([401, 403, 200]);
+      const said = lines.join("\n");
+      expect(said).toContain("2 people");
+      expect(said).not.toContain(alice);
+    } finally {
+      await new Promise<void>((r) => server!.close(() => r()));
+    }
+    const broken = { env: { TOWER_MEMBERS: `alice:${alice};bob:${bob}` } };
+    await expect(cmdServe(dir, { http: true, port: 0 }, out, broken)).rejects.toThrow("entry 1");
   });
 });
 
@@ -739,14 +769,26 @@ describe("cmdRecordReads — the hook's half of a version-aware claim", () => {
     writeFileSync(join(dir, "auth.ts"), AUTH);
     await cmdRecordReads(dir, { agentId: "bob", repo: "acme/app", file: "auth.ts" });
     const service = buildService(dir);
-    // Looked up the way production partitions — deriving repoId from the root commit when
-    // there is one, as cmdClaim does. This used the bare repo name, which encoded the bug
-    // 0.12.0 fixed: reads and claims landed in different partitions inside a git repo.
-    const reads = service.store.takeReads("bob", resolveRepoKey(gitRepoId(dir), "acme/app"));
+    // Looked up the way production partitions, as cmdClaim does: "acme/app" is not this
+    // checkout, so it is not filed under this checkout's root commit.
+    const reads = service.store.takeReads("bob", resolveRepoKey(undefined, "acme/app"));
     service.store.close();
     expect(reads.length).toBeGreaterThan(0);
     expect(reads.every((r) => r.sig)).toBe(true);
     expect(reads.map((r) => r.symbol)).toContain("AuthService.verify");
+  });
+
+  it("files a read of this checkout under its root commit", async () => {
+    // A repo of its own: the temp folder may itself sit inside someone's git checkout.
+    execSync("git init -q", { cwd: dir });
+    execSync("git -c user.name=t -c user.email=t@t commit -q --allow-empty -m root", { cwd: dir });
+    writeFileSync(join(dir, "auth.ts"), AUTH);
+    const repo = basename(dir);
+    await cmdRecordReads(dir, { agentId: "bob", repo, file: "auth.ts" });
+    const service = buildService(dir);
+    const reads = service.store.takeReads("bob", resolveRepoKey(gitRepoId(dir), repo));
+    service.store.close();
+    expect(reads.length).toBeGreaterThan(0);
   });
 
   it("is silent when the file is gone — a Read must never fail on coordination", async () => {

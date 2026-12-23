@@ -3,9 +3,9 @@ import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import type { Server } from "node:http";
+import { createServer, request, type Server } from "node:http";
 import { startHttp, TowerService } from "@tower/server";
-import { remoteConfig } from "./remote.js";
+import { lazyRemote, openRemote, remoteConfig, withRemote } from "./remote.js";
 import { cmdGuard, cmdClaim, cmdComplete, cmdStatus, type ClaimArgs } from "./commands.js";
 
 let server: Server;
@@ -86,5 +86,101 @@ describe("cross-machine enforcement (hosted Tower)", () => {
       () => {},
     );
     expect(blocked).toBe(false);
+  });
+});
+
+describe("a connection that breaks", () => {
+  /** A server that carries a call out and then loses the answer, or never gets the call. */
+  async function flaky(breaks: "after" | "before") {
+    const service = new TowerService();
+    const real = await startHttp(service, { port: 0 });
+    const { port } = real.address() as AddressInfo;
+    let left = 1;
+    const front = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks);
+        const hit = body.includes("tools/call") && left-- > 0;
+        if (hit && breaks === "before") return void res.writeHead(503).end();
+        const up = request(
+          { port, path: req.url, method: req.method, headers: req.headers },
+          (r) => {
+            if (hit) return void r.resume().on("end", () => res.destroy());
+            res.writeHead(r.statusCode!, r.headers);
+            r.pipe(res);
+          },
+        );
+        up.end(body);
+      });
+    });
+    await new Promise<void>((r) => front.listen(0, "127.0.0.1", r));
+    const remote = lazyRemote({
+      url: `http://127.0.0.1:${(front.address() as AddressInfo).port}/mcp`,
+    });
+    const close = async () => {
+      await remote.close();
+      for (const s of [front, real]) {
+        s.closeAllConnections();
+        await new Promise<void>((r) => s.close(() => r()));
+      }
+    };
+    return { service, remote, close };
+  }
+  const task = { fromAgentId: "alice", toAgentId: "bob", repo: "r", kind: "task", body: "fix it" };
+
+  it("never sends a task twice, and says that it may have arrived", async () => {
+    const { service, remote, close } = await flaky("after");
+    await expect(remote.call("send_message", task)).rejects.toThrow(/may have happened/);
+    expect(service.listTasks({}).tasks).toHaveLength(1);
+    await remote.call("send_message", { ...task, body: "another" }); // the next one is fine
+    expect(service.listTasks({}).tasks).toHaveLength(2);
+    await close();
+  });
+
+  it("asks again when the call never arrived, or only asks for something", async () => {
+    const before = await flaky("before");
+    await before.remote.call("send_message", task);
+    expect(before.service.listTasks({}).tasks).toHaveLength(1);
+    await before.close();
+    const after = await flaky("after");
+    expect(await after.remote.call("list_tasks", {})).toEqual({ tasks: [] });
+    await after.close();
+    const suggestion = await flaky("after");
+    const next = { agentId: "bob/claude", repo: "r", branch: "main" };
+    await expect(suggestion.remote.call("next_task", next)).resolves.toBeDefined();
+    await suggestion.close();
+  });
+
+  it("does nothing more once it is closed", async () => {
+    const { service, remote, close } = await flaky("after");
+    await remote.call("list_tasks", {});
+    await remote.close();
+    await expect(remote.call("send_message", task)).rejects.toThrow(/closed/);
+    expect(service.listTasks({}).tasks).toHaveLength(0);
+    await close();
+  });
+});
+
+describe("x-tower-client", () => {
+  it("both connection helpers say which version is calling, so replies arrive whole", async () => {
+    // A field 0.12 never had: the server only keeps it for a client that says it is newer.
+    const service = new TowerService();
+    Object.assign(service, { heartbeatWorker: () => ({ ok: true, warning: "w" }) });
+    const newer = await startHttp(service, { port: 0 });
+    const cfg = { url: `http://127.0.0.1:${(newer.address() as AddressInfo).port}/mcp` };
+    const beat = { agentId: "bob/claude", repo: "r" };
+    try {
+      const once = await withRemote(cfg, (call) => call("heartbeat_worker", beat));
+      const proxy = await openRemote(cfg);
+      const open = await proxy.call("heartbeat_worker", beat);
+      await proxy.close();
+      expect([once, open]).toEqual([
+        { ok: true, warning: "w" },
+        { ok: true, warning: "w" },
+      ]);
+    } finally {
+      await new Promise<void>((r) => newer.close(() => r()));
+    }
   });
 });

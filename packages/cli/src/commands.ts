@@ -1,14 +1,8 @@
+// MUST be first: the hooks load this module directly, and must stay silent.
+import "./hush.js";
 import { writeFileSync, existsSync, readFileSync, mkdirSync, chmodSync } from "node:fs";
-import { join, basename } from "node:path";
-import { execSync } from "node:child_process";
-import type { Server } from "node:http";
-import {
-  startStdio,
-  connectStdio,
-  startHttp,
-  buildProxyMcpServer,
-  SymbolExtractor,
-} from "@tower/server";
+import { join } from "node:path";
+import { SymbolExtractor } from "@tower/server";
 import type {
   SymbolRef,
   Claim,
@@ -17,16 +11,13 @@ import type {
   Conflict,
   RecordReadsOutput,
   ListClaimsOutput,
-  Message,
   NextTaskOutput,
-  SendMessageOutput,
-  FetchMessagesOutput,
-  PendingOutput,
 } from "@tower/shared";
-import { normalizeRepoUrl, pickRootCommit } from "@tower/shared";
-import { renderConflicts, renderClaimsTable, formatAgo } from "./render.js";
+import { renderConflicts, renderClaimsTable } from "./render.js";
+import { repoIdentityFor } from "./repo-identity.js";
+import { idOnServer } from "./presence.js";
 import { hookContext, readWarning, renderAlternatives, towerRule } from "./nobody-waits.js";
-import { remoteConfig, withRemote, openRemote, type RemoteCall } from "./remote.js";
+import { remoteConfig, withRemote, type RemoteCall } from "./remote.js";
 import {
   buildService,
   towerDir,
@@ -37,8 +28,23 @@ import {
   PRE_COMMIT_HOOK,
   POST_COMMIT_HOOK_SCRIPT,
   type BuildOptions,
-  loadProjectId,
 } from "./lib.js";
+
+export { gitDefaults, gitRepoId, repoIdentity, repoIdentityFor } from "./repo-identity.js";
+export { localIdentity, personAt, windowId, type Identity } from "./identity.js";
+export { cmdInbox, cmdNudge } from "./mail.js";
+export { closeWindow, cmdPresence, cmdRelease, hookIdentity } from "./presence.js";
+export type { PresenceArgs } from "./presence.js";
+export { cmdServe, localModeWarning, localServeConflict, resolvePort } from "./serve.js";
+export { lazyRemote } from "./remote.js";
+export { cmdSend, gatherSendArgs, type Ask, type SendArgs } from "./send.js";
+/**
+ * Re-exported so existing callers keep working; the implementation now lives in
+ * `@tower/shared` so the CLI, the server and the hooks all normalize identically.
+ * Three copies of this function was how one team ended up in three partitions.
+ */
+export { normalizeRepoUrl } from "@tower/shared";
+export type { ServeArgs, ServeDeps } from "./serve.js";
 
 export type Writer = (line: string) => void;
 const stdout: Writer = (l) => process.stdout.write(l + "\n");
@@ -104,6 +110,8 @@ export interface ClaimArgs {
   etaMinutes?: number;
   /** guard only: proceed past a hard collision (the [f] option), claiming anyway. */
   force?: boolean;
+  /** The window claiming, so it never collides with itself and ends with its claims. */
+  sessionId?: string;
 }
 
 /**
@@ -177,7 +185,10 @@ export const CLAUDE_HOOKS = {
       hooks: [{ type: "command", command: "node hooks/posttooluse-tower.mjs" }],
     },
   ],
-  SessionEnd: [{ hooks: [{ type: "command", command: "node hooks/sessionend-tower.mjs" }] }],
+  // Claude Code gives SessionEnd 1.5 s unless told otherwise, too little to reach a server.
+  SessionEnd: [
+    { hooks: [{ type: "command", command: "node hooks/sessionend-tower.mjs", timeout: 10 }] },
+  ],
 } as const;
 
 /**
@@ -444,9 +455,9 @@ export async function cmdClaim(
   const intent = {
     agentId: args.agentId,
     repo: args.repo,
-    // Fall back to deriving it here, so every caller partitions the same way even if it
-    // forgot to pass one.
-    ...((args.repoId ?? gitRepoId(cwd)) ? { repoId: args.repoId ?? gitRepoId(cwd) } : {}),
+    // Derived here, so every caller partitions the same way even if it passed nothing.
+    ...repoIdentityFor(cwd, args.repo, args),
+    ...(args.sessionId ? { sessionId: args.sessionId } : {}),
     branch: args.branch,
     files: args.files,
     symbols,
@@ -457,11 +468,11 @@ export async function cmdClaim(
 
   const remote = remoteConfig();
   if (remote) {
-    return withRemote(remote, async (call) => {
-      const { claimId, conflicts, blocking, alternatives } = (await call(
-        "claim_intent",
-        intent,
-      )) as ClaimIntentOutput;
+    return withRemote(remote, async (call, version) => {
+      const { claimId, conflicts, blocking, alternatives } = (await call("claim_intent", {
+        ...intent,
+        agentId: idOnServer(version, intent),
+      })) as ClaimIntentOutput;
       if (claimId) writeClaimId(cwd, claimId);
       const lookup = conflicts.length
         ? await remoteClaimLookup(call, args.repo, args.branch)
@@ -511,11 +522,11 @@ export async function cmdGuard(
   build?: BuildOptions,
 ): Promise<boolean> {
   const symbols = await resolveSymbols(cwd, args.files, args.symbols);
-  const repoId = args.repoId ?? gitRepoId(cwd);
   const intent = {
     agentId: args.agentId,
     repo: args.repo,
-    ...(repoId ? { repoId } : {}),
+    ...repoIdentityFor(cwd, args.repo, args),
+    ...(args.sessionId ? { sessionId: args.sessionId } : {}),
     branch: args.branch,
     files: args.files,
     symbols,
@@ -552,8 +563,9 @@ export async function cmdGuard(
 
   const remote = remoteConfig();
   if (remote) {
-    return withRemote(remote, async (call) => {
-      const res = (await call("claim_intent", intent)) as ClaimIntentOutput;
+    return withRemote(remote, async (call, version) => {
+      const agentId = idOnServer(version, intent);
+      const res = (await call("claim_intent", { ...intent, agentId })) as ClaimIntentOutput;
       const lookup = res.conflicts.some((c) => c.severity === "hard")
         ? await remoteClaimLookup(call, args.repo, args.branch)
         : () => undefined;
@@ -581,23 +593,6 @@ export interface NextTaskArgs {
  * (dependencies idle, under the per-module agent limit), given everyone's active claims.
  * Candidates come from `.tower/policy.yaml` modules.
  */
-/**
- * The identity every server call must carry so a fork, a mirror and the upstream all
- * land in one coordination space. Resolution order matches `resolveRepoKey`:
- * an explicit flag, then `.tower/policy.yaml`'s projectId, then the git root commit.
- *
- * Every command that reaches the server sends this — a command that forgets it is
- * invisible to the ones that don't, which is the exact bug this release fixes.
- */
-export function repoIdentity(
-  cwd: string,
-  args: { repoId?: string; projectId?: string } = {},
-): { repoId?: string; projectId?: string } {
-  const projectId = args.projectId ?? loadProjectId(cwd);
-  const repoId = args.repoId ?? gitRepoId(cwd);
-  return { ...(repoId ? { repoId } : {}), ...(projectId ? { projectId } : {}) };
-}
-
 export async function cmdNextTask(
   cwd: string,
   args: NextTaskArgs,
@@ -607,7 +602,7 @@ export async function cmdNextTask(
   const input = {
     agentId: args.agentId,
     repo: args.repo,
-    ...repoIdentity(cwd, args),
+    ...repoIdentityFor(cwd, args.repo, args),
     candidates: [],
   };
   const remote = remoteConfig();
@@ -709,417 +704,6 @@ export async function cmdStatus(
   service.store.close();
 }
 
-export interface ServeArgs {
-  http?: boolean;
-  port?: number;
-  token?: string;
-  host?: string;
-  /** Proxy mode: forward every tool to this hosted Tower, stamping identity on the way. */
-  remote?: string;
-}
-
-/**
- * Resolve the HTTP port: an explicit `--port` wins, else the `PORT` env var (set by
- * Render/Railway/Fly and most PaaS), else 4319. Lets the deploy buttons "just work".
- */
-export function resolvePort(
-  argPort: number | undefined,
-  env: NodeJS.ProcessEnv = process.env,
-): number {
-  if (argPort != null) return argPort;
-  const fromEnv = env.PORT ? Number(env.PORT) : NaN;
-  return Number.isFinite(fromEnv) ? fromEnv : 4319;
-}
-
-/**
- * The warning shown when `serve` would run a **local** server while `TOWER_URL` points
- * somewhere else — the highest-severity defect found in testing, because it fails with
- * no visible symptom. A decision logged through the MCP tool landed in the local
- * `.tower/tower.db` while the hosted board stayed empty, so a team can believe it is
- * coordinating on a shared server while every write goes to a file on one laptop.
- */
-export function localModeWarning(url: string): string {
-  return [
-    "WARNING: TOWER_URL is set (" + url + "), but `serve` starts a LOCAL server.",
-    "",
-    "   Everything written through it would go to .tower/tower.db on this machine,",
-    "   NOT to the shared Tower - silently. Your teammates would see nothing.",
-    "",
-    "   Run the client here as a proxy instead, so this repo's identity is computed",
-    "   on this machine and stamped onto every call:",
-    "",
-    '     "tower": { "command": "npx",',
-    '                "args": ["-y", "tower-mcp", "serve", "--remote", "' + url + '"] }',
-    "",
-    "   Or run: npx -y tower-mcp setup --url " + url + " --token <TOWER_TOKEN>",
-    "",
-    "   Do not point the agent straight at the URL. A direct entry skips this machine,",
-    "   so nothing computes repoId and a fork and its upstream coordinate apart.",
-  ].join("\n");
-}
-
-/**
- * Returns the configured remote URL when starting `serve` here would silently create a
- * **local** server instead — otherwise `undefined`.
- *
- * `--http` *is* the server, so `TOWER_URL` is irrelevant in that mode; only the stdio
- * path (the one an editor spawns) can create the split brain this guards against.
- */
-export function localServeConflict(
-  args: Pick<ServeArgs, "http">,
-  env: NodeJS.ProcessEnv,
-): string | undefined {
-  if (args.http) return undefined;
-  const url = env.TOWER_URL?.trim();
-  return url ? url : undefined;
-}
-
-export interface ServeDeps {
-  /** Interactive confirm, used only when stdin is a TTY. */
-  ask?: Ask;
-  isTTY?: boolean;
-  env?: NodeJS.ProcessEnv;
-}
-
-/**
- * Start the coordination server (stdio by default, or HTTP). Returns the HTTP
- * Server when in `--http` mode (so callers/tests can close it); undefined for stdio.
- */
-/**
- * A remote connection that dials on first use and re-dials after a drop.
- *
- * The proxy is on the critical path of every session, so it must never take the MCP
- * server down with it: a laptop that slept, a host that idled, or a redeploy would
- * otherwise leave every tool throwing for the rest of the day. One retry on a fresh
- * connection covers the common cases (cold start, dropped socket); a genuine outage
- * surfaces as a clear tool error rather than a silent no-op.
- */
-export function lazyRemote(
-  cfg: { url: string; token?: string },
-  log: Writer = () => {},
-): { call: RemoteCall; close: () => Promise<void> } {
-  let conn: Promise<{ call: RemoteCall; close: () => Promise<void> }> | null = null;
-
-  const connect = (): Promise<{ call: RemoteCall; close: () => Promise<void> }> => {
-    conn ??= openRemote(cfg).catch((err: unknown) => {
-      conn = null; // never cache a failure — the next call should dial again
-      throw err;
-    });
-    return conn;
-  };
-
-  const call: RemoteCall = async (tool, args) => {
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        return await (await connect()).call(tool, args);
-      } catch (err) {
-        lastError = err;
-        conn = null; // drop the socket and dial fresh on the retry
-        if (attempt === 0) log(`Tower: reconnecting to ${cfg.url}…`);
-      }
-    }
-    const reason = lastError instanceof Error ? lastError.message : String(lastError);
-    throw new Error(
-      `Tower is unreachable at ${cfg.url} (${reason}). Coordination is NOT enforced for ` +
-        `this call — treat it as unchecked and retry once the server is back.`,
-    );
-  };
-
-  return {
-    call,
-    close: async () => {
-      const open = conn;
-      conn = null;
-      if (!open) return;
-      try {
-        await (await open).close();
-      } catch {
-        // already gone
-      }
-    },
-  };
-}
-
-export async function cmdServe(
-  cwd: string,
-  args: ServeArgs,
-  log: Writer = (l) => process.stderr.write(l + "\n"),
-  deps: ServeDeps = {},
-): Promise<Server | undefined> {
-  const env = deps.env ?? process.env;
-
-  // Proxy mode: run the MCP client here on the developer's machine so the project
-  // identity (repoId / projectId) can be computed from cwd and stamped onto every
-  // call. Pointing .mcp.json straight at the hosted URL skips this machine entirely,
-  // which is how a fork and its upstream silently coordinated in separate spaces.
-  const proxyUrl = args.remote ?? (args.http ? undefined : env.TOWER_PROXY_URL);
-  if (proxyUrl) {
-    const identity = repoIdentity(cwd);
-    const token = args.token ?? env.TOWER_TOKEN;
-    log(`Tower proxy → ${proxyUrl}`);
-    log(
-      identity.projectId
-        ? `  project: ${identity.projectId} (from .tower/policy.yaml)`
-        : identity.repoId
-          ? `  repoId:  ${identity.repoId.slice(0, 12)}… (git root commit — forks match)`
-          : `  ⚠ no repoId and no projectId — not a git repo. Teammates on a fork will NOT` +
-            ` see your claims. Set "projectId: <name>" in .tower/policy.yaml.`,
-    );
-    // Connect lazily, and serve stdio first. Dialling the server up front means a cold
-    // host (Render's free tier sleeps and takes ~50s to wake), a stale token or a flaky
-    // network kills the process before it ever speaks MCP — the editor then shows a dead
-    // server with no Tower tools at all, which is worse than the bug this replaced. The
-    // tools are always present; a call that cannot reach the server fails loudly, once.
-    const { call, close } = lazyRemote(token ? { url: proxyUrl, token } : { url: proxyUrl }, log);
-    try {
-      await connectStdio(buildProxyMcpServer(call, identity));
-    } finally {
-      await close();
-    }
-    return undefined;
-  }
-
-  const remoteUrl = localServeConflict(args, env);
-  if (remoteUrl) {
-    log(localModeWarning(remoteUrl));
-    const isTTY = deps.isTTY ?? Boolean(process.stdin.isTTY);
-    if (!isTTY) {
-      // Spawned by an MCP client, so nobody can answer — refuse rather than write
-      // somewhere nobody will look.
-      log("");
-      log("   Refusing to start local-only. Register the HTTP endpoint above, or unset TOWER_URL.");
-      throw new Error("serve: TOWER_URL is set - refusing to start a silent local server");
-    }
-    const answer = deps.ask ? await deps.ask("Start a LOCAL server anyway? [y/N]: ") : "";
-    if (!/^y(es)?$/i.test(answer.trim())) {
-      throw new Error("serve: cancelled - TOWER_URL is set");
-    }
-    log("   Continuing with a local server at your request.");
-  }
-
-  const service = buildService(cwd);
-  if (args.http) {
-    const port = resolvePort(args.port);
-    const token = args.token ?? process.env.TOWER_TOKEN;
-    const host = args.host ?? "127.0.0.1";
-    const server = await startHttp(service, {
-      port,
-      host,
-      ...(token ? { token } : {}),
-    });
-    server.on("close", () => service.store.close());
-    log(`Tower listening on http://${host}:${port}/mcp${token ? " (token required)" : ""}`);
-    log(`Live board:      http://${host}:${port}/board`);
-    return server;
-  }
-  log("Tower serving over stdio.");
-  await startStdio(service);
-  return undefined;
-}
-
-export interface SendArgs {
-  from: string;
-  to: string;
-  repo: string;
-  body: string;
-  /** Send as a task request instead of a plain message. */
-  task?: boolean;
-  replyTo?: string;
-}
-
-/**
- * Re-exported so existing callers keep working; the implementation now lives in
- * `@tower/shared` so the CLI, the server and the hooks all normalize identically.
- * Three copies of this function was how one team ended up in three partitions.
- */
-export { normalizeRepoUrl } from "@tower/shared";
-
-/** Root-commit lookups shell out to git, so cache per (cwd, process). */
-const repoIdCache = new Map<string, string | undefined>();
-
-/**
- * The repository's root commit sha — identical across every clone, fork and mirror,
- * which is what lets a fork and its upstream share one coordination space.
- * `undefined` for shallow clones and non-repos; callers fall back to the remote URL.
- */
-export function gitRepoId(cwd: string): string | undefined {
-  if (repoIdCache.has(cwd)) return repoIdCache.get(cwd);
-  let id: string | undefined;
-  try {
-    const out = execSync("git rev-list --max-parents=0 HEAD", {
-      cwd,
-      stdio: ["ignore", "pipe", "ignore"],
-    }).toString();
-    id = pickRootCommit(out);
-  } catch {
-    id = undefined; // shallow clone, empty repo, or not a repo at all
-  }
-  repoIdCache.set(cwd, id);
-  return id;
-}
-
-/** Best-effort defaults so `tower send` can skip questions: agent id + repo from git. */
-export function gitDefaults(
-  cwd: string,
-  env: NodeJS.ProcessEnv = process.env,
-): {
-  defaultFrom: string;
-  defaultRepo: string;
-  defaultRepoId?: string;
-} {
-  const git = (cmd: string): string => {
-    try {
-      return execSync(cmd, { cwd, stdio: ["ignore", "pipe", "ignore"] })
-        .toString()
-        .trim();
-    } catch {
-      return "";
-    }
-  };
-  const origin = git("git config --get remote.origin.url");
-  const repoId = gitRepoId(cwd);
-  return {
-    defaultFrom: env.TOWER_AGENT || git("git config user.name") || "dev",
-    defaultRepo: origin ? normalizeRepoUrl(origin) : basename(cwd),
-    ...(repoId ? { defaultRepoId: repoId } : {}),
-  };
-}
-
-export type Ask = (question: string) => Promise<string>;
-
-/**
- * Interactive completion for `tower send`: derivable fields (from/repo) come from git,
- * everything else is asked — so the command can be just `tower send`.
- */
-export async function gatherSendArgs(
-  partial: Partial<SendArgs>,
-  ctx: { defaultFrom: string; defaultRepo: string; ask: Ask },
-): Promise<SendArgs> {
-  const required = async (given: string | undefined, question: string): Promise<string> => {
-    if (given) return given;
-    let answer = "";
-    while (!answer) answer = (await ctx.ask(question)).trim();
-    return answer;
-  };
-  const to = await required(partial.to, "To (agent id, or * for everyone): ");
-  const body = await required(partial.body, "Message: ");
-  let task = partial.task;
-  if (task === undefined) {
-    task = /^y(es)?$/i.test((await ctx.ask("Is this a task for them? [y/N]: ")).trim());
-  }
-  return {
-    from: partial.from ?? ctx.defaultFrom,
-    to,
-    repo: partial.repo ?? ctx.defaultRepo,
-    body,
-    task,
-    ...(partial.replyTo ? { replyTo: partial.replyTo } : {}),
-  };
-}
-
-/** Send an async message/task to another agent (the agent channel, from the terminal). */
-export async function cmdSend(
-  cwd: string,
-  args: SendArgs,
-  out: Writer = stdout,
-  build?: BuildOptions,
-): Promise<void> {
-  const input = {
-    fromAgentId: args.from,
-    toAgentId: args.to,
-    repo: args.repo,
-    body: args.body,
-    kind: (args.task ? "task" : "message") as "task" | "message",
-    ...(args.replyTo ? { replyTo: args.replyTo } : {}),
-  };
-  const remote = remoteConfig();
-  const { id } = remote
-    ? ((await withRemote(remote, (call) => call("send_message", input))) as SendMessageOutput)
-    : (() => {
-        const service = buildService(cwd, build);
-        const r = service.sendMessage(input);
-        service.store.close();
-        return r;
-      })();
-  out(`📨 Sent ${args.task ? "task" : "message"} ${id.slice(0, 8)} → ${args.to}`);
-}
-
-function renderMessages(messages: Message[], now: number): string {
-  if (!messages.length) return "Inbox empty.";
-  return messages
-    .map((m) => {
-      const tag = m.kind === "task" ? "TASK" : m.kind === "task_update" ? "DONE" : "MSG ";
-      return `[${tag}] ${m.fromAgentId} → ${m.toAgentId} (${formatAgo(now - m.createdAt)})\n       ${m.body}${m.replyTo ? `\n       ↪ re: ${m.replyTo.slice(0, 8)}` : ""}\n       (reply: tower send --reply-to ${m.id.slice(0, 8)}… )`;
-    })
-    .join("\n");
-}
-
-/** Read (and mark read) an agent's inbox. */
-export async function cmdInbox(
-  cwd: string,
-  args: { agentId: string; repo?: string },
-  out: Writer = stdout,
-  build?: BuildOptions,
-): Promise<void> {
-  const input = {
-    agentId: args.agentId,
-    ...(args.repo ? { repo: args.repo } : {}),
-    unreadOnly: true,
-  };
-  const remote = remoteConfig();
-  const { messages } = remote
-    ? ((await withRemote(remote, (call) => call("fetch_messages", input))) as FetchMessagesOutput)
-    : (() => {
-        const service = buildService(cwd, build);
-        const r = service.fetchMessages(input);
-        service.store.close();
-        return r;
-      })();
-  out(renderMessages(messages, Date.now()));
-}
-
-/** Read-only nudge: how many tasks/messages are waiting for you. Marks nothing read,
- * prints nothing when the inbox is clear — meant to run from a Claude Code hook so an
- * interactive agent gets "🗼 Tower: N tasks waiting" without polling the board. */
-export async function cmdNudge(
-  cwd: string,
-  args: { agentId: string; repo?: string; json?: boolean },
-  out: Writer = stdout,
-  build?: BuildOptions,
-): Promise<void> {
-  const input = { agentId: args.agentId, ...(args.repo ? { repo: args.repo } : {}) };
-  const remote = remoteConfig();
-  const { unreadMessages, openTasks } = remote
-    ? ((await withRemote(remote, (call) => call("pending", input))) as PendingOutput)
-    : (() => {
-        const service = buildService(cwd, build);
-        const r = service.pending(input);
-        service.store.close();
-        return r;
-      })();
-
-  if (args.json) {
-    out(JSON.stringify({ unreadMessages, openTasks }));
-    return;
-  }
-  if (unreadMessages + openTasks === 0) return; // silent when nothing waits
-
-  // A delegated task IS an unread message (same id), so it's counted in both. Report the
-  // inbox unread total as the headline and call out how many of them are delegated tasks —
-  // don't add the two numbers, or a single task reads as "2 things waiting".
-  const taskNote =
-    openTasks > 0 ? ` (${openTasks} delegated task${openTasks === 1 ? "" : "s"})` : "";
-  const headline =
-    unreadMessages > 0
-      ? `${unreadMessages} unread${taskNote}`
-      : `${openTasks} open delegated task${openTasks === 1 ? "" : "s"}`;
-  out(
-    `🗼 Tower: ${headline} waiting for ${args.agentId}. ` +
-      `Call fetch_messages / list_tasks to pick up.`,
-  );
-}
-
 /** Poll the active-claims table until interrupted. */
 export async function cmdWatch(
   cwd: string,
@@ -1139,77 +723,6 @@ export async function cmdWatch(
   });
 }
 
-export interface PresenceArgs {
-  agentId: string;
-  repo: string;
-  repoId?: string;
-  runner?: string;
-}
-
-/**
- * Announce that an agent session is alive, and extend the claims it holds.
- *
- * Presence used to depend on an agent volunteering `heartbeat_worker`, which an
- * interactive editor session never does — so the board reported zero agents during
- * active multi-agent work. The session-lifecycle hooks call this instead, so liveness
- * is driven by the harness rather than by agent goodwill.
- */
-export async function cmdPresence(
-  cwd: string,
-  args: PresenceArgs,
-  out: Writer = stdout,
-): Promise<void> {
-  const payload = {
-    agentId: args.agentId,
-    repo: args.repo,
-    runner: args.runner ?? "interactive",
-    status: "ok" as const,
-  };
-
-  const remote = remoteConfig();
-  if (remote) {
-    await withRemote(remote, async (call) => {
-      await call("heartbeat_worker", payload);
-      return undefined;
-    });
-    out(`presence: ${args.agentId} on ${remote.url}`);
-    return;
-  }
-
-  const service = buildService(cwd);
-  service.heartbeatWorker(payload);
-  service.store.close();
-  out(`presence: ${args.agentId} (local)`);
-}
-
-/**
- * Release every active claim an agent holds — called when a session ends, so a closed
- * editor stops blocking files it is no longer editing.
- */
-export async function cmdRelease(
-  cwd: string,
-  agentId: string,
-  out: Writer = stdout,
-): Promise<number> {
-  const remote = remoteConfig();
-  if (remote) {
-    return withRemote(remote, async (call) => {
-      const { claims } = (await call("list_claims", { status: "active" })) as ListClaimsOutput;
-      const mine = claims.filter((c) => c.agentId === agentId);
-      for (const c of mine) await call("release_claim", { claimId: c.id });
-      out(`released ${mine.length} claim(s) for ${agentId}`);
-      return mine.length;
-    });
-  }
-
-  const service = buildService(cwd);
-  const mine = service.store.listClaims({ status: "active" }).filter((c) => c.agentId === agentId);
-  for (const c of mine) service.store.releaseClaim(c.id);
-  service.store.close();
-  out(`released ${mine.length} claim(s) for ${agentId}`);
-  return mine.length;
-}
-
 export interface RecordReadsArgs {
   agentId: string;
   repo: string;
@@ -1217,6 +730,8 @@ export interface RecordReadsArgs {
   /** So a read of work on another branch is warned as soft. The hook passes it. */
   branch?: string;
   file: string;
+  /** The window that read it, so another window of this agent doesn't inherit the read. */
+  sessionId?: string;
 }
 
 /**
@@ -1237,25 +752,23 @@ export async function cmdRecordReads(cwd: string, args: RecordReadsArgs): Promis
   );
   if (reads.length === 0) return [];
 
-  const projectId = loadProjectId(cwd);
-  // Derived exactly as cmdClaim derives it. Without the fallback a caller that omitted
-  // repoId recorded its reads under the bare repo name while its claims went under the
-  // root commit — two partitions, so no read was ever matched against a claim.
-  const repoId = args.repoId ?? gitRepoId(cwd);
   const payload = {
     agentId: args.agentId,
     repo: args.repo,
-    ...(repoId ? { repoId } : {}),
-    ...(projectId ? { projectId } : {}),
+    // Derived exactly as cmdClaim derives it, or reads and claims land in two partitions
+    // and no read is ever matched against a claim.
+    ...repoIdentityFor(cwd, args.repo, args),
     ...(args.branch ? { branch: args.branch } : {}),
+    ...(args.sessionId ? { sessionId: args.sessionId } : {}),
     reads,
   };
   // The warnings come back to the caller — the PostToolUse hook — which is what gets
   // them in front of the agent at the moment of reading rather than at its next claim.
   const remote = remoteConfig();
   if (remote) {
-    const res = (await withRemote(remote, (call) => call("record_reads", payload))) as
-      RecordReadsOutput | undefined;
+    const res = (await withRemote(remote, (call, version) =>
+      call("record_reads", { ...payload, agentId: idOnServer(version, payload) }),
+    )) as RecordReadsOutput | undefined;
     return res?.conflicts ?? [];
   }
   const service = buildService(cwd);

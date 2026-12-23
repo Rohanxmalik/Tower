@@ -1,5 +1,6 @@
 import webpush from "web-push";
-import type { DelegatedTask } from "@tower/shared";
+import type { DelegatedTask, HeldReason } from "@tower/shared";
+import type { ThreadSummary } from "./conversations.js";
 import type { TowerStore } from "./store/sqlite.js";
 
 /**
@@ -78,6 +79,29 @@ export async function sendApprovalPush(
     title: "Tower: task needs your OK",
     body: `${task.fromAgentId} → ${task.toAgentId}: ${task.body.slice(0, 120)}`,
     tag: task.id,
+  });
+  await broadcast(store, keys, payload, sender);
+}
+
+const PAUSED_BECAUSE: Record<HeldReason, string> = {
+  limit: "reached its reply limit",
+  repeating: "keeps saying the same thing",
+  stopped: "was stopped",
+};
+
+/** Notify every subscribed browser that agents are waiting for a person to look. */
+export async function sendNeedsHumanPush(
+  store: TowerStore,
+  keys: PushKeys,
+  thread: ThreadSummary,
+  sender: PushSender = defaultSender,
+): Promise<void> {
+  const payload = JSON.stringify({
+    title: "Tower: a conversation needs you",
+    body:
+      `${thread.participants.join(" and ")} on ${thread.repo}: ` +
+      `it ${PAUSED_BECAUSE[thread.needsHuman ?? "limit"]}.`,
+    tag: thread.id,
   });
   await broadcast(store, keys, payload, sender);
 }

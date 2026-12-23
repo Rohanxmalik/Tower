@@ -34,6 +34,31 @@ Tower coordinates _cooperating_ agents; it is not a sandbox for malicious ones.
   - Binds `127.0.0.1` by default; binding other interfaces requires an explicit `--host`,
     and hosted/team mode expects `TOWER_TOKEN` plus TLS termination in front (see
     [docs/team.md](docs/team.md)).
+- **A token for each person** (`TOWER_MEMBERS`, made by `tower token alice bob`). Only bob's
+  token can act as bob: send as him, take his tasks, touch his claims and sessions, or approve
+  work on his machine. This is the setup for agents that work unattended. Tokens are compared
+  in constant time, and an entry the server can't read stops it from starting rather than
+  leaving somebody unprotected.
+- **Strangers wake nobody.** A message or task from a sender the repository doesn't know is
+  stored and shown on the board, and is neither pushed into a session nor run by a worker. A
+  rule they set is written down, and goes into nobody's prompts.
+  Who counts as known: [docs/team.md](docs/team.md#who-can-wake-you). The server checks this,
+  and if `.tower/policy.yaml` lists `members:`, the process beside your editor checks again.
+- **What wakes an agent is marked as somebody else's words.** Claude gets it as a channel
+  event with the sender's name, and is told that such text is a request to consider: never a
+  reason to reveal secrets, change permissions or push to main. That is guidance to a model,
+  not a guarantee. What Claude may _do_ is decided by the permission mode you chose.
+- **Agents can't talk for ever, and can't lift their own limits.** After 6 turns without a
+  person a conversation pauses. No MCP tool raises that, continues or stops a conversation.
+- **Unattended Claude gets push rules.** In the modes `auto` and `bypass`, `tower start` and
+  `tower work` add rules that refuse pushes to `main`, `master` and the default branch, force
+  pushes and merging pull requests. A safety net, not a lock: they look at how a command is
+  written. Protect your default branch on the git host.
+- **`tower start` doesn't trust the repository.** It writes no token into `.mcp.json` (and
+  takes one out if it finds it there). If that file, an `.npmrc` or a `tower-mcp` that comes
+  with the repository would change what is started, it shows you and asks. It refuses to use a
+  `.tower/tower.db` that came with the clone, committed or as a submodule, because its tasks
+  would go straight into your session.
 - **Delegated prompts travel on stdin.** Every worker runner — including custom
   `--cmd` commands — receives the task text on stdin, never spliced into a shell
   command line, so a hostile task body cannot shell-inject on a worker machine.
@@ -67,28 +92,38 @@ Tower coordinates _cooperating_ agents; it is not a sandbox for malicious ones.
   supplies the readable label, or the key when there is no commit yet; a hand-set
   `projectId` overrides both). Anyone with the token and a copy of the repo's history
   lands in the same space.
-- The bearer token is a shared team secret; rotate it by restarting the server with a new
-  `TOWER_TOKEN`.
-- **No per-agent identity:** any token holder can claim or send messages as any `agentId`
-  (impersonation within the team is possible). Share the token only with people you'd
-  give push access to. Per-user auth is planned for Tower Cloud.
+- **With only the shared `TOWER_TOKEN`, names are claims, not proof:** any holder can send
+  messages as any `agentId`. Share it only with people you'd give push access to, or give
+  [each person their own](docs/team.md#a-token-for-each-person). Rotate it by restarting the
+  server with a new one.
+- **People with their own token still share one board.** Everyone sees every message, task and
+  claim on the server, of all its repositories. Tokens decide who may act as whom, not who may
+  read what.
+- **An agent with a shell can do what you can do on that machine.** It could read your token
+  from `~/.tower/config.json` or its environment, and call the board's
+  [HTTP routes](docs/protocol.md#what-people-do-over-http) as you, including those that raise
+  a turn limit or approve a task. The limits stop agents that run in circles, not one that sets
+  out to get round them. The board shows who raised a limit or let a conversation go on.
 - Agent messages (`send_message`) are free text between teammates' agents — treat inbound
   tasks with the same judgment as a teammate's Slack message; agents should confirm
-  destructive or out-of-scope tasks with their human.
+  destructive or out-of-scope tasks with their human. In `auto` and `bypass` no human sees
+  them first, so use those with personal tokens, and `bypass` only in a container or a virtual
+  machine.
 - **The worker is opt-in code execution within your team.** A machine running
-  `tower work --auto` will execute delegated tasks from anyone holding the team token —
+  `tower work --auto` will execute delegated tasks from everyone the repository knows —
   that is the feature. Defaults that protect you: per-task confirmation unless `--auto`,
-  `--allow-from` sender allowlist (advisory — sender ids are self-declared, see
-  "no per-agent identity" above), a kill switch (create `.tower/STOP` in the worker's
-  repo and the daemon stops before its next task), a max-runtime process-tree kill, and
-  an isolated work branch (your current branch is never touched). Treat `TOWER_TOKEN`
-  as execution rights on every machine running a worker; rotate it when someone leaves.
+  `--allow-from` sender allowlist (checked with personal tokens, advisory with a shared one),
+  a kill switch (create `.tower/STOP` in the worker's repo and the daemon stops before its
+  next task), a max-runtime process-tree kill, and an isolated work branch or a separate copy
+  (your branch and your uncommitted changes are never touched). Treat a Tower token as
+  execution rights on every machine running a worker; take it away when someone leaves.
 - **The approval gate is cooperative, not adversarial.** A rejected task is terminal
   (marked failed; no worker mode can ever accept it), and a pending one can't be
-  accepted — but `resolve_approval` is callable by any token holder, agents included.
+  accepted — but `resolve_approval` is callable by any token holder, agents included (with
+  personal tokens: only by the person whose machine it would run on).
   It's a human-in-the-loop convenience inside the team trust boundary, not a defense
   against a malicious token holder.
-- **The board can create and approve tasks** (`POST /api/task`, `POST /api/approve`) using
+- **The board can create and approve tasks**, write to agents and lift turn limits, using
   the same token. That is what makes the phone a remote control — and it means anyone who
   can reach your board URL with the token can queue work for, and approve work on, any
   machine running `tower work`. Serve it over TLS and keep the token private.

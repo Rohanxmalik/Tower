@@ -17,6 +17,8 @@ import {
   CompleteClaimOutput,
   TOOL_SCHEMAS,
   TOWER_VERSION,
+  CreateTaskInput,
+  SessionMode,
 } from "./protocol.js";
 
 describe("SymbolRef", () => {
@@ -327,5 +329,110 @@ describe("version and tool count cannot drift from what users are told", () => {
     // publish fails with a 400 — and because npm versions are immutable, the fix is a
     // whole new release, not an edit. That is what it cost the first time.
     expect(pkg.mcpName, "packages/cli/package.json is missing mcpName").toBe(server.name);
+  });
+});
+
+describe("0.13.0 — addresses and awake agents", () => {
+  const base = { agentId: "bob/claude", repo: "acme/app" };
+  const ids = { sessionId: "s1", label: "api" };
+
+  it("claim calls take a sessionId and label", () => {
+    const calls = [
+      TOOL_SCHEMAS.claim_intent.input.parse({ ...base, ...ids, branch: "main" }),
+      TOOL_SCHEMAS.check_collision.input.parse({ ...base, ...ids, branch: "main" }),
+      TOOL_SCHEMAS.propose_intent.input.parse({ ...base, ...ids, purpose: "p" }),
+      TOOL_SCHEMAS.record_reads.input.parse({ ...base, ...ids }),
+    ];
+    for (const parsed of calls) expect(parsed).toMatchObject(ids);
+  });
+
+  it("task and message calls take the new optional fields", () => {
+    const task = { taskId: "t1", agentId: "bob/claude" };
+    const accept = { ...task, sessionId: "s1", mode: "listening", maxConcurrent: 2 };
+    expect(TOOL_SCHEMAS.accept_task.input.parse(accept)).toEqual(accept);
+    expect(TOOL_SCHEMAS.complete_task.input.parse({ ...task, sessionId: "s1" })).toMatchObject({
+      sessionId: "s1",
+    });
+
+    const extra = { sessionId: "s1", expectsReply: true, files: ["a.ts"] };
+    const send = { fromAgentId: "bob/claude", toAgentId: "alice", repo: "r", body: "hi" };
+    expect(TOOL_SCHEMAS.send_message.input.parse({ ...send, ...extra })).toMatchObject(extra);
+    expect(CreateTaskInput.parse({ repo: "r", body: "b", files: ["a.ts"] }).files).toEqual([
+      "a.ts",
+    ]);
+
+    const beat = {
+      ...base,
+      sessionId: "s1",
+      mode: "worker",
+      maxConcurrent: 1,
+      legacyId: "Bob B",
+      personKey: "k",
+    };
+    expect(TOOL_SCHEMAS.heartbeat_worker.input.parse(beat)).toMatchObject(beat);
+  });
+
+  it("mode is one of three, and maxConcurrent a positive integer", () => {
+    expect(SessionMode.options).toEqual(["listening", "interactive", "worker"]);
+    const accept = { taskId: "t1", agentId: "a" };
+    for (const bad of [{ mode: "asleep" }, { maxConcurrent: 0 }, { maxConcurrent: 1.5 }]) {
+      const res = TOOL_SCHEMAS.accept_task.input.safeParse({ ...accept, ...bad });
+      expect(res.success, JSON.stringify(bad)).toBe(false);
+    }
+  });
+
+  it("replies can carry threads, leases, holds and warnings", () => {
+    const message = {
+      id: "m1",
+      repo: "r",
+      fromAgentId: "alice",
+      toAgentId: "bob",
+      kind: "message",
+      body: "hi",
+      createdAt: 1,
+      threadId: "m1",
+      expectsReply: true,
+      held: false,
+    };
+    const task = {
+      id: "t1",
+      repo: "r",
+      fromAgentId: "alice",
+      toAgentId: "bob",
+      body: "b",
+      status: "open",
+      createdAt: 1,
+      updatedAt: 1,
+      files: ["a.ts"],
+      leaseUntil: 2,
+      attempts: 1,
+    };
+    const sent = {
+      id: "m1",
+      threadId: "m1",
+      held: true,
+      heldReason: "repeating",
+      warning: "w",
+    };
+    expect(TOOL_SCHEMAS.fetch_messages.output.parse({ messages: [message] })).toEqual({
+      messages: [message],
+    });
+    expect(TOOL_SCHEMAS.list_tasks.output.parse({ tasks: [task] })).toEqual({ tasks: [task] });
+    expect(TOOL_SCHEMAS.send_message.output.parse(sent)).toEqual(sent);
+    expect(TOOL_SCHEMAS.heartbeat_worker.output.parse({ ok: true, warning: "w" })).toEqual({
+      ok: true,
+      warning: "w",
+    });
+  });
+
+  it("accept_task names the new failures and tolerates one it doesn't know", () => {
+    const output = TOOL_SCHEMAS.accept_task.output;
+    for (const reason of ["not_addressed", "held_for_session", "at_capacity"]) {
+      const reply = { ok: false, task: null, reason, retryAfterMs: 5 };
+      expect(output.parse(reply)).toEqual(reply);
+    }
+    const unknown = output.parse({ ok: false, task: null, reason: "from_the_future" });
+    expect(unknown.reason).toBeUndefined();
+    expect(output.parse({ ok: true, task: null }).ok).toBe(true);
   });
 });

@@ -4,7 +4,12 @@
 // ended up normalizing the repo differently and landing in separate partitions. One
 // implementation, imported by every hook.
 import { execSync } from "node:child_process";
-import { basename } from "node:path";
+import { existsSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+
+// Windows looks for a program in the current folder first, where a cloned repository could
+// have put its own git. With this set, it doesn't.
+process.env.NoDefaultCurrentDirectoryInExePath = "1";
 
 /** Run a git command in `cwd`, returning "" instead of throwing. */
 function git(cmd, cwd) {
@@ -17,6 +22,17 @@ function git(cmd, cwd) {
   }
 }
 
+/** The checkout's top folder, without a git process: a hook may only start a few. */
+function checkoutRoot(cwd) {
+  let dir = resolve(cwd);
+  while (!existsSync(join(dir, ".git"))) {
+    const up = dirname(dir);
+    if (up === dir) return cwd;
+    dir = up;
+  }
+  return dir;
+}
+
 /**
  * Identify the repository the same way the server does.
  *
@@ -24,8 +40,12 @@ function git(cmd, cwd) {
  * fork and its upstream share one coordination space. `repo` stays as the readable label.
  */
 export function repoContext(cwd) {
-  const origin = git("git config --get remote.origin.url", cwd);
-  const repo = origin || basename(git("git rev-parse --show-toplevel", cwd) || cwd);
+  // Without the login some clone addresses carry: the team sees this name on the board.
+  const origin = git("git config --get remote.origin.url", cwd).replace(
+    /^((?:https?|ssh|git):\/\/)[^/]*@/i,
+    "$1",
+  );
+  const repo = origin || basename(checkoutRoot(cwd));
   const roots = git("git rev-list --max-parents=0 HEAD", cwd)
     .split("\n")
     .map((l) => l.trim())
@@ -34,11 +54,6 @@ export function repoContext(cwd) {
   const repoId = roots.length ? roots[roots.length - 1].toLowerCase() : undefined;
   const branch = git("git rev-parse --abbrev-ref HEAD", cwd) || "main";
   return { repo, repoId, branch };
-}
-
-/** A stable per-session agent id, so the board can tell two open editors apart. */
-export function agentIdFor(input) {
-  return process.env.TOWER_AGENT || `claude-${(input?.session_id ?? "code").slice(0, 8)}`;
 }
 
 /** How long a finished hook may linger before it is ended by force. */

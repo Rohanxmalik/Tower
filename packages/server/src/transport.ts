@@ -1,8 +1,5 @@
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import express from "express";
-import { timingSafeEqual } from "node:crypto";
 import type { Server } from "node:http";
 import {
   CreateTaskInput,
@@ -10,79 +7,25 @@ import {
   PushSubscriptionInput,
   ResolveApprovalInput,
   TOWER_VERSION,
+  type ListClaimsOutput,
 } from "@tower/shared";
+import { Access } from "./access.js";
+import {
+  AUTH_WINDOW_MS,
+  AuthThrottle,
+  MAX_TRACKED_IPS,
+  createAuthorizer,
+  type Caller,
+  type Member,
+} from "./auth.js";
 import { buildMcpServer } from "./mcp.js";
+import { compatOutput } from "./compat.js";
+import { createStreamHub, type StreamOptions } from "./stream.js";
 import { BOARD_HTML, BOARD_SW_JS } from "./board.js";
-import { ensureVapidKeys, sendApprovalPush, sendTaskDonePush } from "./push.js";
+import { registerPeopleRoutes, signedBy } from "./people-routes.js";
+import { ensureVapidKeys, sendApprovalPush, sendNeedsHumanPush, sendTaskDonePush } from "./push.js";
 import { TowerService } from "./service.js";
-
-/** Constant-time string comparison; length mismatch still compares a full buffer. */
-function safeEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  if (bufA.length !== bufB.length) {
-    // Compare b against itself to keep timing independent of the mismatch position.
-    timingSafeEqual(bufB, bufB);
-    return false;
-  }
-  return timingSafeEqual(bufA, bufB);
-}
-
-/**
- * DNS-rebinding guard: a malicious website can point its own domain at 127.0.0.1 and
- * drive a token-less local Tower from the victim's browser. When no token is configured,
- * only accept requests whose Host header is a local name.
- */
-function isLocalHost(hostHeader: string | undefined): boolean {
-  if (!hostHeader) return false;
-  const host = hostHeader.replace(/:\d+$/, "").toLowerCase();
-  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
-}
-
-/**
- * Brute-force guard: after MAX_AUTH_FAILURES failed auth attempts from one IP within
- * WINDOW_MS, refuse all its requests (429) until the window resets. Correct tokens never
- * accumulate failures, so legitimate teammates are unaffected.
- */
-const MAX_AUTH_FAILURES = 10;
-const AUTH_WINDOW_MS = 60_000;
-/** Hard cap on tracked IPs — an attacker rotating addresses can't grow the map forever. */
-const MAX_TRACKED_IPS = 10_000;
-
-class AuthThrottle {
-  private readonly failures = new Map<string, { count: number; resetAt: number }>();
-
-  private entry(ip: string): { count: number; resetAt: number } | undefined {
-    const e = this.failures.get(ip);
-    if (e && e.resetAt <= Date.now()) {
-      this.failures.delete(ip);
-      return undefined;
-    }
-    return e;
-  }
-
-  isLocked(ip: string): boolean {
-    const e = this.entry(ip);
-    return e !== undefined && e.count >= MAX_AUTH_FAILURES;
-  }
-
-  recordFailure(ip: string): void {
-    const e = this.entry(ip);
-    if (e) {
-      this.failures.set(ip, { count: e.count + 1, resetAt: e.resetAt });
-    } else {
-      this.failures.set(ip, { count: 1, resetAt: Date.now() + AUTH_WINDOW_MS });
-    }
-  }
-
-  /** Periodic cleanup: entries expire lazily on access, but an IP never seen again
-   * would linger — sweep drops them, and the cap bounds worst-case memory. */
-  sweep(): void {
-    const now = Date.now();
-    for (const [ip, e] of this.failures) if (e.resetAt <= now) this.failures.delete(ip);
-    if (this.failures.size > MAX_TRACKED_IPS) this.failures.clear();
-  }
-}
+import { startUpkeep } from "./upkeep.js";
 
 /** Per-IP cap on authenticated writes (task/rule creation, push subscribe) — a token
  * holder can't flood the DB or spam workers by scripting the board endpoints. */
@@ -109,22 +52,15 @@ class WriteLimiter {
   }
 }
 
-/** Connect a Tower MCP server to stdio (local single-machine use). */
-export async function startStdio(service: TowerService): Promise<void> {
-  await connectStdio(buildMcpServer(service));
-}
-
-/** Connect an already-built MCP server to stdio — used by the remote proxy. */
-export async function connectStdio(server: McpServer): Promise<void> {
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
-}
-
-export interface HttpOptions {
+export interface HttpOptions extends StreamOptions {
   port: number;
   /** Optional bearer token; when set, requests must send `Authorization: Bearer <token>`. */
   token?: string;
+  /** People with a token of their own. Only that token can act as them. */
+  members?: Member[];
   host?: string;
+  /** How often to look for agents that went quiet. Tests shorten it. */
+  sweepMs?: number;
 }
 
 /**
@@ -156,6 +92,9 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
   service.onTaskCompleted = (task) => {
     void sendTaskDonePush(service.store, vapidKeys, task);
   };
+  service.onThreadPaused = (thread) => {
+    void sendNeedsHumanPush(service.store, vapidKeys, thread);
+  };
 
   const clientIp = (req: express.Request): string =>
     req.ip ?? req.socket.remoteAddress ?? "unknown";
@@ -167,34 +106,21 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
     return false;
   };
 
-  /** Shared gate for /mcp and /api/board: bearer token (with brute-force lockout) or,
-   * in token-less local mode, the DNS-rebinding Host guard. Sends the error response
-   * itself and returns false when the request must not proceed. */
-  const authorize = (req: express.Request, res: express.Response): boolean => {
-    if (opts.token) {
-      const header = req.header("authorization") ?? "";
-      // A valid token always wins — teammates behind a NAT/proxy must never be
-      // locked out by someone else's failed attempts on the shared address.
-      if (safeEqual(header, `Bearer ${opts.token}`)) return true;
-      const ip = clientIp(req);
-      if (throttle.isLocked(ip)) {
-        res.status(429).json({ error: "too many failed auth attempts — try again later" });
-        return false;
-      }
-      // Only a *present but wrong* token counts as a brute-force attempt. A missing
-      // header is just "not signed in yet" — the board polls before a token is entered,
-      // and those requests must not lock out the IP (which is shared by the whole team).
-      if (header) throttle.recordFailure(ip);
-      res.status(401).json({ error: "unauthorized" });
-      return false;
-    }
-    if (!isLocalHost(req.header("host"))) {
-      // Token-less mode is for local use only; block DNS-rebinding from browsers.
-      res.status(403).json({ error: "host not allowed without a token — set TOWER_TOKEN" });
-      return false;
-    }
-    return true;
+  const authorize = createAuthorizer(opts, throttle);
+  const listed = new Set(opts.members?.map((m) => m.person));
+  if (listed.size > 0) service.store.sessions.ignoreOldNames();
+  const accessFor = (caller: Caller): Access => new Access(service, caller, listed);
+  const forbid = (res: express.Response, why: string): void => {
+    res.status(403).json({ error: why });
   };
+
+  // Whose token is this? `tower start` warns when it proves nobody in particular.
+  app.get("/api/whoami", (req, res) => {
+    const caller = authorize(req, res);
+    if (!caller) return;
+    const { person } = caller;
+    res.json({ ...(person ? { person } : {}), members: listed.size > 0 });
+  });
 
   // The live radar board. The page itself carries no data (safe to serve unauthenticated);
   // it polls /api/board with the token the operator enters. The bare domain is what
@@ -218,33 +144,56 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
   });
 
   app.get("/api/board", (req, res) => {
-    if (!authorize(req, res)) return;
-    res.json(service.boardSnapshot());
+    const caller = authorize(req, res);
+    if (!caller) return;
+    const board = service.boardSnapshot();
+    res.json({ ...board, claims: accessFor(caller).claims(board.claims) });
+  });
+
+  const streams = createStreamHub(service, opts);
+  app.get("/api/stream", (req, res) => {
+    const caller = authorize(req, res);
+    if (!caller) return;
+    // Anything but text (`agent[x]=y` parses to an object) is for the hub to turn down.
+    const { agent } = req.query;
+    const refused = typeof agent === "string" ? accessFor(caller).speakAs(agent) : undefined;
+    if (refused) forbid(res, refused);
+    else streams.handle(req, res);
   });
 
   // Create a delegated task from the board (incl. mobile) — a worker picks it up.
   app.post("/api/task", (req, res) => {
-    if (!authorize(req, res)) return;
+    const caller = authorize(req, res);
+    if (!caller) return;
     if (!limitWrites(req, res)) return;
     const parsed = CreateTaskInput.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: "repo and body are required" });
       return;
     }
-    res.json(service.createTask(parsed.data));
+    const fromAgentId = signedBy(caller, parsed.data.fromAgentId);
+    const refused = accessFor(caller).speakAs(fromAgentId);
+    if (refused) return forbid(res, refused);
+    res.json(service.createTask({ ...parsed.data, fromAgentId }));
   });
+
+  registerPeopleRoutes(app, service, { authorize, limitWrites, accessFor });
 
   // Pin a team rule (or any decision) from the board — tagged "rule" entries are
   // prepended to every delegated task prompt by the workers.
   app.post("/api/decision", (req, res) => {
-    if (!authorize(req, res)) return;
+    const caller = authorize(req, res);
+    if (!caller) return;
     if (!limitWrites(req, res)) return;
     const parsed = LogDecisionInput.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: "title and author are required" });
       return;
     }
-    res.json(service.logDecision(parsed.data));
+    const author = signedBy(caller, parsed.data.author);
+    const refused = accessFor(caller).speakAs(author);
+    if (refused) return forbid(res, refused);
+    res.json(service.logDecision({ ...parsed.data, author }, { human: true }));
   });
 
   // Web push opt-in: the board fetches the public key, subscribes, and posts the
@@ -268,18 +217,32 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
 
   // Approve or reject a parked task (the phone taps ✓/✗).
   app.post("/api/approve", (req, res) => {
-    if (!authorize(req, res)) return;
+    const caller = authorize(req, res);
+    if (!caller) return;
     const parsed = ResolveApprovalInput.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: "taskId and approved are required" });
       return;
     }
+    const refused = accessFor(caller).approve(parsed.data.taskId);
+    if (refused) return forbid(res, refused);
     res.json(service.resolveApproval(parsed.data));
   });
 
   app.post("/mcp", async (req, res) => {
-    if (!authorize(req, res)) return;
-    const server = buildMcpServer(service);
+    const caller = authorize(req, res);
+    if (!caller) return;
+    const version = req.header("x-tower-client");
+    const access = accessFor(caller);
+    const server = buildMcpServer(service, {
+      proven: access.proven(),
+      refuse: (tool, args) => access.useTool(tool, args),
+      redact: (tool, result) =>
+        tool === "list_claims"
+          ? { claims: access.claims((result as ListClaimsOutput).claims) }
+          : result,
+      legacyOutput: (tool, result) => compatOutput(tool, result, version),
+    });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on("close", () => {
       void transport.close();
@@ -316,6 +279,14 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
       writes.sweep();
     }, 5 * 60_000);
     sweeper.unref();
+    const stopUpkeep = startUpkeep(service, opts.sweepMs);
     httpServer.on("close", () => clearInterval(sweeper));
+    // close() waits for every connection to end, and a stream only ends when told to.
+    const close = httpServer.close.bind(httpServer);
+    httpServer.close = (done) => {
+      stopUpkeep();
+      streams.closeAll();
+      return close(done);
+    };
   });
 }

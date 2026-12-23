@@ -39,63 +39,80 @@ export const tail = (s: string): string => s.slice(-TAIL_CHARS).trim();
 
 /** Also true when `git status` itself fails: a tree we cannot read is not safe to run in. */
 export async function isDirty(exec: Exec, cwd: string): Promise<boolean> {
-  const status = await exec("git", ["status", "--porcelain"], { cwd });
+  // Said out loud: git can be set to keep quiet about new files.
+  const status = await exec("git", ["status", "--porcelain", "--untracked-files=normal"], { cwd });
   return status.code !== 0 || status.out.trim() !== "";
 }
 
-const DEVICE = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;
-
 /**
- * Remove the files an agent makes by writing `2>nul` in Git Bash. To Windows that is the name
- * of a device, so git can't read such a file, and then adds and stashes nothing at all.
+ * Remove files called `nul`, which an agent makes by writing `2>nul` in Git Bash. To Windows
+ * that is no file but a device, so git can't read it, and then adds and stashes nothing at all.
+ * Only this name: `aux.ts` and `con.md` give git the same trouble, and are real work.
  */
-export async function dropDeviceFiles(exec: Exec, cwd: string): Promise<void> {
+async function dropNulFiles(exec: Exec, cwd: string): Promise<void> {
   if (process.platform !== "win32") return;
   const args = ["ls-files", "--others", "--exclude-standard", "--full-name", "-z", ":/"];
   const top = (await exec("git", ["rev-parse", "--show-toplevel"], { cwd })).out.trim();
   for (const name of (await exec("git", args, { cwd })).out.split("\0")) {
     // By its long form, or Windows would delete from the device.
-    if (DEVICE.test(basename(name))) rmSync(`\\\\?\\${resolve(top, name)}`, { force: true });
+    if (/^nul$/i.test(basename(name))) rmSync(`\\\\?\\${resolve(top, name)}`, { force: true });
   }
 }
 
-export interface InnerRepository {
-  path: string;
-  /** .gitmodules says where to get it. */
-  known: boolean;
-  /** What is in it exists nowhere but in this folder. */
-  onlyHere: boolean;
+/** Stage everything. When this fails git has staged nothing at all, which isn't the same as
+ * having had nothing to stage. */
+export async function addAll(exec: Exec, cwd: string): ReturnType<Exec> {
+  const added = await exec("git", ["add", "-A"], { cwd });
+  if (added.code === 0) return added;
+  await dropNulFiles(exec, cwd);
+  return exec("git", ["add", "-A"], { cwd });
 }
 
-/**
- * Repositories that stand inside this one, and weren't there at the start or are at another
- * commit now. Git records which commit they are at, and nothing of what is in them.
- */
+/** Repositories inside this one, of which git records no more than the commit they are at. */
+interface InnerRepositories {
+  /** Made by the agent: .gitmodules doesn't say where to get them. */
+  unknown: string[];
+  /** Submodules at another commit than at the start. */
+  moved: string[];
+  /** Those with something in them that exists nowhere but in this folder. */
+  onlyHere: string[];
+}
+
 export async function innerRepositories(
   exec: Exec,
   cwd: string,
   start: string,
-): Promise<InnerRepository[]> {
+): Promise<InnerRepositories> {
   const git = (...args: string[]) => exec("git", args, { cwd });
-  const raw = await git("diff", "--cached", "--raw", "--no-abbrev", start);
-  const paths = raw.out
-    .split(/\r?\n/)
+  const lines = (out: string): string[] => out.split(/\r?\n/).filter(Boolean);
+  // Whatever git has been told to leave out.
+  const all = ["--no-renames", "--ignore-submodules=none", "--no-abbrev"];
+  const changed = lines((await git("diff", "--cached", "--raw", ...all, start)).out)
     .map((line) => /^:\d{6} 160000 \S+ \S+ \S+\t(.*)$/.exec(line)?.[1])
     .filter((path): path is string => path !== undefined);
-  if (paths.length === 0) return [];
-
   const top = (await git("rev-parse", "--show-toplevel")).out.trim();
   const file = join(top, ".gitmodules");
-  const modules = await git("config", "--file", file, "--get-regexp", "\\.path$");
-  const listed = modules.out.split(/\r?\n/).map((line) => line.slice(line.indexOf(" ") + 1));
-  return Promise.all(
-    paths.map(async (path) => {
-      const inside = join(top, path);
-      const pushed = await exec("git", ["branch", "-r", "--contains", "HEAD"], { cwd: inside });
-      const onlyHere = pushed.out.trim() === "" || (await isDirty(exec, inside));
-      return { path, known: listed.includes(path), onlyHere };
-    }),
-  );
+  const listed = existsSync(file)
+    ? lines((await git("config", "--file", file, "--get-regexp", "\\.path$")).out).map((line) =>
+        line.slice(line.indexOf(" ") + 1),
+      )
+    : [];
+
+  const isOnlyHere = async (path: string): Promise<boolean> => {
+    const inside = join(top, path);
+    if (!existsSync(join(inside, ".git"))) return false; // never fetched
+    const own = await exec("git", ["rev-list", "--count", "--all", "--not", "--remotes"], {
+      cwd: inside,
+    });
+    return own.out.trim() !== "0" || (await isDirty(exec, inside));
+  };
+  const paths = [...new Set([...changed, ...listed])];
+  const kept = await Promise.all(paths.map(isOnlyHere));
+  return {
+    unknown: changed.filter((path) => !listed.includes(path)),
+    moved: changed.filter((path) => listed.includes(path)),
+    onlyHere: paths.filter((_, i) => kept[i]),
+  };
 }
 
 /** Put changes where they are in nobody's way and can be had back. */
@@ -105,13 +122,20 @@ export async function putAside(
   label: string,
 ): Promise<{ clean: boolean; where?: string }> {
   if (!(await isDirty(exec, cwd))) return { clean: true };
-  await dropDeviceFiles(exec, cwd);
-  if (!(await isDirty(exec, cwd))) return { clean: true }; // that was all
-  const args = ["stash", "push", "--include-untracked", "-m", label];
+  // First, because `git stash` skips a file that it can't read, and then deletes it.
+  if ((await addAll(exec, cwd)).code !== 0) return { clean: false };
+  const newest = async () =>
+    (await exec("git", ["rev-parse", "--verify", "--quiet", "refs/stash"], { cwd })).out.trim();
+  const before = await newest();
+  const args = ["stash", "push", "-m", label];
   if ((await exec("git", args, { cwd })).code !== 0) return { clean: false };
-  const where = `What it had changed is in git stash, as "${label}".`;
-  // Git doesn't stash a repository inside this one.
-  return { clean: !(await isDirty(exec, cwd)), where };
+  // It says it went well when there was nothing it could take, such as changes that are inside
+  // another repository in this one.
+  const stashed = (await newest()) !== before;
+  return {
+    clean: !(await isDirty(exec, cwd)),
+    ...(stashed ? { where: `What it had changed is in git stash, as "${label}".` } : {}),
+  };
 }
 
 /** A retried task must not collide with the branch its earlier run left behind. */
@@ -199,7 +223,8 @@ export async function openHere(
   const head = (await branchAt(exec, cwd)) || "main";
   const start = await baseCommit(exec, cwd);
   // Detached, "HEAD" would mean the task branch by the time we return: keep the commit.
-  const orig = head === "HEAD" ? (await git("rev-parse", "HEAD")).out.trim() : head;
+  const origCommit = (await git("rev-parse", "HEAD")).out.trim();
+  const orig = head === "HEAD" ? origCommit : head;
   const branch = await freeBranch(exec, cwd, base);
   const checkout = await git("checkout", "-b", branch, start);
   // A post-checkout hook that fails, like the one of Git LFS where that isn't installed,
@@ -214,12 +239,15 @@ export async function openHere(
   const leftHere = async (): Promise<string> =>
     `This checkout was left as it is, on branch ${await branchAt(exec, cwd)}, because a window ` +
     `was opened in it meanwhile. The way back: git checkout ${orig}`;
-  /** Returns what keeps it from going back. */
+  /** Returns what the person should know about where that leaves them. */
   const back = async (): Promise<string | undefined> => {
     const went = await git("checkout", orig);
     const at = await branchAt(exec, cwd);
     // As above: a failing hook doesn't mean that it hasn't switched.
-    if (went.code === 0 || at === orig) return undefined;
+    if (went.code === 0 || at === orig) {
+      const moved = (await git("rev-parse", orig)).out.trim() !== origCommit;
+      return moved ? `The agent moved your branch ${orig}. Look at it before you push.` : undefined;
+    }
     return `This checkout is still on ${at}, because git won't go back to ${orig}: ${tail(went.out)}`;
   };
   return {
@@ -242,9 +270,7 @@ export async function openHere(
     },
     async close() {
       if (isShared()) return leftHere();
-      // A commit hook may have changed files once more, and then git wouldn't go back.
-      const { where } = await putAside(exec, cwd, `${label} (left over)`);
-      return sentences(where, await back());
+      return back();
     },
     async abandon() {
       if (isShared()) return leftHere();
@@ -256,7 +282,7 @@ export async function openHere(
       return sentences(
         made,
         `Its unfinished changes are in this checkout, on branch ${branch}. ` +
-          `To go back: git stash -u, then git checkout ${orig}`,
+          `To go back: git add -A, git stash, then git checkout ${orig}`,
       )!;
     },
   };
@@ -318,10 +344,10 @@ export async function openApart(
   /** Take the copy away, unless there is something in it that is nowhere else. */
   const tidy = async (): Promise<string | undefined> => {
     if (existsSync(path)) {
-      const inner = (await innerRepositories(exec, path, start)).filter((repo) => repo.onlyHere);
-      if (inner.length > 0) {
-        const names = inner.map((repo) => repo.path).join(", ");
-        return `Its working copy is kept, because of the repository in it (${names}): ${path}`;
+      const { unknown, onlyHere } = await innerRepositories(exec, path, start);
+      const kept = [...new Set([...unknown, ...onlyHere])];
+      if (kept.length > 0) {
+        return `Its working copy is kept, because of what is in ${kept.join(", ")}: ${path}`;
       }
       if (await isDirty(exec, path)) return `Its working copy still holds changes: ${path}`;
     }
@@ -360,8 +386,7 @@ export async function openApart(
       return sentences(made, where, await tidy());
     },
     async close() {
-      const { where } = await putAside(exec, path, `${label} (left over)`);
-      return sentences(where, await tidy());
+      return tidy();
     },
     async abandon() {
       await gather();

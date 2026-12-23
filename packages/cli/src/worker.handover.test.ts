@@ -1,4 +1,4 @@
-import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,7 +22,7 @@ import {
 
 useHostedWorker();
 
-const LONG = { timeout: 40_000 };
+const LONG = { timeout: 60_000 };
 const put = (name: string, text: string) => writeFileSync(join(dir, name), text);
 const branch = () => git(dir, ["rev-parse", "--abbrev-ref", "HEAD"]);
 const branchOf = (id: string) => `tower/task-${id.slice(0, 8)}`;
@@ -204,6 +204,19 @@ describe("what git won't take", LONG, () => {
     },
   );
 
+  it.skipIf(process.platform !== "win32").each(["aux.ts", "con.md", "com1.log"])(
+    "%s is a real file, so it is never deleted",
+    async (name) => {
+      apart((cwd) => writeFileSync(`\\\\?\\${join(cwd, name)}`, "precious"));
+      await online();
+      const id = task("write it");
+      await vi.waitFor(() => expect(["done", "failed"]).toContain(statusOf(id)), 40_000);
+      if (statusOf(id) === "done") return expect(filesOn(branchOf(id))).toContain(name);
+      const copy = join(dir, ".tower", "worktrees", copies()[0]!);
+      expect(readFileSync(`\\\\?\\${join(copy, name)}`, "utf8")).toBe("precious");
+    },
+  );
+
   it.each([
     ["without a commit", false],
     ["with one", true],
@@ -259,6 +272,99 @@ describe("what git won't take", LONG, () => {
       await vi.waitFor(() => expect(copies()).toEqual([]), 5_000);
     }
     rmSync(bare, { recursive: true, force: true });
+  });
+
+  describe("a submodule that was there before", () => {
+    let bare = "";
+    const lib = (cwd: string) => join(cwd, "lib");
+    beforeEach(() => {
+      bare = remote();
+      git(dir, ["remote", "remove", "origin"]);
+      const from = bare.replace(/\\/g, "/");
+      git(dir, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", from, "lib"]);
+      git(dir, ["commit", "-qm", "use lib"]);
+      git(dir, ["config", "protocol.file.allow", "always"]);
+    });
+    afterEach(() => rmSync(bare, { recursive: true, force: true }));
+
+    it("may be moved", async () => {
+      const { said } = work({ exec: agent((cwd) => git(cwd, ["mv", "lib", "vendor"])) });
+      await online();
+      const id = task("move the library");
+      await vi.waitFor(() => expect(statusOf(id)).not.toBe("open"), 10_000);
+      await vi.waitFor(() => expect(["done", "failed"]).toContain(statusOf(id)), 40_000);
+      expect(byId(id).result, said()).not.toContain("repository of its own");
+      expect(filesOn(branchOf(id))).toContain("vendor");
+    });
+
+    it("is kept when it has commits on a branch of its own", async () => {
+      apart((cwd) => {
+        git(cwd, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"]);
+        git(lib(cwd), ["config", "user.email", "a@test.local"]);
+        git(lib(cwd), ["config", "user.name", "a"]);
+        git(lib(cwd), ["checkout", "-qb", "idea"]);
+        commit(lib(cwd), "idea.txt");
+        git(lib(cwd), ["checkout", "-q", "--detach", "HEAD~1"]); // as if nothing had happened
+      });
+      await online();
+      const id = task("try something");
+      await reaches(id, "done");
+      const copy = join(dir, ".tower", "worktrees", copies()[0]!);
+      expect(git(lib(copy), ["log", "-1", "--format=%s", "idea"])).toBe("add idea.txt");
+    });
+
+    it("isn't missed when it only points to another commit, and was never fetched", async () => {
+      const other = git(dir, ["rev-parse", "HEAD~1"]);
+      const bump = (cwd: string) =>
+        git(cwd, ["update-index", "--cacheinfo", `160000,${other},lib`]);
+      apart(bump, { cmdTemplate: "node noop.cjs" });
+      await online();
+      const id = task("use the next version");
+      await vi.waitFor(() => expect(["done", "failed"]).toContain(statusOf(id)), 40_000);
+      expect(byId(id).result).not.toContain("not pushed");
+      await vi.waitFor(() => expect(copies()).toEqual([]), 5_000);
+    });
+  });
+
+  it("what the person types elsewhere during the push stays where it is", async () => {
+    remote();
+    const { said } = work({
+      push: true,
+      exec: (cmd, args, o) => {
+        if (args[0] === "push") put("mine.txt", "typed in another editor");
+        return defaultExec(cmd, args, o);
+      },
+    });
+    await online();
+    await reaches(task("fix login"), "done");
+    await vi.waitFor(() => expect(said()).toContain("✅"), 5_000);
+    expect(readFileSync(join(dir, "mine.txt"), "utf8")).toBe("typed in another editor");
+    expect(git(dir, ["stash", "list"])).toBe("");
+  });
+
+  it("an agent that moved the person's own branch is mentioned", async () => {
+    const merge = (cwd: string) => {
+      const task = git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+      commit(cwd, "mine.txt");
+      git(cwd, ["checkout", "-q", "main"]);
+      git(cwd, ["merge", "-q", "--ff-only", task]);
+      git(cwd, ["checkout", "-q", task]);
+    };
+    const { said } = work({ exec: agent(merge) });
+    await online();
+    await reaches(task("fix login"), "done");
+    await vi.waitFor(() => expect(said()).toMatch(/moved your branch main/), 5_000);
+  });
+
+  it("new files are seen, also where git is told to keep quiet about them", async () => {
+    git(dir, ["config", "status.showUntrackedFiles", "no"]);
+    apart((cwd) => {
+      const path = git(cwd, ["rev-parse", "--git-path", "index.lock"]);
+      writeFileSync(isAbsolute(path) ? path : join(cwd, path), "");
+    });
+    await online();
+    await reaches(task("fix login"), "failed");
+    expect(existsSync(join(dir, ".tower", "worktrees", copies()[0]!, "out.txt"))).toBe(true);
   });
 
   it("changes that a commit hook leaves behind don't keep the checkout on the task's branch", async () => {

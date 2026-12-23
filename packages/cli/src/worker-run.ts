@@ -7,7 +7,7 @@ import { ToolRefused } from "./remote.js";
 import type { TaskApi } from "./worker-api.js";
 import { defaultExec, runnerCommand, runnerEnv, type Exec } from "./worker-exec.js";
 import {
-  dropDeviceFiles,
+  addAll,
   innerRepositories,
   isDirty,
   openApart,
@@ -94,18 +94,18 @@ interface Published {
 async function commitAll(deps: RunDeps, place: Place, title: string): Promise<void> {
   const exec = deps.opts.exec ?? defaultExec;
   const { cwd } = place;
-  const add = () => exec("git", ["add", "-A"], { cwd });
-  let added = await add();
-  if (added.code !== 0) {
-    await dropDeviceFiles(exec, cwd);
-    added = await add();
-  }
-  // Then nothing is added at all, which isn't the same as nothing to add.
+  const added = await addAll(exec, cwd);
   if (added.code !== 0) throw new Error(`could not add what it changed — ${tail(added.out)}`);
   if ((await exec("git", ["diff", "--cached", "--quiet"], { cwd })).code === 0) return;
   const limits = { cwd, timeoutMs: COMMIT_MS, signal: deps.stop };
   const commit = await exec("git", ["commit", "-m", title], limits);
-  if (commit.code === 0) return;
+  if (commit.code === 0) {
+    // A hook may have changed files once more. Now, as later a person may have.
+    if (place.isShared()) return;
+    const { where } = await putAside(exec, cwd, `${title} (left over)`);
+    if (where) deps.out(`${title.split(":")[0]}: after the commit something was left. ${where}`);
+    return;
+  }
   if (commit.timedOut || deps.stop.aborted) {
     // We stopped it, so its lock is left, and every later git command would trip over it.
     const lock = await exec("git", ["rev-parse", "--git-path", "index.lock"], { cwd });
@@ -148,17 +148,15 @@ async function publish(
   await commitAll(deps, place, title);
   if (stop.aborted) return { notes: [], filesChanged: 0, unpublished: true };
   const inner = await innerRepositories(exec, cwd, place.start);
-  const names = (some: typeof inner): string => some.map((repo) => repo.path).join(", ");
-  const unknown = inner.filter((repo) => !repo.known);
-  if (unknown.length > 0) {
+  if (inner.unknown.length > 0) {
     throw new Error(
-      `it made a repository of its own in ${names(unknown)}, and git can't hand over what is ` +
-        `in there`,
+      `it made a repository of its own in ${inner.unknown.join(", ")}, and git can't hand over ` +
+        `what is in there`,
     );
   }
-  const unpushed = inner.filter((repo) => repo.onlyHere);
-  const missing = unpushed.length
-    ? [`what it did in ${names(unpushed)} was not pushed, and is only on the worker's computer`]
+  const unpushed = inner.moved.filter((path) => inner.onlyHere.includes(path)).join(", ");
+  const missing = unpushed
+    ? [`what it did in ${unpushed} was not pushed, and is only on the worker's computer`]
     : [];
   // Not what was just committed: the agent may have done that itself, whatever it was told.
   const commitSha = (await git("rev-parse", "HEAD")).out.trim();
@@ -365,8 +363,8 @@ async function run(deps: RunDeps, task: DelegatedTask, report: Report): Promise<
     const left = published.commitSha
       ? `${workIn(place, published)}. It was not pushed.`
       : undefined;
-    if (left) await place.close();
-    return report.stopped(left ?? (await place.abandon()));
+    const closed = left ? await place.close() : undefined;
+    return report.stopped([left ?? (await place.abandon()), closed].filter(Boolean).join(" "));
   }
   const left = await place.close();
   if (left) deps.out(`task ${task.id.slice(0, 8)}: ${left}`);

@@ -214,9 +214,10 @@ export class SessionStore {
       .prepare(
         `SELECT 1 FROM members WHERE lower(person) = ? AND repoKey IN (?, ?)
          UNION ALL SELECT 1 FROM sessions WHERE lower(agentId) = ? OR lower(legacyId) = ?
-         UNION ALL SELECT 1 FROM workers WHERE lower(agentId) = ? LIMIT 1`,
+         UNION ALL SELECT 1 FROM workers WHERE lower(agentId) = ?
+         UNION ALL SELECT 1 FROM messages WHERE lower(fromAgentId) = ? LIMIT 1`,
       )
-      .get(name, key, normalizeRepoUrl(scope.repo), name, name, name);
+      .get(name, key, normalizeRepoUrl(scope.repo), name, name, name, name);
     return found !== undefined;
   }
 

@@ -84,6 +84,18 @@ describe("tower send at a real terminal", () => {
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ body: "go on" }), { human: true });
     send.mockRestore();
   });
+
+  it.each([
+    ["a person's message asks for an answer, as from the board", { to: "bob" }, true, true],
+    ["not when it is for everyone", { to: "*" }, true, false],
+    ["nor from a script", { to: "bob" }, false, undefined],
+  ])("%s", async (_, to, human, expected) => {
+    vi.stubEnv("TOWER_URL", "");
+    const send = vi.spyOn(TowerService.prototype, "sendMessage");
+    await cmdSend(dir, { ...args, ...to }, out, undefined, { human });
+    expect(send.mock.calls[0]![0].expectsReply).toBe(expected);
+    send.mockRestore();
+  });
 });
 
 describe("what tower send says", () => {

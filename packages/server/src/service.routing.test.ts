@@ -682,4 +682,13 @@ describe("answers that must not mislead", () => {
     expect(warn("bob/claud")).toContain("bob/claud");
     for (const ok of ["bob", "Bob/Claude", "*", "board"]) expect(warn(ok)).toBeUndefined();
   });
+
+  it("but not about somebody who only writes, from a terminal", () => {
+    live("bob/claude", "b1", "listening");
+    const say = (fromAgentId: string, toAgentId: string) =>
+      svc.sendMessage({ fromAgentId, toAgentId, repo, repoId, kind: "message", body: "x" });
+    expect(say("bob/claude", "dana").warning).toContain('"dana"');
+    say("dana", "bob");
+    expect(say("bob/claude", "dana").warning).toBeUndefined();
+  });
 });

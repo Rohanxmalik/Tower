@@ -112,7 +112,9 @@ export async function cmdSend(
     }
     const service = buildService(cwd, build);
     try {
-      return service.sendMessage(message, { human });
+      // The route people use does the same: see `sendAsPerson`.
+      const expectsReply = !args.task && args.to !== "*";
+      return service.sendMessage({ ...message, ...(human ? { expectsReply } : {}) }, { human });
     } finally {
       service.store.close();
     }

@@ -27,10 +27,12 @@ export interface RunDeps {
   out: Writer;
   /** Aborted when the worker has to stop now. */
   stop: AbortSignal;
-  /** Work in a copy of its own, and leave the checkout alone. */
-  apart: boolean;
+  /** Why to work in a copy of its own and leave the checkout alone, if so. */
+  apart: string | undefined;
   /** Settings for Claude with what it may not push. */
   pushRules?: string | undefined;
+  /** There was no place to do the task, which isn't the task's fault. */
+  onNoPlace: () => void;
   /** What a failed run printed. */
   onFailure: (output: string) => void;
 }
@@ -317,18 +319,21 @@ async function run(deps: RunDeps, task: DelegatedTask, report: Report): Promise<
   const { cwd, opts, api, stop } = deps;
   const exec = opts.exec ?? defaultExec;
 
-  const why = deps.apart
-    ? undefined
-    : (await isDirty(exec, cwd))
+  const why =
+    deps.apart ??
+    ((await isDirty(exec, cwd))
       ? "it has changes that are not committed"
-      : await whyNotHere(exec, cwd);
+      : await whyNotHere(exec, cwd));
   if (stop.aborted) return report.stopped("It hadn't started yet.");
   const base = `${opts.branchPrefix ?? "tower/task-"}${task.id.slice(0, 8)}`;
   if (why)
     deps.out(`task ${task.id.slice(0, 8)}: in a separate copy, not in this checkout: ${why}`);
-  const open = deps.apart || why ? openApart : openHere;
+  const open = why ? openApart : openHere;
   const place: Opened = await open(exec, cwd, base, titleOf(task));
-  if ("problem" in place) return report.failed(place.problem);
+  if ("problem" in place) {
+    deps.onNoPlace();
+    return report.failed(place.problem);
+  }
 
   const prompt = promptFor(task, await rulesHeader(api), place);
   if (stop.aborted) return report.stopped(await place.abandon());

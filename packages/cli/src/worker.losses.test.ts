@@ -1,4 +1,4 @@
-import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -600,6 +600,109 @@ describe("what isn't in the result is mentioned", LONG, () => {
       where: expect.stringContaining("git stash"),
     });
   });
+});
+
+describe("files that git shows as changed in any fresh copy", LONG, () => {
+  /** Committed with Windows line endings, and only then told about them. */
+  const oddOnes = ["a.txt", "b.txt", "c.txt"];
+  beforeEach(() => {
+    git(dir, ["config", "core.autocrlf", "false"]);
+    for (const name of oddOnes) put(name, "one\r\ntwo\r\n");
+    git(dir, ["add", "-A"]);
+    git(dir, ["commit", "-qm", "text"]);
+    put(".gitattributes", "*.txt text eol=crlf\n");
+    git(dir, ["add", ".gitattributes"]);
+    git(dir, ["commit", "-qm", "line endings"]);
+    busy();
+  });
+  const changedOn = (id: string) =>
+    git(dir, ["diff", "--name-only", "main", branchOf(id)]).split("\n");
+
+  it("are in the result only if the agent changed them", async () => {
+    const edit = (cwd: string) => writeFileSync(join(cwd, "b.txt"), "three\r\n");
+    work({
+      exec: agent(edit),
+      cmdTemplate: "node -e \"require('fs').writeFileSync('new.js','x')\"",
+    });
+    await online();
+    const id = task("change b");
+    await reaches(id, "done");
+    expect(changedOn(id)).toEqual(["b.txt", "new.js"]);
+    await vi.waitFor(() => expect(copies()).toEqual([]), 5_000);
+  });
+
+  it("don't make something of nothing", async () => {
+    work({ cmdTemplate: "node noop.cjs" });
+    await online();
+    const id = task("only look");
+    await reaches(id, "done");
+    expect(service.listTasks({}).tasks.find((t) => t.id === id)).toMatchObject({ filesChanged: 0 });
+    await vi.waitFor(() => expect(copies()).toEqual([]), 5_000);
+  });
+
+  it("don't keep the copy of a failed task", async () => {
+    work({ cmdTemplate: "node fail.cjs" });
+    await online();
+    await reaches(task("fail"), "failed");
+    await vi.waitFor(() => expect(copies()).toEqual([]), 5_000);
+  });
+});
+
+it("a file the agent only took out of git isn't called the agent's", LONG, async () => {
+  commit(dir, "settings.txt", "mine");
+  const untrack = (cwd: string) => {
+    git(cwd, ["rm", "-q", "--cached", "settings.txt"]);
+    writeFileSync(join(cwd, ".gitignore"), ".tower/\nsettings.txt\n");
+  };
+  const { said } = work({ exec: agent(untrack) });
+  await online();
+  const id = task("stop tracking the settings");
+  await reaches(id, "done");
+  await vi.waitFor(() => expect(said()).toContain("✅"), 5_000);
+  expect(filesOn(branchOf(id))).not.toContain("settings.txt");
+  expect(said()).not.toContain("still here");
+  expect(read(dir, "settings.txt")).toBe("mine");
+});
+
+it("a refused commit leaves what the agent ignores out of the stash", LONG, async () => {
+  writeFileSync(join(dir, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const make = (cwd: string) => {
+    writeFileSync(join(cwd, ".gitignore"), ".tower/\nnode_modules/\n");
+    mkdirSync(join(cwd, "node_modules"));
+    writeFileSync(join(cwd, "node_modules", "big.js"), "x");
+  };
+  work({ exec: agent(make) });
+  await online();
+  const id = task("set it up");
+  await reaches(id, "failed");
+  expect(git(dir, ["stash", "list"]).split("\n")).toHaveLength(1);
+  expect(filesOn("stash@{0}")).not.toContain("node_modules/big.js");
+  expect(resultOf(id)!.match(/in git stash/g)).toHaveLength(1);
+});
+
+it("where no copy can be made, one task fails and the others stay open", LONG, async () => {
+  busy();
+  const cannot: Exec = async (cmd, args, o) =>
+    args[0] === "worktree" && args[1] === "add"
+      ? { code: 128, out: "fatal: cannot create directory: Filename too long" }
+      : defaultExec(cmd, args, o);
+  const { said } = work({ exec: cannot });
+  await online();
+  const first = task("one");
+  await reaches(first, "failed");
+  const second = task("two");
+  await vi.waitFor(() => expect(said()).toMatch(/Filename too long.*leaving task/s), 10_000);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  expect(resultOf(second)).toBeUndefined();
+  expect(service.listTasks({}).tasks.find((t) => t.id === second)?.status).toBe("open");
+});
+
+it("says why a task is not done in the checkout", LONG, async () => {
+  busy();
+  const { said } = work();
+  await online();
+  await reaches(task("fix login"), "done");
+  expect(said()).toMatch(/separate copy.*window is open/);
 });
 
 it("tags of the person's own are not pushed along", LONG, async () => {

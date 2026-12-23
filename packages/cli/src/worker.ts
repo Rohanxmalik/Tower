@@ -78,6 +78,8 @@ const INTERVAL_MS = 15_000;
 const IDLE_MS = 5 * 60_000;
 /** Cooldown after a rate-limit failure: report "low" capacity, accept nothing, self-recover. */
 export const COOLDOWN_MS = 10 * 60_000;
+/** Something here has to change first, such as a path that is too long for git. */
+const NO_PLACE_MS = 10 * 60_000;
 /** Rolling window for --budget. */
 export const BUDGET_WINDOW_MS = 24 * 60 * 60_000;
 /** Runner output that means "the agent is out of tokens/requests", not "the task is bad".
@@ -196,7 +198,8 @@ class Worker {
   private readonly max: number;
   private readonly intervalMs: number;
   private readonly root: string;
-  private saidEmpty = false;
+  private saidWhy: string | undefined;
+  private noPlaceUntil = 0;
   private problem: string | undefined;
 
   constructor(
@@ -214,6 +217,10 @@ class Worker {
     this.max = opts.maxConcurrent ?? 1;
     this.intervalMs = opts.intervalMs ?? INTERVAL_MS;
     this.root = checkoutRoot(cwd);
+  }
+
+  private now(): number {
+    return (this.opts.now ?? Date.now)();
   }
 
   private get enough(): boolean {
@@ -297,15 +304,17 @@ class Worker {
   }
 
   /** Somebody may be editing here, or another task may be running. */
-  private apart(): boolean {
-    return this.max > 1 || isWindowOpen(this.root) || isOtherWorkerHere(this.root, this.sessionId);
+  private apart(): string | undefined {
+    if (isWindowOpen(this.root)) return "an editor window is open in it";
+    if (isOtherWorkerHere(this.root, this.sessionId)) return "another worker is running in it";
+    return this.max > 1 ? "several tasks may run at once" : undefined;
   }
 
   /** Returns how long until this one is worth another try, "leave" when no other task has a
    * chance here either, or "ran". */
   private async attempt(task: DelegatedTask): Promise<number | "leave" | "ran" | undefined> {
     const { ask, auto, remoteApprove } = this.opts;
-    if (await this.hasNoCommit(task)) return "leave";
+    if (await this.isStuck(task)) return "leave";
     if (ask && !auto && !remoteApprove && !this.agreed.has(task.id)) {
       if (!(await this.confirmed(task, ask))) return undefined;
     }
@@ -328,12 +337,13 @@ class Worker {
     return "ran";
   }
 
-  private async run(task: DelegatedTask, apart: boolean): Promise<void> {
+  private async run(task: DelegatedTask, apart: string | undefined): Promise<void> {
     const { cwd, opts, api, out, pushRules } = this;
     const onFailure = (output: string): void => this.capacity.failed(output);
+    const onNoPlace = (): void => void (this.noPlaceUntil = this.now() + NO_PLACE_MS);
     try {
       await runTask(
-        { cwd, opts, api, out, stop: this.stop.now, apart, pushRules, onFailure },
+        { cwd, opts, api, out, stop: this.stop.now, apart, pushRules, onFailure, onNoPlace },
         task,
       );
     } catch (err) {
@@ -344,17 +354,20 @@ class Worker {
     }
   }
 
-  /** Asked before accepting: without a commit to start from a task can only fail, while one that
-   * is left open can still be done here later, or by another worker. */
-  private async hasNoCommit(task: DelegatedTask): Promise<boolean> {
+  /** Asked before accepting: where nothing can be done a task can only fail, while one that is
+   * left open can still be done here later, or by another worker. */
+  private async isStuck(task: DelegatedTask): Promise<boolean> {
     const exec = this.opts.exec ?? defaultExec;
-    const head = await exec("git", ["rev-parse", "--verify", "--quiet", "HEAD"], { cwd: this.cwd });
-    const isEmpty = head.code !== 0;
-    if (isEmpty && !this.saidEmpty) {
-      this.out(`⏸ no git repository with a commit here — leaving task ${id8(task)} open`);
-    }
-    this.saidEmpty = isEmpty;
-    return isEmpty;
+    const head = ["rev-parse", "--verify", "--quiet", "HEAD"];
+    const why =
+      this.now() < this.noPlaceUntil
+        ? "there was no place to do the last task (see above), so nothing new for 10 minutes"
+        : (await exec("git", head, { cwd: this.cwd })).code !== 0
+          ? "no git repository with a commit here"
+          : undefined;
+    if (why && why !== this.saidWhy) this.out(`⏸ ${why} — leaving task ${id8(task)} open`);
+    this.saidWhy = why;
+    return why !== undefined;
   }
 
   private async confirmed(

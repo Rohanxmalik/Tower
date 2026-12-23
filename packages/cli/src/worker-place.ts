@@ -11,6 +11,7 @@ import {
   isBuilt,
   isCache,
   isWithin,
+  shownAsNew,
   some,
   startNote,
   watch,
@@ -336,7 +337,13 @@ export async function openHere(
     return { problem: `could not create branch ${branch} — ${tail(checkout.out)}` };
   }
   await git("config", startNote(branch), start);
-  const { commits, gather, elsewhere } = await watchBranches(exec, cwd, branch, start);
+  const { commits, elsewhere, ...branches } = await watchBranches(exec, cwd, branch, start);
+  /** Also looks what it made, as a commit that is refused takes its .gitignore away. */
+  const gather = async (): Promise<string | undefined> => {
+    const wrong = await branches.gather();
+    await mine();
+    return wrong;
+  };
   const isShared = (): boolean => wasWindowOpened(root, began);
   const leftHere = async (): Promise<string> =>
     `This checkout was left as it is, on branch ${await branchAt(exec, cwd)}, because a window ` +
@@ -355,7 +362,7 @@ export async function openHere(
   const ignored = async (): Promise<ReadonlySet<string>> => new Set([...theirs, ...(await mine())]);
   /** What git shows here once the agent's changes are gone. */
   const strays = async (): Promise<string | undefined> => {
-    const shown = await exposed(exec, cwd, await mine());
+    const shown = await shownAsNew(exec, cwd, await mine());
     if (shown.length === 0) return undefined;
     return (
       `Files it made are still here: ${some(shown)}. The rule by which git ignores them is with ` +
@@ -522,8 +529,15 @@ export async function openApart(
     return { problem: `could not make a separate working copy — ${tail(added.out)}` };
   }
   await git("config", startNote(branch), start);
-  const { commits, gather, elsewhere } = await watchBranches(exec, path, branch, start);
-  const { theirs, trouble, mine, leftOut } = await watch(exec, path, start, true);
+  const { commits, elsewhere, ...branches } = await watchBranches(exec, path, branch, start);
+  const { theirs, trouble, mine, settle, leftOut } = await watch(exec, path, start, true);
+  /** As in the checkout. */
+  const gather = async (): Promise<string | undefined> => {
+    await settle();
+    const wrong = await branches.gather();
+    await mine();
+    return wrong;
+  };
   /** Why everything has to stay as it is, if so. What it committed is in the person's
    * repository, whatever became of the copy. */
   const keepOff = async (): Promise<string | undefined> => {

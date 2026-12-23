@@ -78,13 +78,27 @@ const BUILT = new Set([
 export const isBuilt = (path: string): boolean =>
   /\.egg-info(\/|$)/.test(path) || hasPart(path, BUILT);
 
-/** Is it one of these, or inside one of these folders? */
-export function isWithin(path: string, list: ReadonlySet<string>): boolean {
-  if (list.has(path)) return true;
+/** Which of these it is, or which of these folders it is in. */
+function coveredBy(path: string, list: ReadonlySet<string>): string | undefined {
+  if (list.has(path)) return path;
   for (let end = path.lastIndexOf("/"); end > 0; end = path.lastIndexOf("/", end - 1)) {
-    if (list.has(path.slice(0, end))) return true;
+    if (list.has(path.slice(0, end))) return path.slice(0, end);
   }
-  return false;
+  return undefined;
+}
+export const isWithin = (path: string, list: ReadonlySet<string>): boolean =>
+  coveredBy(path, list) !== undefined;
+
+/** Those that git shows as new files. */
+export async function shownAsNew(
+  exec: Exec,
+  cwd: string,
+  names: ReadonlySet<string>,
+): Promise<string[]> {
+  if (names.size === 0) return [];
+  const args = ["ls-files", "--others", "--exclude-standard", "--full-name", "-z", ":/"];
+  const found = (await paths(exec, cwd, args)).map((path) => coveredBy(path, names));
+  return [...new Set(found)].filter((name) => name !== undefined);
 }
 
 /** The first few by name. */
@@ -175,16 +189,17 @@ export async function whyNotHere(exec: Exec, cwd: string): Promise<string | unde
   return linked.length > 0 ? `${some(linked)} is a link to a folder elsewhere` : undefined;
 }
 
-/** When these files were last changed. Folders change whenever something in them does, and very
- * many are nobody's settings. */
-function timesOf(top: string, names: ReadonlySet<string>): ReadonlyMap<string, number> {
-  if (names.size > 2_000) return new Map();
-  const found = [...names].flatMap((name): [string, number][] => {
+/** By which to tell whether these files were changed. Folders change whenever something in them
+ * does. */
+function stampsOf(top: string, names: ReadonlySet<string>): ReadonlyMap<string, string> {
+  const found = [...names].flatMap((name): [string, string][] => {
     const file = lstatSync(join(top, name), { throwIfNoEntry: false });
-    return file?.isFile() ? [[name, file.mtimeMs]] : [];
+    return file?.isFile() ? [[name, `${file.mtimeMs} ${file.size}`]] : [];
   });
   return new Map(found);
 }
+/** Very many are nobody's settings. */
+const MAX_WATCHED = 2_000;
 
 export interface Watch {
   /** What git ignored in the person's checkout before the run. It is theirs, whatever the
@@ -195,6 +210,9 @@ export interface Watch {
   /** Files the agent made that git ignored when it was done. By a rule of its own, maybe, and
    * then git shows them as soon as that is gone. */
   mine(): Promise<ReadonlySet<string>>;
+  /** Have git overlook what it showed as changed before the agent began, unless the agent did
+   * change that. For a copy only. */
+  settle(): Promise<void>;
   /** Files that are not in the result, as git ignores them or did so before. */
   leftOut(): Promise<string[]>;
 }
@@ -209,7 +227,12 @@ export async function watch(
   const gitDir = await gitDirOf(exec, cwd);
   const theirs = isCopy ? new Set<string>() : await ignoredIn(exec, cwd);
   const top = await topOf(exec, cwd);
-  const times = timesOf(top, theirs);
+  const watched = theirs.size > MAX_WATCHED ? new Set<string>() : theirs;
+  const stamps = stampsOf(top, watched);
+  // Files that were committed before somebody set up line endings or Git LFS for them look
+  // changed in any fresh copy.
+  const odd = new Set(isCopy ? await paths(exec, cwd, ["diff", "--name-only", "-z"]) : []);
+  const oddStamps = stampsOf(top, odd);
 
   const look = async (): Promise<string | undefined> => {
     // Without a repository of its own, git goes looking for one further up. For a copy that is
@@ -244,23 +267,32 @@ export async function watch(
     );
   };
 
+  const overlook = async (): Promise<void> => {
+    const now = stampsOf(top, odd);
+    const same = [...odd].filter((path) => now.has(path) && now.get(path) === oddStamps.get(path));
+    if (same.length === 0) return;
+    const args = ["update-index", "--assume-unchanged", "-z", "--stdin"];
+    await exec("git", args, { cwd: top, input: same.join("\0") });
+  };
   const findMine = async (): Promise<ReadonlySet<string>> =>
     new Set([...(await ignoredIn(exec, cwd))].filter((path) => !isWithin(path, theirs)));
 
-  // Both once, right after the run: later on it is us who changed things.
+  // Each once, right after the run: later on it is us who changed things.
   let looked: Promise<string | undefined> | undefined;
   let found: Promise<ReadonlySet<string>> | undefined;
+  let settled: Promise<void> | undefined;
   const mine = (): Promise<ReadonlySet<string>> => (found ??= findMine());
   return {
     theirs,
     trouble: () => (looked ??= look()),
     mine,
+    settle: () => (settled ??= overlook()),
     async leftOut() {
       const shown = (await exposed(exec, cwd, theirs)).filter((path) =>
         existsSync(join(top, path)),
       );
-      const now = timesOf(top, theirs);
-      const edited = [...now.keys()].filter((path) => now.get(path) !== times.get(path));
+      const now = stampsOf(top, watched);
+      const edited = [...now.keys()].filter((path) => now.get(path) !== stamps.get(path));
       return [...new Set([...(await mine()), ...shown, ...edited])].filter(
         (path) => !isCache(path) && !path.startsWith(".tower/"),
       );

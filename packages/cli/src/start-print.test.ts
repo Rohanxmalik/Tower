@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pasteable, quoteArg } from "./start-print.js";
@@ -117,8 +117,10 @@ describe("what can be pasted", () => {
     const lines = pasteable("win32", start(dir))
       .slice(1, 5)
       .map((l) => l.trim());
+    // The real name: a folder like C:\\Users\\RUNNER~1 has two.
     const show =
-      "process.stdout.write([process.cwd(), process.env.TOWER_CHANNEL_LIVE, process.env.TOWER_URL].join('\\0'))";
+      "process.stdout.write([require('fs').realpathSync.native(process.cwd()), " +
+      "process.env.TOWER_CHANNEL_LIVE, process.env.TOWER_URL].join('\\0'))";
     writeFileSync(join(dir, "show.cjs"), show);
     const node = quoteArg(process.execPath, "powershell");
     writeFileSync(
@@ -128,7 +130,7 @@ describe("what can be pasted", () => {
     const ps = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(dir, "run.ps1")];
     const out = spawnSync("powershell.exe", ps, { cwd: tmpdir(), encoding: "utf8" }).stdout;
     expect(out.toLowerCase()).toBe(
-      [dir, "1", "https://tower.example/mcp"].join("\0").toLowerCase(),
+      [realpathSync.native(dir), "1", "https://tower.example/mcp"].join("\0").toLowerCase(),
     );
   });
 });

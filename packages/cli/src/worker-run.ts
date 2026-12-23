@@ -1,11 +1,12 @@
 import { rmSync } from "node:fs";
-import { resolve } from "node:path";
+import { delimiter, resolve } from "node:path";
 import type { DelegatedTask } from "@tower/shared";
 import type { Writer } from "./commands.js";
 import { checkoutRoot } from "./programs.js";
 import { ToolRefused } from "./remote.js";
 import type { TaskApi } from "./worker-api.js";
 import { defaultExec, runnerCommand, runnerEnv, type Exec } from "./worker-exec.js";
+import { isPlain, some } from "./worker-inspect.js";
 import {
   addAll,
   innerRepositories,
@@ -79,6 +80,10 @@ const sleep = (ms: number, signal: AbortSignal) =>
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+const SHARED =
+  `the agent finished, but its changes are not committed: somebody opened a window in the ` +
+  `same checkout meanwhile, and theirs can't be told from its own.`;
+
 interface Published {
   notes: string[];
   commitSha?: string;
@@ -93,8 +98,10 @@ interface Published {
 /** Commit what is there. Throws when that fails, with the changes put aside. */
 async function commitAll(deps: RunDeps, place: Place, title: string): Promise<void> {
   const exec = deps.opts.exec ?? defaultExec;
-  const { cwd } = place;
-  const added = await addAll(exec, cwd);
+  const { cwd, theirs } = place;
+  // Once more, as asking Tower for the task again may have taken a while.
+  if (place.isShared()) throw new Error(SHARED);
+  const added = await addAll(exec, cwd, theirs);
   if (added.code !== 0) throw new Error(`could not add what it changed — ${tail(added.out)}`);
   if ((await exec("git", ["diff", "--cached", "--quiet"], { cwd })).code === 0) return;
   const limits = { cwd, timeoutMs: COMMIT_MS, signal: deps.stop };
@@ -102,7 +109,7 @@ async function commitAll(deps: RunDeps, place: Place, title: string): Promise<vo
   if (commit.code === 0) {
     // A hook may have changed files once more. Now, as later a person may have.
     if (place.isShared()) return;
-    const { where } = await putAside(exec, cwd, `${title} (left over)`);
+    const { where } = await putAside(exec, cwd, `${title} (left over)`, theirs);
     if (where) deps.out(`${title.split(":")[0]}: after the commit something was left. ${where}`);
     return;
   }
@@ -115,7 +122,7 @@ async function commitAll(deps: RunDeps, place: Place, title: string): Promise<vo
   const why = commit.timedOut ? "it took more than 10 minutes" : tail(commit.out);
   if (place.isShared()) throw new Error(`could not commit — ${why}.`);
   // Often a hook that found something. The work is worth keeping, but not in the way.
-  const { where } = await putAside(exec, cwd, title);
+  const { where } = await putAside(exec, cwd, title, theirs);
   throw new Error(`could not commit — ${why}.${where ? ` ${where}` : ""}`);
 }
 
@@ -155,14 +162,20 @@ async function publish(
     );
   }
   const unpushed = inner.moved.filter((path) => inner.onlyHere.includes(path)).join(", ");
-  const missing = unpushed
-    ? [`what it did in ${unpushed} was not pushed, and is only on the worker's computer`]
-    : [];
+  const leftOut = await place.leftOut();
+  const missing = [
+    ...(unpushed
+      ? [`what it did in ${unpushed} was not pushed, and is only on the worker's computer`]
+      : []),
+    ...(leftOut.length > 0 ? [`not handed over, as git ignores it: ${some(leftOut)}`] : []),
+  ];
   // Not what was just committed: the agent may have done that itself, whatever it was told.
   const commitSha = (await git("rev-parse", "HEAD")).out.trim();
   const start = await ownStart(exec, place);
   if (commitSha === start) {
-    return { notes: ["runner finished with no file changes"], filesChanged: 0 };
+    const elsewhere = await place.elsewhere();
+    const notes = ["runner finished with no file changes", ...(elsewhere ? [elsewhere] : [])];
+    return { notes: [...notes, ...missing], filesChanged: 0 };
   }
   const numstat = await git("diff", "--numstat", start, "HEAD");
   const filesChanged = numstat.out.split("\n").filter((l) => l.trim() !== "").length;
@@ -170,7 +183,9 @@ async function publish(
   if (!(opts.push ?? true) || !isOurs) return done;
 
   const limits = { cwd, timeoutMs: PUSH_MS, signal: stop, terminal: true };
-  const push = await exec("git", ["push", "-u", "origin", branch], limits);
+  // Git may be set to push the person's own tags as well.
+  const args = ["push", "--no-follow-tags", "-u", "origin", branch];
+  const push = await exec("git", args, limits);
   if (push.code !== 0) {
     if (stop.aborted) return { ...done, unpublished: true };
     const why = push.timedOut ? "it took more than 10 minutes" : tail(push.out).slice(0, 200);
@@ -178,8 +193,8 @@ async function publish(
   }
   if (!(opts.pr ?? true) || stop.aborted) return done;
   const body = `Delegated via Tower by ${task.fromAgentId}. Task ${task.id}.`;
-  const args = ["pr", "create", "--title", title, "--body", body, "--head", branch];
-  const pr = await exec("gh", args, { cwd, timeoutMs: PR_MS, signal: stop });
+  const create = ["pr", "create", "--title", title, "--body", body, "--head", branch];
+  const pr = await exec("gh", create, { cwd, timeoutMs: PR_MS, signal: stop });
   const prUrl = pr.code === 0 ? /https:\/\/\S+/.exec(pr.out)?.[0] : undefined;
   return { ...done, ...(prUrl ? { prUrl } : {}) };
 }
@@ -309,17 +324,20 @@ async function run(deps: RunDeps, task: DelegatedTask, report: Report): Promise<
   }
   if (stop.aborted) return report.stopped("It hadn't started yet.");
   const base = `${opts.branchPrefix ?? "tower/task-"}${task.id.slice(0, 8)}`;
-  const open = deps.apart ? openApart : openHere;
+  const open = deps.apart || !(await isPlain(exec, cwd)) ? openApart : openHere;
   const place: Opened = await open(exec, cwd, base, titleOf(task));
   if ("problem" in place) return report.failed(place.problem);
 
   const prompt = promptFor(task, await rulesHeader(api), place);
   if (stop.aborted) return report.stopped(await place.abandon());
   const runner = runnerCommand(opts, prompt, process.platform, deps.pushRules);
+  const env = runnerEnv(opts.runner, checkoutRoot(cwd));
+  const { ceiling } = place;
+  const ceilings = [ceiling, env.GIT_CEILING_DIRECTORIES].filter(Boolean).join(delimiter);
   const ran = await exec(runner.cmd, runner.args, {
     cwd: place.cwd,
     timeoutMs: (opts.maxMinutes ?? 15) * 60_000,
-    env: runnerEnv(opts.runner, checkoutRoot(cwd)),
+    env: ceiling ? { ...env, GIT_CEILING_DIRECTORIES: ceilings } : env,
     signal: stop,
     ...(runner.input != null ? { input: runner.input } : {}),
     ...(runner.shell ? { shell: true } : {}),
@@ -337,17 +355,15 @@ async function run(deps: RunDeps, task: DelegatedTask, report: Report): Promise<
   }
   if (place.isShared()) {
     const left = await place.abandon();
-    return report.failed(
-      `the agent finished, but its changes are not committed: somebody opened a window in the ` +
-        `same checkout meanwhile, and theirs can't be told from its own. ${left}`,
-      left,
-    );
+    return report.failed(`${SHARED} ${left}`, left);
   }
 
   const astray = await place.gather();
   if (astray) {
     const left = await place.discard();
-    return report.failed([astray, left].filter(Boolean).join(" "), astray);
+    const all = [...new Set([astray, left])].filter(Boolean).join(" ");
+    if (left) deps.out(`task ${task.id.slice(0, 8)}: ${left}`);
+    return report.failed(all, astray);
   }
 
   const isOurs = await isStillOurs(deps, task.id);

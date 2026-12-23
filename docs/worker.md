@@ -154,7 +154,9 @@ isn't its own:
 1. **Where it works.** Normally in this checkout, which has to be clean. With uncommitted
    changes in it, tasks stay open until it is clean again. If an editor window is open here,
    if another worker is running here, or with `--max-concurrent` above 1, each task gets **a
-   separate copy** under `.tower/worktrees/` instead. (A copy has no `node_modules`, so a
+   separate copy** under `.tower/worktrees/` instead. So it does if the checkout isn't in its
+   plain state: in the middle of a merge or rebase, still on the branch of an earlier task, or
+   with files marked `--assume-unchanged`. (A copy has no `node_modules`, so a
    task that needs them has to install them; the agent is told.)
 2. Creates a branch **`tower/task-<id8>`** (the first 8 chars of the task id) and runs
    the agent there.
@@ -179,9 +181,22 @@ not just successes.
 - **Git can't take what the agent made**, for example because it created a git repository
   inside yours, as some project generators do. The task fails instead of losing the work, and
   you are told where it is.
+- **The agent put your ignored files in git**, such as `.env`. The task fails, nothing is
+  pushed, and the files stay where they are. If it only changed `.gitignore`, your files are
+  left out of the commit.
+- **The agent left a rebase half done, removed the repository it worked in, or made a link to a
+  folder elsewhere.** The task fails, and you are told what it did and where to look.
 - **The computer slept.** Tower will have given the task back after 90 seconds. The worker takes
   it again before it pushes anything. If somebody else has it by then, the work stays on its
   branch on this machine.
+
+**Files that git ignores are not handed over.** If the agent made some, the result names them.
+In a separate copy that also means that the copy is kept, except for caches such as
+`node_modules`. Delete the folder when you no longer need it: the worker lists the ones that are
+left when it starts.
+
+**Commits of yours that you haven't pushed** are part of what a task starts from, so they are
+pushed along with its branch.
 
 The worker can't notice an editor that doesn't use Tower. If you edit in the same folder with
 one while tasks run, give the worker [a clone of its own](#security--read-this-before---auto).

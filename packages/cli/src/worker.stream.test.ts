@@ -220,16 +220,13 @@ describe("stopping the worker", { timeout: 60_000 }, () => {
     expect([runs, left(), worker.raised]).toEqual([0, [], ["SIGINT"]]);
   });
 
-  // A run is a row of programs. Press it at the first, then at the second, and so on; in two
-  // halves, as there are many.
-  const halves = [
-    ["even", 0],
-    ["odd", 1],
-  ] as const;
-  it.each(halves)(
-    "Ctrl+C at every %s step leaves no agent, no lease, no loss",
-    async (_, first) => {
-      for (let step = first, over = false; !over; step += 2) {
+  // A run is a row of programs. Press it at the first, then at the second, and so on; in four
+  // parts, as there are many.
+  it.each([0, 1, 2, 3])(
+    "Ctrl+C at step %i and every fourth from there leaves no agent, no lease, no loss",
+    { timeout: 180_000 }, // a dozen runs, on a computer that may be busy
+    async (first) => {
+      for (let step = first, over = false; !over; step += 4) {
         let count = 0;
         let running = 0;
         const id = task(`try ${step}`, {}, true);
@@ -260,7 +257,7 @@ describe("stopping the worker", { timeout: 60_000 }, () => {
           git(dir, ["stash", "-u", "-q"]);
           git(dir, ["checkout", "-q", "main"]);
         }
-        if (step > 40) throw new Error("this run never ends");
+        if (step > 100) throw new Error("this run never ends");
       }
     },
   );

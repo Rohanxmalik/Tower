@@ -244,6 +244,17 @@ export class SessionStore {
     return known !== undefined;
   }
 
+  /** Known on any repository at all. */
+  isMemberSomewhere(agentId: string): boolean {
+    const known = this.db
+      .prepare(
+        `SELECT 1 FROM members WHERE person = ?
+         UNION ALL SELECT 1 FROM workers WHERE agentId = ? AND runner <> ''`,
+      )
+      .get(personOf(agentId), agentId);
+    return known !== undefined;
+  }
+
   /** People stay known. The names 0.12 hooks gave themselves were good for one editor
    * start each, and would otherwise pile up for ever. */
   prune(cutoff: number): void {

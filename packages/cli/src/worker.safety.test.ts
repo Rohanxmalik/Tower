@@ -318,6 +318,15 @@ describe("a database that came with the repository", LONG, () => {
     return said();
   };
 
+  it("is refused when .tower came as a repository of its own", async () => {
+    const store = join(dir, ".tower");
+    mkdirSync(store, { recursive: true });
+    git(store, ["init", "-q"]); // what a submodule looks like once it is cloned
+    put(join(".tower", "tower.db"), "");
+    git(store, ["add", "-f", "tower.db"]);
+    expect(await work1()).toMatch(/could have put messages and tasks into it/);
+  });
+
   it("is refused, however its folder is spelled and wherever the worker was started", async () => {
     mkdirSync(join(dir, ".tower"), { recursive: true });
     put(join(".tower", "tower.db"), "");

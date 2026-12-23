@@ -104,11 +104,12 @@ export class Conversations {
     return this.knows(input.fromAgentId, input, sender) ? "agent" : "unknown";
   }
 
-  /** Has this repo any reason to believe in this sender? */
-  knows(agentId: string, scope: FiledScope, { proven }: Sender): boolean {
+  /** Has this repo any reason to believe in this sender? Without a `scope`, has any? */
+  knows(agentId: string, scope: FiledScope | undefined, { proven }: Sender): boolean {
     if (proven !== undefined) return proven;
     const { members } = this.opts.policy();
     if (members?.length) return members.some((m) => personOf(m) === personOf(agentId));
+    if (!scope) return this.store.sessions.isMemberSomewhere(agentId);
     return keysOf(scope).some((key) => this.store.sessions.isMember(key, agentId));
   }
 

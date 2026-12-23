@@ -830,7 +830,10 @@ export class TowerStore {
         JSON.stringify(decision.relatedFiles),
         decision.createdAt,
         input.repo ?? null,
-        input.repo ? resolveRepoKey(input.repoId, input.repo, input.projectId) : null,
+        // An editor adds the id it knows, also when its model names no repo.
+        input.repo || input.repoId || input.projectId
+          ? resolveRepoKey(input.repoId, input.repo ?? "", input.projectId)
+          : null,
       );
     return decision;
   }
@@ -844,9 +847,14 @@ export class TowerStore {
     const rows = (filter.repo
       ? this.db
           .prepare(
-            `SELECT * FROM decisions WHERE repoKey = ? OR repoKey IS NULL ORDER BY createdAt DESC`,
+            `SELECT * FROM decisions WHERE repoKey IN (?, ?) OR repoKey IS NULL
+             ORDER BY createdAt DESC`,
           )
-          .all(resolveRepoKey(filter.repoId, filter.repo, filter.projectId))
+          .all(
+            resolveRepoKey(filter.repoId, filter.repo, filter.projectId),
+            // Whoever wrote it may not have known the id. A project is only what it is called.
+            resolveRepoKey(undefined, filter.repo, filter.projectId),
+          )
       : this.db
           .prepare(`SELECT * FROM decisions ORDER BY createdAt DESC`)
           .all()) as unknown as DecisionRow[];

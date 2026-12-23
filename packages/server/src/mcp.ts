@@ -58,7 +58,7 @@ const TOOL_DESCRIPTIONS: Record<keyof typeof TOOL_SCHEMAS, string> = {
   propose_intent:
     "BEFORE you research or write anything: say in plain English what you plan to work on. Returns anyone already doing the same work, matched on meaning rather than file paths — so it catches a duplicate even when you would have picked a different filename. One call per task; it is the cheapest check Tower offers and the only one that fires before your tokens are spent.",
   send_message:
-    "Send an async message or task to another agent (toAgentId, or '*' to broadcast). Delivered on their next Tower contact. kind 'task' delegates work; reply with kind 'task_update' (replyTo=the task id) when done.",
+    "Send an async message or task to another agent (toAgentId, or '*' to broadcast). It wakes them if their window or worker is listening; otherwise they see it when they next use Tower. kind 'task' delegates work; reply with kind 'task_update' (replyTo=the task id) when done.",
   fetch_messages:
     "Read your inbox (marks messages read). Call whenever claim_intent reports unreadMessages > 0.",
   pending:
@@ -265,7 +265,7 @@ export function buildMcpServer(service: TowerService, ctx: McpContext = {}): Mcp
     complete_claim: (a) => service.completeClaim(a as CompleteClaimInput, { proven: ctx.proven }),
     release_claim: (a) => service.releaseClaim(a as ReleaseClaimInput),
     list_claims: (a) => service.listClaims(a as ListClaimsInput),
-    log_decision: (a) => service.logDecision(a as LogDecisionInput),
+    log_decision: (a) => service.logDecision(a as LogDecisionInput, { proven: ctx.proven }),
     get_decisions: (a) => service.getDecisions(a as GetDecisionsInput),
     next_task: (a) => service.nextTask(a as NextTaskInput),
     propose_intent: (a) => service.proposeIntent(a as ProposeIntentInput),

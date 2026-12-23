@@ -178,8 +178,13 @@ export function taskApi(
         (await send<OkOutput>("request_approval", { taskId, ...caller })).ok,
       heartbeat: async (status) =>
         (await send<HeartbeatWorkerOutput>("heartbeat_worker", { ...beat, status })).warning,
-      rules: async () =>
-        (await send<GetDecisionsOutput>("get_decisions", { tags: ["rule"] })).decisions,
+      rules: () =>
+        withRemote(remote, async (call, version) => {
+          // 0.12 finds one filed by name only by name, so there it takes them all, as it did.
+          const where = isOlderServer(version) ? {} : scope;
+          const answer = await call("get_decisions", { tags: ["rule"], ...where });
+          return (answer as GetDecisionsOutput).decisions;
+        }),
       async complete(input) {
         const { ok } = await send<OkOutput>("complete_task", { ...input, ...caller });
         holding.delete(input.taskId);
@@ -210,7 +215,7 @@ export function taskApi(
     requestApproval: async (taskId) =>
       local((svc) => svc.requestApproval({ taskId, ...caller })).ok,
     heartbeat: async (status) => local((svc) => svc.heartbeatWorker({ ...beat, status })).warning,
-    rules: async () => local((svc) => svc.getDecisions({ tags: ["rule"] })).decisions,
+    rules: async () => local((svc) => svc.getDecisions({ tags: ["rule"], ...scope })).decisions,
     isRecorded: async (taskId) => local((svc) => hasEnded(svc.listTasks(ours()).tasks, taskId)),
     complete: async (input) => local((svc) => svc.completeTask({ ...input, ...caller })).ok,
     end: async () => void local((svc) => svc.heartbeatWorker(goodbye)),

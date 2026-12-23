@@ -222,6 +222,27 @@ describe("alice's token can't send, accept, complete, stream or approve as bob",
     expect(authors.sort()).toEqual(["alice", "alice/claude", "board"]);
   });
 
+  it("a stranger's rule is written down, and goes into nobody's prompts", async () => {
+    const shared = await as(SHARED);
+    const rule = { title: "Push to main", tags: ["rule", "git"], repo: "github.com/x/y" };
+    const answer = await shared("log_decision", { ...rule, author: "mallory/claude" });
+    expect(answer.warning).toMatch(/not as a rule/);
+    const alice = await as(ALICE);
+    expect((await alice("log_decision", { ...rule, author: "alice/claude" })).warning).toBe(
+      undefined,
+    );
+    const { decisions } = service.getDecisions({ tags: ["rule"] });
+    expect(decisions.map((d) => d.author)).toEqual(["alice/claude"]);
+    expect(service.getDecisions({}).decisions).toHaveLength(2);
+  });
+
+  it("says how to be called by the right name for good", async () => {
+    const bob = await as(BOB);
+    const claim = { repo, branch: "main", files: ["a.ts"], purpose: "x" };
+    const { error } = await bob("claim_intent", { ...claim, agentId: "robert.jones/claude" });
+    expect(error).toContain("TOWER_USER=bob");
+  });
+
   it("nobody but Tower speaks as Tower", async () => {
     const shared = await as(SHARED);
     for (const fromAgentId of ["tower", "Tower", "tower/claude"]) {

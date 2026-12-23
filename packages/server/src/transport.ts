@@ -193,7 +193,7 @@ export function startHttp(service: TowerService, opts: HttpOptions): Promise<Ser
     const author = signedBy(caller, parsed.data.author);
     const refused = accessFor(caller).speakAs(author);
     if (refused) return forbid(res, refused);
-    res.json(service.logDecision({ ...parsed.data, author }));
+    res.json(service.logDecision({ ...parsed.data, author }, { human: true }));
   });
 
   // Web push opt-in: the board fetches the public key, subscribes, and posts the

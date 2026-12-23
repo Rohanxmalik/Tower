@@ -242,3 +242,19 @@ describe("a yes to accept_task that got lost on the way", () => {
     expect(calls.at(-1)!.args).toMatchObject({ assigneeAgentId: "bob/cmd", status: "accepted" });
   });
 });
+
+describe("the team's rules", () => {
+  it.each([
+    ["0.13.0", true],
+    ["0.12.1", false], // it files them by name or by id, and finds them only by the same
+  ])("are asked for by repository on %s: %s", async (server, scoped) => {
+    version = server;
+    const opts = { ...baseOpts, agentId: "bob/cmd" };
+    await taskApi(dir, opts, workerSelf(dir, opts))
+      .rules()
+      .catch(() => {});
+    const { args } = calls.find((c) => c.tool === "get_decisions")!;
+    expect(args.tags).toEqual(["rule"]);
+    expect(args.repo).toBe(scoped ? opts.repo : undefined);
+  });
+});

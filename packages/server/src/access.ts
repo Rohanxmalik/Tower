@@ -35,7 +35,9 @@ export class Access {
       return claimed === person
         ? undefined
         : `This token belongs to ${person}, so call yourself "${person}/<runner>", ` +
-            `for example "${person}/claude". You sent "${name}".`;
+            `for example "${person}/claude". You sent "${name}". If you didn't choose that name, ` +
+            `it comes from this computer's git email: ask your user to set TOWER_USER=${person} ` +
+            `there and to restart the editor.`;
     }
     const owner = this.listed.has(claimed) ? claimed : this.ownerOfOldHook(name);
     return owner === undefined

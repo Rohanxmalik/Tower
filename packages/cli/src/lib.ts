@@ -25,17 +25,18 @@ export function policyPath(cwd: string): string {
  * people one knows, for an agent that acts on them.
  */
 export function storeProblem(cwd: string): string | undefined {
-  const path = dbPath(cwd);
-  if (!existsSync(path)) return undefined;
-  // Where it really is, however it is spelled: `.Tower` is the same folder on Windows, and
-  // `.tower` may be a link.
-  const real = realpathSync.native(path);
-  const tracked = git(cwd, "--icase-pathspecs", "ls-files", "--", real);
+  const folder = dirname(dbPath(cwd));
+  if (!existsSync(folder)) return undefined;
+  // Asked from inside the folder, wherever it really is: `.tower` may be a link, or a
+  // submodule, whose files only its own repository knows about. On Windows `.Tower` is the
+  // same folder. With the files SQLite keeps beside the database.
+  const real = realpathSync.native(folder);
+  const tracked = git(real, "--icase-pathspecs", "ls-files", "--", "tower.db*");
   if (!tracked) return undefined;
   return (
-    ".tower/tower.db is part of this repository, so anybody could have put messages and tasks " +
-    "into it. Take it out: git rm --cached .tower/tower.db, add .tower/tower.db to .gitignore, " +
-    "and delete the file if you don't know what is in it."
+    ".tower/tower.db came with this repository, so anybody could have put messages and tasks " +
+    "into it. Take it out: git rm --cached .tower/tower.db (or .tower, if that is a submodule), " +
+    "add .tower/ to .gitignore, and delete the file if you don't know what is in it."
   );
 }
 export function claimIdPath(cwd: string): string {

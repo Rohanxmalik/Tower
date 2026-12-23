@@ -400,7 +400,7 @@ export const LogDecisionInput = z.object({
 });
 export type LogDecisionInput = z.infer<typeof LogDecisionInput>;
 
-export const LogDecisionOutput = z.object({ id: z.string() });
+export const LogDecisionOutput = z.object({ id: z.string(), warning: z.string().optional() });
 export type LogDecisionOutput = z.infer<typeof LogDecisionOutput>;
 
 export const GetDecisionsInput = z.object({

@@ -117,6 +117,8 @@ export interface BoardSnapshot {
   now: number;
 }
 
+/** The tag that makes a decision a standing order. */
+const RULE = "rule";
 const EMPTY_POLICY: Policy = { modules: [], maxAgentsPerModule: null };
 
 export interface TowerServiceOptions {
@@ -514,9 +516,20 @@ export class TowerService {
     return { claims: this.store.listClaims(input) };
   }
 
-  logDecision(input: LogDecisionInput): LogDecisionOutput {
-    const d = this.store.logDecision(input);
-    return { id: d.id };
+  /** One tagged "rule" goes into the prompt of every worker on the repo. So it takes somebody
+   * the repo knows, as waking an agent does. */
+  logDecision(input: LogDecisionInput, sender: Sender = {}): LogDecisionOutput {
+    const { author, repo, repoId, projectId } = input;
+    const scope = repo || repoId || projectId ? { repo: repo ?? "", repoId, projectId } : undefined;
+    const mayRule = sender.human || this.conversations.knows(author, scope, sender);
+    if (mayRule || !input.tags.includes(RULE)) return { id: this.store.logDecision(input).id };
+    const tags = input.tags.filter((tag) => tag !== RULE);
+    return {
+      id: this.store.logDecision({ ...input, tags }).id,
+      warning:
+        "Written down as a decision, not as a rule: this repo doesn't know you, and rules go " +
+        "into everybody's prompts. A person can pin it on the board.",
+    };
   }
 
   getDecisions(input: GetDecisionsInput): GetDecisionsOutput {
@@ -539,7 +552,7 @@ export class TowerService {
       // Newest 100 — matches the 50-message reply window and keeps the DOM bounded.
       tasks: named(this.store.listTasks({ limit: 100 })),
       workers: workers.filter(isFirst),
-      rules: this.store.getDecisions({ tags: ["rule"] }).slice(0, 20),
+      rules: this.store.getDecisions({ tags: [RULE] }).slice(0, 20),
       sessions: this.store.sessions.present(),
       threads: named(this.conversations.summaries()),
       turnSettings: this.store.threads.allRepoTurns(),

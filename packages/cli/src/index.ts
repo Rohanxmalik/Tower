@@ -1,7 +1,7 @@
 // MUST be first: installs the node:sqlite warning filter before the store loads.
 import "./hush.js";
 import { parseArgs } from "node:util";
-import { TOWER_VERSION } from "@tower/shared";
+import { TOWER_VERSION, withoutLogin } from "@tower/shared";
 import {
   cmdInit,
   cmdClaim,
@@ -88,7 +88,8 @@ Commands:
                              failure the worker cools down 10 min and reports low capacity.
                              --permission-mode auto lets a task run git/tests/builds, with
                              Claude's own check on each command; bypass, with none — only with
-                             --approve remote / a trusted clone. Neither may push to main.
+                             --approve remote / a trusted clone. Both refuse to push to
+                             main: a safety net, not a lock.
                              --max-concurrent <n> tasks at once (default 1), each in its copy
                              Also: --agent <id> (default <person>/<runner>) --repo <r> (from git)
                              --cmd "<shell>" (runner cmd; the task prompt arrives on stdin)
@@ -491,7 +492,15 @@ export async function run(argv: string[]): Promise<number> {
   }
 }
 
-run(process.argv.slice(2))
+/** `--repo` as somebody copied it from their remote, without the password that may be in it.
+ * What is stored is shown to the team. */
+const withoutLogins = (argv: string[]): string[] =>
+  argv.map((arg, i) => {
+    if (argv[i - 1] === "--repo") return withoutLogin(arg);
+    return arg.startsWith("--repo=") ? `--repo=${withoutLogin(arg.slice("--repo=".length))}` : arg;
+  });
+
+run(withoutLogins(process.argv.slice(2)))
   .then((code) => {
     process.exitCode = code;
   })

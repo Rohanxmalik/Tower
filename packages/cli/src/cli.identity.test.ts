@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -104,6 +105,33 @@ describe.skipIf(!built)("the CLI calls itself by address", { timeout: 60_000 }, 
         .map((c) => c.agentId)
         .sort(),
     ).toEqual(["Alice Agent", "bob/git"]);
+  });
+
+  it("guard knows its own repository when the clone's address has a user name in it", async () => {
+    // As the git hook sends it, which only takes the https:// off.
+    const origin = "https://bob:ghp_secret@bitbucket.org/acme/app.git";
+    execFileSync("git", ["remote", "add", "origin", origin], { cwd: dir });
+    const label = "bitbucket.org/acme/app";
+    local((svc) =>
+      svc.claimIntent({
+        agentId: "alice/claude",
+        sessionId: "a1",
+        repo: label,
+        repoId: gitRepoId(dir)!,
+        branch: "main",
+        files: ["auth.ts"],
+        symbols: [],
+        purpose: "",
+      }),
+    );
+    const guard = (file: string) =>
+      tower(["guard", "--repo", `bob:ghp_secret@${label}`, "--branch", "main", "--file", file]);
+    expect((await guard("auth.ts")).status).toBe(2);
+    expect((await guard("other.ts")).status).toBe(0);
+    await tower(["send", "--repo", `bob:ghp_secret@${label}`, "--to", "alice", "--body", "hi"]);
+    expect(claims()).toHaveLength(2);
+    const stored = local((svc) => [claims(), svc.store.listMessages({})]);
+    expect(JSON.stringify(stored)).not.toContain("ghp_secret");
   });
 
   it("work without --agent is <person>/<runner>", async () => {

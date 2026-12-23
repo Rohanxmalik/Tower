@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { normalizeRepoUrl, parseAddress } from "@tower/shared";
+import { normalizeRepoUrl, parseAddress, withoutLogin } from "@tower/shared";
 import { transaction } from "./tx.js";
 
 /** Raise this with every change to the DDL or the steps below, or existing files skip it. */
@@ -261,28 +261,22 @@ function backfillRepoKeys(db: DatabaseSync): void {
   }
 }
 
-/** `alice:ghp_…@github.com/acme/app`, which is what 0.12 made of a clone's address for a key.
- * Not `me@host:acme/app`: that is how ssh writes an address, and stays one. */
-const KEY_WITH_LOGIN = /^[^/\s]*@[^/:@]+(?::\d+)?\//;
-
-function withoutLogin(key: string): string {
-  if (key.startsWith("project:")) return key;
-  if (key.includes("://")) return normalizeRepoUrl(key);
-  return KEY_WITH_LOGIN.test(key) ? normalizeRepoUrl(`https://${key}`) : key;
-}
+/** The name or key without the login in it, or as it was when there is none. */
+const cleaned = (name: string): string =>
+  name.startsWith("project:") || withoutLogin(name) === name ? name : normalizeRepoUrl(name);
 
 /** 0.12 stored clone addresses as they came, with the password or token some of them carry,
  * and showed them on the board. */
 function removeLogins(db: DatabaseSync): void {
   db.exec("PRAGMA secure_delete = ON"); // or they stay readable in the file's free space
   const tables = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all();
-  const replace = (table: string, column: string, like: string, by: (old: string) => string) => {
+  const replace = (table: string, column: string) => {
     if (!columnsOf(db, table).includes(column)) return;
     const found = db
-      .prepare(`SELECT DISTINCT ${column} AS old FROM ${table} WHERE ${column} LIKE ?`)
-      .all(like) as unknown as { old: string }[];
+      .prepare(`SELECT DISTINCT ${column} AS old FROM ${table} WHERE ${column} LIKE '%@%'`)
+      .all() as unknown as { old: string }[];
     for (const { old } of found) {
-      const name = by(old);
+      const name = cleaned(old);
       if (name === old) continue;
       // The same thing may be there under its short name already, or under two logins. One of
       // them is enough, and there is only one place for it.
@@ -291,8 +285,8 @@ function removeLogins(db: DatabaseSync): void {
     }
   };
   for (const table of tables.map((t) => String(t.name))) {
-    replace(table, "repo", "%://%@%", normalizeRepoUrl);
-    replace(table, "repoKey", "%@%", withoutLogin);
+    replace(table, "repo");
+    replace(table, "repoKey");
   }
 }
 

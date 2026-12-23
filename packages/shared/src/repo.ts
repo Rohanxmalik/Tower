@@ -21,9 +21,15 @@
  *   `repoId`, and the human-readable label on the board either way.
  */
 
-/** Clone addresses may carry a password or a token: `https://alice:ghp_…@github.com/…`. */
+/**
+ * Clone addresses may carry a password or a token: `https://alice:ghp_…@github.com/…`. Our own
+ * git hooks take the `https://` off before they pass one on. `git@host:path` and
+ * `me@host:path` are how ssh writes an address, and stay as they are.
+ */
 export const withoutLogin = (url: string): string =>
-  url.replace(/^((?:https?|ssh|git):\/\/)[^/]*@/i, "$1");
+  url
+    .replace(/^((?:https?|ssh|git):\/\/)[^/]*@/i, "$1")
+    .replace(/^(?!git@)[^/\s]*@(?=[^/:@\s]+(?::\d+)?\/)/i, "");
 
 /**
  * Normalize a git remote URL to a stable `host/owner/repo` id.

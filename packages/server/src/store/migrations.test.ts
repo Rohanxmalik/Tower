@@ -112,12 +112,14 @@ describe("a real 0.12.1 database file upgrades in place", () => {
   it("leaves no login in a key either, whatever table it is in", () => {
     const db = new DatabaseSync(path);
     const key = "alice:ghp_secret@github.com/acme/app";
-    db.exec(`UPDATE reads SET repoKey = '${key}'; UPDATE waiters SET repoKey = 'me@host:app';`);
+    db.exec(`UPDATE reads SET repoKey = '${key}'; UPDATE waiters SET repoKey = 'me@host:app';
+             UPDATE tasks SET repo = '${key}';`);
     const [reads] = db.prepare("SELECT COUNT(*) AS n FROM reads").all() as { n: number }[];
     expect(reads!.n).toBeGreaterThan(0);
     db.close();
     open().close();
     expect(raw("SELECT DISTINCT repoKey FROM reads")).toEqual([{ repoKey: "github.com/acme/app" }]);
+    expect(raw("SELECT DISTINCT repo FROM tasks")).toEqual([{ repo: "github.com/acme/app" }]);
     // Not a login but part of the address, as it is for whoever writes there next.
     expect(raw("SELECT DISTINCT repoKey FROM waiters")).toEqual([{ repoKey: "me@host:app" }]);
     expect(readFileSync(path).includes("ghp_secret")).toBe(false);

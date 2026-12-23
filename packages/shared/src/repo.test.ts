@@ -18,6 +18,12 @@ describe("normalizeRepoUrl", () => {
       expect(normalizeRepoUrl(url), url).toBe("github.com/acme/app");
     }
     expect(normalizeRepoUrl("me@home")).toBe("me@home"); // a folder's name
+    // As our own git hooks send it, who take the https:// off themselves.
+    for (const bare of ["bob@github.com/acme/app", "alice:ghp_secret@github.com/acme/app"]) {
+      expect(normalizeRepoUrl(bare), bare).toBe("github.com/acme/app");
+    }
+    expect(normalizeRepoUrl("git@github.com:123/app.git")).toBe("github.com/123/app"); // no port
+    expect(normalizeRepoUrl("me@host:acme/app")).toBe("me@host:acme/app"); // ssh's own way
   });
 
   it("collapses every spelling of one remote to a single id", () => {

@@ -245,15 +245,21 @@ describe("a task that a worker is asking a person about", () => {
     status: "ok",
   } as const;
 
-  it("is no sign that this window doesn't hear", async () => {
+  it("is no sign that this window doesn't hear", { timeout: 60_000 }, async () => {
     let ahead = 0;
     const now = () => Date.now() + ahead;
+    const beats = vi.spyOn(service, "heartbeatWorker");
     const window = await open({ timing: { heartbeatMs: 30 }, now });
     const offered = (count: number) =>
       vi.waitFor(() => expect(window.notes).toHaveLength(count), 5_000);
     const sixMinutesOn = async () => {
       ahead += 6 * 60_000;
-      await new Promise((resolve) => setTimeout(resolve, 400)); // a few heartbeats
+      // Three more, the last of them answered, however long that takes on a busy computer.
+      const enough = beats.mock.calls.length + 4;
+      await vi.waitFor(
+        () => expect(beats.mock.calls.length).toBeGreaterThanOrEqual(enough),
+        20_000,
+      );
       return window.logs.some((line) => line.includes("may not be hearing"));
     };
     const parked = fromAlice({ kind: "task", body: "one" });
@@ -264,5 +270,6 @@ describe("a task that a worker is asking a person about", () => {
     fromAlice({ kind: "task", body: "two" });
     await offered(2);
     expect(await sixMinutesOn()).toBe(true); // nobody touched this one
+    beats.mockRestore();
   });
 });

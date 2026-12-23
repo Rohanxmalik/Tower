@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, rmSync } from "node:fs";
-import { join, relative } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import { makeIgnoredFolder, wasWindowOpened } from "./open-windows.js";
 import { checkoutRoot } from "./programs.js";
 import type { Exec } from "./worker-exec.js";
@@ -43,6 +43,61 @@ export async function isDirty(exec: Exec, cwd: string): Promise<boolean> {
   return status.code !== 0 || status.out.trim() !== "";
 }
 
+const DEVICE = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;
+
+/**
+ * Remove the files an agent makes by writing `2>nul` in Git Bash. To Windows that is the name
+ * of a device, so git can't read such a file, and then adds and stashes nothing at all.
+ */
+export async function dropDeviceFiles(exec: Exec, cwd: string): Promise<void> {
+  if (process.platform !== "win32") return;
+  const args = ["ls-files", "--others", "--exclude-standard", "--full-name", "-z", ":/"];
+  const top = (await exec("git", ["rev-parse", "--show-toplevel"], { cwd })).out.trim();
+  for (const name of (await exec("git", args, { cwd })).out.split("\0")) {
+    // By its long form, or Windows would delete from the device.
+    if (DEVICE.test(basename(name))) rmSync(`\\\\?\\${resolve(top, name)}`, { force: true });
+  }
+}
+
+export interface InnerRepository {
+  path: string;
+  /** .gitmodules says where to get it. */
+  known: boolean;
+  /** What is in it exists nowhere but in this folder. */
+  onlyHere: boolean;
+}
+
+/**
+ * Repositories that stand inside this one, and weren't there at the start or are at another
+ * commit now. Git records which commit they are at, and nothing of what is in them.
+ */
+export async function innerRepositories(
+  exec: Exec,
+  cwd: string,
+  start: string,
+): Promise<InnerRepository[]> {
+  const git = (...args: string[]) => exec("git", args, { cwd });
+  const raw = await git("diff", "--cached", "--raw", "--no-abbrev", start);
+  const paths = raw.out
+    .split(/\r?\n/)
+    .map((line) => /^:\d{6} 160000 \S+ \S+ \S+\t(.*)$/.exec(line)?.[1])
+    .filter((path): path is string => path !== undefined);
+  if (paths.length === 0) return [];
+
+  const top = (await git("rev-parse", "--show-toplevel")).out.trim();
+  const file = join(top, ".gitmodules");
+  const modules = await git("config", "--file", file, "--get-regexp", "\\.path$");
+  const listed = modules.out.split(/\r?\n/).map((line) => line.slice(line.indexOf(" ") + 1));
+  return Promise.all(
+    paths.map(async (path) => {
+      const inside = join(top, path);
+      const pushed = await exec("git", ["branch", "-r", "--contains", "HEAD"], { cwd: inside });
+      const onlyHere = pushed.out.trim() === "" || (await isDirty(exec, inside));
+      return { path, known: listed.includes(path), onlyHere };
+    }),
+  );
+}
+
 /** Put changes where they are in nobody's way and can be had back. */
 export async function putAside(
   exec: Exec,
@@ -50,9 +105,13 @@ export async function putAside(
   label: string,
 ): Promise<{ clean: boolean; where?: string }> {
   if (!(await isDirty(exec, cwd))) return { clean: true };
+  await dropDeviceFiles(exec, cwd);
+  if (!(await isDirty(exec, cwd))) return { clean: true }; // that was all
   const args = ["stash", "push", "--include-untracked", "-m", label];
   if ((await exec("git", args, { cwd })).code !== 0) return { clean: false };
-  return { clean: true, where: `What it had changed is in git stash, as "${label}".` };
+  const where = `What it had changed is in git stash, as "${label}".`;
+  // Git doesn't stash a repository inside this one.
+  return { clean: !(await isDirty(exec, cwd)), where };
 }
 
 /** A retried task must not collide with the branch its earlier run left behind. */
@@ -109,12 +168,12 @@ async function watchBranches(exec: Exec, cwd: string, branch: string, start: str
     const from = exists ? branch : start;
     const moved = (await git("rev-list", "--count", `${from}..HEAD`)).out.trim();
     const follows = (await git("merge-base", "--is-ancestor", from, "HEAD")).code === 0;
-    // Its own branch, or none: the task's can simply be moved here. One that was there before
-    // is somebody's, but if nothing was committed to it, what was changed can come along.
-    if (follows && (!before.has(at) || moved === "0")) {
-      await (exists && moved === "0" ? git("checkout", branch) : git("checkout", "-B", branch));
-      if ((await branchAt(exec, cwd)) === branch) return undefined;
-    }
+    // Nothing was committed here: go back to the task's branch, and what was changed comes
+    // along. Or it is its own branch, or none, and then the task's can be moved here. One that
+    // was there before is somebody's, and what was committed to that stays there.
+    if (moved === "0" && exists) await git("checkout", branch);
+    else if (follows && (moved === "0" || !before.has(at))) await git("checkout", "-B", branch);
+    if ((await branchAt(exec, cwd)) === branch) return undefined;
     return (
       `the agent finished on ${at === "HEAD" ? "no branch" : `branch ${at}`} instead of ${branch}` +
       `${moved === "0" ? "" : `, and made ${count(Number(moved))} there`}. Nothing was added to ` +
@@ -155,7 +214,14 @@ export async function openHere(
   const leftHere = async (): Promise<string> =>
     `This checkout was left as it is, on branch ${await branchAt(exec, cwd)}, because a window ` +
     `was opened in it meanwhile. The way back: git checkout ${orig}`;
-  const back = async (): Promise<void> => void (await git("checkout", orig));
+  /** Returns what keeps it from going back. */
+  const back = async (): Promise<string | undefined> => {
+    const went = await git("checkout", orig);
+    const at = await branchAt(exec, cwd);
+    // As above: a failing hook doesn't mean that it hasn't switched.
+    if (went.code === 0 || at === orig) return undefined;
+    return `This checkout is still on ${at}, because git won't go back to ${orig}: ${tail(went.out)}`;
+  };
   return {
     cwd,
     branch,
@@ -169,23 +235,23 @@ export async function openHere(
       const made = await commits();
       if (!clean) {
         const on = await branchAt(exec, cwd);
-        return sentences(made, `What it had changed is still in this checkout, on branch ${on}.`);
+        const still = `What it had changed is still in this checkout, on branch ${on}.`;
+        return sentences(made, where, still);
       }
-      await back();
-      return sentences(made, where);
+      return sentences(made, where, await back());
     },
     async close() {
       if (isShared()) return leftHere();
-      await back();
-      return undefined;
+      // A commit hook may have changed files once more, and then git wouldn't go back.
+      const { where } = await putAside(exec, cwd, `${label} (left over)`);
+      return sentences(where, await back());
     },
     async abandon() {
       if (isShared()) return leftHere();
       await gather();
       const made = await commits();
       if (!(await isDirty(exec, cwd))) {
-        await back();
-        return sentences(made, `This checkout is back on ${orig}.`)!;
+        return sentences(made, (await back()) ?? `This checkout is back on ${orig}.`)!;
       }
       return sentences(
         made,
@@ -249,7 +315,16 @@ export async function openApart(
     }
     return false;
   };
+  /** Take the copy away, unless there is something in it that is nowhere else. */
   const tidy = async (): Promise<string | undefined> => {
+    if (existsSync(path)) {
+      const inner = (await innerRepositories(exec, path, start)).filter((repo) => repo.onlyHere);
+      if (inner.length > 0) {
+        const names = inner.map((repo) => repo.path).join(", ");
+        return `Its working copy is kept, because of the repository in it (${names}): ${path}`;
+      }
+      if (await isDirty(exec, path)) return `Its working copy still holds changes: ${path}`;
+    }
     if (!(await remove())) return `Its working copy could not be removed: ${path}`;
     // A branch with nothing on it is of no use to anybody.
     const end = (await git("rev-parse", branch)).out.trim();
@@ -261,7 +336,7 @@ export async function openApart(
   const added = await git("worktree", "add", "--force", "-b", branch, path, start);
   // As above, a failing hook says nothing about the copy.
   if (added.code !== 0 && !(existsSync(path) && (await branchAt(exec, path)) === branch)) {
-    await tidy();
+    await remove(); // nobody has worked in it yet
     return { problem: `could not make a separate working copy — ${tail(added.out)}` };
   }
   await git("config", startNote(branch), start);
@@ -281,12 +356,12 @@ export async function openApart(
       await gather();
       const { clean, where } = await putAside(exec, path, label);
       const made = await commits();
-      if (!clean) return sentences(made, `What it had changed is in ${path}`);
-      return sentences(made, (await tidy()) ?? where);
+      if (!clean) return sentences(made, where, `What it had changed is in ${path}`);
+      return sentences(made, where, await tidy());
     },
     async close() {
-      await tidy();
-      return undefined;
+      const { where } = await putAside(exec, path, `${label} (left over)`);
+      return sentences(where, await tidy());
     },
     async abandon() {
       await gather();

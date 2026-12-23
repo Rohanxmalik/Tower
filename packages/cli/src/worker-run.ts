@@ -7,6 +7,8 @@ import { ToolRefused } from "./remote.js";
 import type { TaskApi } from "./worker-api.js";
 import { defaultExec, runnerCommand, runnerEnv, type Exec } from "./worker-exec.js";
 import {
+  dropDeviceFiles,
+  innerRepositories,
   isDirty,
   openApart,
   openHere,
@@ -92,7 +94,14 @@ interface Published {
 async function commitAll(deps: RunDeps, place: Place, title: string): Promise<void> {
   const exec = deps.opts.exec ?? defaultExec;
   const { cwd } = place;
-  await exec("git", ["add", "-A"], { cwd });
+  const add = () => exec("git", ["add", "-A"], { cwd });
+  let added = await add();
+  if (added.code !== 0) {
+    await dropDeviceFiles(exec, cwd);
+    added = await add();
+  }
+  // Then nothing is added at all, which isn't the same as nothing to add.
+  if (added.code !== 0) throw new Error(`could not add what it changed — ${tail(added.out)}`);
   if ((await exec("git", ["diff", "--cached", "--quiet"], { cwd })).code === 0) return;
   const limits = { cwd, timeoutMs: COMMIT_MS, signal: deps.stop };
   const commit = await exec("git", ["commit", "-m", title], limits);
@@ -138,6 +147,19 @@ async function publish(
 
   await commitAll(deps, place, title);
   if (stop.aborted) return { notes: [], filesChanged: 0, unpublished: true };
+  const inner = await innerRepositories(exec, cwd, place.start);
+  const names = (some: typeof inner): string => some.map((repo) => repo.path).join(", ");
+  const unknown = inner.filter((repo) => !repo.known);
+  if (unknown.length > 0) {
+    throw new Error(
+      `it made a repository of its own in ${names(unknown)}, and git can't hand over what is ` +
+        `in there`,
+    );
+  }
+  const unpushed = inner.filter((repo) => repo.onlyHere);
+  const missing = unpushed.length
+    ? [`what it did in ${names(unpushed)} was not pushed, and is only on the worker's computer`]
+    : [];
   // Not what was just committed: the agent may have done that itself, whatever it was told.
   const commitSha = (await git("rev-parse", "HEAD")).out.trim();
   const start = await ownStart(exec, place);
@@ -146,7 +168,7 @@ async function publish(
   }
   const numstat = await git("diff", "--numstat", start, "HEAD");
   const filesChanged = numstat.out.split("\n").filter((l) => l.trim() !== "").length;
-  const done = { notes: [] as string[], commitSha, filesChanged };
+  const done = { notes: missing, commitSha, filesChanged };
   if (!(opts.push ?? true) || !isOurs) return done;
 
   const limits = { cwd, timeoutMs: PUSH_MS, signal: stop, terminal: true };
@@ -154,7 +176,7 @@ async function publish(
   if (push.code !== 0) {
     if (stop.aborted) return { ...done, unpublished: true };
     const why = push.timedOut ? "it took more than 10 minutes" : tail(push.out).slice(0, 200);
-    return { ...done, notes: [`push failed: ${why}`] };
+    return { ...done, notes: [...missing, `push failed: ${why}`] };
   }
   if (!(opts.pr ?? true) || stop.aborted) return done;
   const body = `Delegated via Tower by ${task.fromAgentId}. Task ${task.id}.`;

@@ -1,8 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { markOpen } from "./open-windows.js";
 import { defaultExec, type Exec } from "./worker.js";
 import { git } from "./worker.test-helpers.js";
@@ -158,6 +158,131 @@ describe("an agent that didn't stay on its branch", LONG, () => {
     expect(byId(id).commitSha).toBeUndefined();
     expect(pushes).toEqual([]);
     for (const folder of [bare, other]) rmSync(folder, { recursive: true, force: true });
+  });
+});
+
+describe("what git won't take", LONG, () => {
+  const copies = () =>
+    readdirSync(join(dir, ".tower", "worktrees")).filter((name) => name !== ".gitignore");
+  /** Work in a copy, which is deleted when all is well. */
+  const apart = (during: (cwd: string) => unknown, opts = {}) => {
+    const close = markOpen(dir);
+    onTestFinished(close);
+    return work({ exec: agent(during), ...opts });
+  };
+
+  it("fails the task, and the work stays where it is", async () => {
+    const { said } = apart((cwd) => {
+      const path = git(cwd, ["rev-parse", "--git-path", "index.lock"]);
+      writeFileSync(isAbsolute(path) ? path : join(cwd, path), "");
+    });
+    await online();
+    const id = task("fix login");
+    await reaches(id, "failed");
+    expect(byId(id).result).toMatch(/could not add what it changed.*index\.lock/s);
+    const [copy] = copies();
+    expect(readFileSync(join(dir, ".tower", "worktrees", copy!, "out.txt"), "utf8")).toBe("done");
+    await vi.waitFor(() => expect(said()).toContain(copy), 5_000);
+  });
+
+  it.skipIf(process.platform !== "win32")(
+    "a file called nul, which Git Bash makes of 2>nul, doesn't count",
+    async () => {
+      const litter = (cwd: string) => {
+        mkdirSync(join(cwd, "sub"));
+        for (const name of ["nul", join("sub", "NUL")]) {
+          writeFileSync(`\\\\?\\${join(cwd, name)}`, "x");
+        }
+      };
+      apart(litter);
+      await online();
+      const id = task("fix login");
+      await reaches(id, "done");
+      expect(filesOn(branchOf(id))).toContain("out.txt");
+      expect(byId(id).filesChanged).toBe(1);
+      await vi.waitFor(() => expect(copies()).toEqual([]), 5_000);
+    },
+  );
+
+  it.each([
+    ["without a commit", false],
+    ["with one", true],
+  ])("a repository the agent made inside this one, %s, isn't thrown away", async (_, commits) => {
+    const nest = (cwd: string) => {
+      const inner = join(cwd, "app");
+      mkdirSync(inner);
+      git(inner, ["init", "-q"]);
+      git(inner, ["config", "user.email", "a@test.local"]);
+      git(inner, ["config", "user.name", "a"]);
+      writeFileSync(join(inner, "page.txt"), "precious");
+      if (!commits) return;
+      git(inner, ["add", "-A"]);
+      git(inner, ["commit", "-qm", "scaffold"]);
+    };
+    apart(nest);
+    await online();
+    const id = task("make an app");
+    await reaches(id, "failed");
+    if (commits) expect(byId(id).result).toMatch(/repository of its own.*app/s);
+    const [copy] = copies();
+    expect(readFileSync(join(dir, ".tower", "worktrees", copy!, "app", "page.txt"), "utf8")).toBe(
+      "precious",
+    );
+  });
+
+  it.each([
+    ["is handed over like any change", false],
+    ["with commits nobody else has is kept, and the sender is told", true],
+  ])("a submodule that the agent added %s", async (_, commits) => {
+    const bare = remote();
+    git(dir, ["remote", "remove", "origin"]);
+    const add = (cwd: string) => {
+      const from = bare.replace(/\\/g, "/");
+      git(cwd, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", from, "lib"]);
+      const lib = join(cwd, "lib");
+      git(lib, ["config", "user.email", "a@test.local"]);
+      git(lib, ["config", "user.name", "a"]);
+      if (commits) commit(lib, "local.txt");
+    };
+    apart(add);
+    await online();
+    const id = task("use the library");
+    await reaches(id, "done");
+    expect(filesOn(branchOf(id))).toEqual(expect.arrayContaining([".gitmodules", "lib"]));
+    if (commits) {
+      expect(byId(id).result).toMatch(/what it did in lib was not pushed/);
+      expect(existsSync(join(dir, ".tower", "worktrees", copies()[0]!, "lib", "local.txt"))).toBe(
+        true,
+      );
+    } else {
+      expect(byId(id).result).not.toContain("not pushed");
+      await vi.waitFor(() => expect(copies()).toEqual([]), 5_000);
+    }
+    rmSync(bare, { recursive: true, force: true });
+  });
+
+  it("changes that a commit hook leaves behind don't keep the checkout on the task's branch", async () => {
+    writeFileSync(
+      join(dir, ".git", "hooks", "post-commit"),
+      "#!/bin/sh\necho '// formatted' >> script.cjs\n",
+      { mode: 0o755 },
+    );
+    const { said } = work();
+    await online();
+    await reaches(task("one"), "done");
+    await vi.waitFor(() => expect(branch()).toBe("main"), 5_000);
+    await vi.waitFor(() => expect(said()).toContain("git stash"), 5_000);
+    await reaches(task("two"), "done"); // and the next one isn't kept waiting
+  });
+
+  it("work committed to the task's branch counts, wherever the agent went afterwards", async () => {
+    const back = (cwd: string) => (commit(cwd, "mine.txt"), git(cwd, ["checkout", "-q", "main"]));
+    work({ exec: agent(back) });
+    await online();
+    const id = task("fix login");
+    await reaches(id, "done");
+    expect(filesOn(branchOf(id))).toEqual(expect.arrayContaining(["mine.txt", "out.txt"]));
+    expect(filesOn("main")).not.toContain("mine.txt");
   });
 });
 

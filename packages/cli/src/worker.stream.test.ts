@@ -220,42 +220,50 @@ describe("stopping the worker", { timeout: 60_000 }, () => {
     expect([runs, left(), worker.raised]).toEqual([0, [], ["SIGINT"]]);
   });
 
-  it("Ctrl+C at every step of a run leaves no agent, no lease and nothing lost", async () => {
-    // A run is a row of programs. Press it at the first, then at the second, and so on.
-    for (let step = 0, over = false; !over; step++) {
-      let count = 0;
-      let running = 0;
-      const id = task(`try ${step}`, {}, true);
-      const worker = work({
-        exec: async (cmd, args, o) => {
-          running++;
-          const program = defaultExec(cmd, args, o);
-          if (count++ === step) worker.stop();
-          return program.finally(() => running--);
-        },
-      });
-      await Promise.race([worker.done, reaches(id, "done").catch(() => {})]);
-      over = count <= step; // it was done before the button was pressed
-      worker.stop();
-      await worker.done;
-      expect(running, `step ${step}`).toBe(0);
-      expect(left(), `step ${step}`).toEqual([]);
-      expect(["open", "done"], `step ${step}`).toContain(statusOf(id));
-      expect(existsSync(join(dir, ".git", "index.lock"))).toBe(false);
-      if (statusOf(id) === "done") {
-        expect(git(dir, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
-      } else {
-        // Out of the way of the next try, as a person would do it.
-        service.requestApproval({ taskId: id, agentId: "bob/cmd" });
-        service.resolveApproval({ taskId: id, approved: false });
-        const unfinished = git(dir, ["status", "--porcelain"]);
-        if (unfinished) expect(worker.said()).toMatch(/unfinished changes are in/);
-        git(dir, ["stash", "-u", "-q"]);
-        git(dir, ["checkout", "-q", "main"]);
+  // A run is a row of programs. Press it at the first, then at the second, and so on; in two
+  // halves, as there are many.
+  const halves = [
+    ["even", 0],
+    ["odd", 1],
+  ] as const;
+  it.each(halves)(
+    "Ctrl+C at every %s step leaves no agent, no lease, no loss",
+    async (_, first) => {
+      for (let step = first, over = false; !over; step += 2) {
+        let count = 0;
+        let running = 0;
+        const id = task(`try ${step}`, {}, true);
+        const worker = work({
+          exec: async (cmd, args, o) => {
+            running++;
+            const program = defaultExec(cmd, args, o);
+            if (count++ === step) worker.stop();
+            return program.finally(() => running--);
+          },
+        });
+        await Promise.race([worker.done, reaches(id, "done").catch(() => {})]);
+        over = count <= step; // it was done before the button was pressed
+        worker.stop();
+        await worker.done;
+        expect(running, `step ${step}`).toBe(0);
+        expect(left(), `step ${step}`).toEqual([]);
+        expect(["open", "done"], `step ${step}`).toContain(statusOf(id));
+        expect(existsSync(join(dir, ".git", "index.lock"))).toBe(false);
+        if (statusOf(id) === "done") {
+          expect(git(dir, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
+        } else {
+          // Out of the way of the next try, as a person would do it.
+          service.requestApproval({ taskId: id, agentId: "bob/cmd" });
+          service.resolveApproval({ taskId: id, approved: false });
+          const unfinished = git(dir, ["status", "--porcelain"]);
+          if (unfinished) expect(worker.said()).toMatch(/unfinished changes are in/);
+          git(dir, ["stash", "-u", "-q"]);
+          git(dir, ["checkout", "-q", "main"]);
+        }
+        if (step > 40) throw new Error("this run never ends");
       }
-      if (step > 30) throw new Error("this run never ends");
-    }
-  });
+    },
+  );
 
   it("stops the agent itself, and everything it started", async () => {
     const beat = join(dir, ".tower", "beat");

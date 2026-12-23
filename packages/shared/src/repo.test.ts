@@ -19,7 +19,8 @@ describe("normalizeRepoUrl", () => {
     }
     expect(normalizeRepoUrl("me@home")).toBe("me@home"); // a folder's name
     // As our own git hooks send it, who take the https:// off themselves.
-    for (const bare of ["bob@github.com/acme/app", "alice:ghp_secret@github.com/acme/app"]) {
+    const taken = ["bob@github.com", "alice:ghp_secret@github.com", "git@github.com"];
+    for (const bare of taken.map((host) => `${host}/acme/app`)) {
       expect(normalizeRepoUrl(bare), bare).toBe("github.com/acme/app");
     }
     expect(normalizeRepoUrl("git@github.com:123/app.git")).toBe("github.com/123/app"); // no port

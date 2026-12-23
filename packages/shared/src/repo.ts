@@ -29,7 +29,7 @@
 export const withoutLogin = (url: string): string =>
   url
     .replace(/^((?:https?|ssh|git):\/\/)[^/]*@/i, "$1")
-    .replace(/^(?!git@)[^/\s]*@(?=[^/:@\s]+(?::\d+)?\/)/i, "");
+    .replace(/^(?!git@[^/:]+:)[^/\s]*@(?=[^/:@\s]+(?::\d+)?\/)/i, "");
 
 /**
  * Normalize a git remote URL to a stable `host/owner/repo` id.

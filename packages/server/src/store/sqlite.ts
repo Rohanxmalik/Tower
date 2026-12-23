@@ -847,14 +847,15 @@ export class TowerStore {
     const rows = (filter.repo
       ? this.db
           .prepare(
-            `SELECT * FROM decisions WHERE repoKey IN (?, ?) OR repoKey IS NULL
+            // Whoever wrote it may not have known the id, or have said `acme/app` or `app`.
+            `SELECT * FROM decisions WHERE repoKey IN (@key, @name) OR repoKey IS NULL
+               OR '/' || repoKey = substr(@name, -length(repoKey) - 1)
              ORDER BY createdAt DESC`,
           )
-          .all(
-            resolveRepoKey(filter.repoId, filter.repo, filter.projectId),
-            // Whoever wrote it may not have known the id. A project is only what it is called.
-            resolveRepoKey(undefined, filter.repo, filter.projectId),
-          )
+          .all({
+            "@key": resolveRepoKey(filter.repoId, filter.repo, filter.projectId),
+            "@name": normalizeRepoUrl(filter.repo),
+          })
       : this.db
           .prepare(`SELECT * FROM decisions ORDER BY createdAt DESC`)
           .all()) as unknown as DecisionRow[];

@@ -30,6 +30,19 @@ describe("team rules", () => {
     ]);
   });
 
+  it("reach their repository whatever part of its name they were filed under", () => {
+    for (const name of ["acme/app", "app"]) service.store.sessions.join({ repo: name }, "alice");
+    rule("by owner and name", "alice/claude", { repo: "acme/app" });
+    rule("by name", "alice/claude", { repo: "App" });
+    rule("in full", "alice/claude", { repo: "https://github.com/acme/app.git" });
+    const all = ["by name", "by owner and name", "in full"];
+    expect(rulesFor({ repo })).toEqual(all);
+    expect(rulesFor({ repo, repoId })).toEqual(all);
+    expect(rulesFor({ repo, projectId: "nimbus" })).toEqual(all);
+    expect(rulesFor({ repo: "github.com/acme/myapp" })).toEqual([]);
+    expect(rulesFor({ repo: site })).toEqual([]);
+  });
+
   it("a person's from the board are for everyone", () => {
     service.logDecision(
       { title: "be kind", body: "", author: "board", tags: ["rule"], relatedFiles: [] },

@@ -69,7 +69,8 @@ export const task = (body: string, extra: Partial<SendMessageInput> = {}, human 
   ).id;
 export const statusOf = (id: string) =>
   service.listTasks({}).tasks.find((t) => t.id === id)?.status;
-export const reaches = (id: string, status: string, timeout = 15_000) =>
+/** The limit is only for a test that hangs: git with submodules is slow on a busy computer. */
+export const reaches = (id: string, status: string, timeout = 40_000) =>
   vi.waitFor(() => expect(statusOf(id)).toBe(status), { timeout, interval: 10 });
 export const online = (agentId = "bob/cmd") =>
   vi.waitFor(

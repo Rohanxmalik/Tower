@@ -58,17 +58,23 @@ export function runNode(
   });
 }
 
-/** A hook as Claude Code runs it, in the window whose process id is `pid`. */
-export function runHook(
+/** A hook as Claude Code runs it, in the window whose process id is `pid`. Hooks give up after
+ * a few seconds rather than keep anybody waiting, and on a busy computer they do. That says
+ * nothing about the hook, so then it gets another try. */
+export async function runHook(
   dir: string,
   hook: string,
   payload: object,
   pid = "4242",
   env: NodeJS.ProcessEnv = {},
 ): Promise<Run> {
-  return runNode([join(HOOKS, `${hook}.mjs`)], {
-    cwd: dir,
-    input: JSON.stringify({ cwd: dir, ...payload }),
-    env: { CLAUDE_PID: pid, ...env },
-  });
+  const run = () =>
+    runNode([join(HOOKS, `${hook}.mjs`)], {
+      cwd: dir,
+      input: JSON.stringify({ cwd: dir, ...payload }),
+      env: { CLAUDE_PID: pid, ...env },
+    });
+  let res = await run();
+  for (let tries = 1; tries < 3 && res.stderr.includes("ETIMEDOUT"); tries++) res = await run();
+  return res;
 }

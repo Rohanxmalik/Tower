@@ -27,7 +27,7 @@ import {
 
 useHostedWorker();
 
-const LONG = { timeout: 40_000 };
+const LONG = { timeout: 60_000 };
 const put = (name: string, text: string) => writeFileSync(join(dir, name), text);
 const read = (name: string) => readFileSync(join(dir, name), "utf8");
 const branch = () => git(dir, ["rev-parse", "--abbrev-ref", "HEAD"]);

@@ -6,7 +6,7 @@ import { checkoutRoot } from "./programs.js";
 import { ToolRefused } from "./remote.js";
 import type { TaskApi } from "./worker-api.js";
 import { defaultExec, runnerCommand, runnerEnv, type Exec } from "./worker-exec.js";
-import { isPlain, some } from "./worker-inspect.js";
+import { some, whyNotHere } from "./worker-inspect.js";
 import {
   addAll,
   innerRepositories,
@@ -19,8 +19,6 @@ import {
   type Place,
 } from "./worker-place.js";
 import type { WorkerOptions } from "./worker.js";
-
-export const DIRTY = "working tree dirty";
 
 export interface RunDeps {
   cwd: string;
@@ -319,13 +317,16 @@ async function run(deps: RunDeps, task: DelegatedTask, report: Report): Promise<
   const { cwd, opts, api, stop } = deps;
   const exec = opts.exec ?? defaultExec;
 
-  // Checked before accepting too; this catches an edit made in between.
-  if (!deps.apart && (await isDirty(exec, cwd))) {
-    return report.failed(`${DIRTY} — refusing to run (commit or stash first)`);
-  }
+  const why = deps.apart
+    ? undefined
+    : (await isDirty(exec, cwd))
+      ? "it has changes that are not committed"
+      : await whyNotHere(exec, cwd);
   if (stop.aborted) return report.stopped("It hadn't started yet.");
   const base = `${opts.branchPrefix ?? "tower/task-"}${task.id.slice(0, 8)}`;
-  const open = deps.apart || !(await isPlain(exec, cwd)) ? openApart : openHere;
+  if (why)
+    deps.out(`task ${task.id.slice(0, 8)}: in a separate copy, not in this checkout: ${why}`);
+  const open = deps.apart || why ? openApart : openHere;
   const place: Opened = await open(exec, cwd, base, titleOf(task));
   if ("problem" in place) return report.failed(place.problem);
 

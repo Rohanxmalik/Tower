@@ -82,13 +82,12 @@ describe("a window opened while a task runs in the same checkout", LONG, () => {
     expect(read("private.txt")).toBe("my notes\n");
   });
 
-  it("an edit made while it waits for a yes leaves the task open", async () => {
+  it("an edit made while it waits for a yes stays as it is", async () => {
     const ask = async () => (put("script.cjs", "// mine\n"), "y");
-    const { said } = work({ auto: false, ask });
+    work({ auto: false, ask });
     await online();
-    const id = task("fix login");
-    await vi.waitFor(() => expect(said()).toContain("leaving task"), 10_000);
-    expect(statusOf(id)).toBe("open");
+    await reaches(task("fix login"), "done");
+    expect(read("script.cjs")).toBe("// mine\n");
     expect(branch()).toBe("main");
   });
 

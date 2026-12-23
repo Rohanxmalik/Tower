@@ -204,7 +204,9 @@ export async function putAside(
   const stashed = (await newestStash(exec, cwd)) !== before;
   return {
     clean: !(await isDirty(exec, cwd, theirs)),
-    ...(stashed ? { where: `What it had changed is in git stash, as "${label}".` } : {}),
+    ...(stashed
+      ? { where: `What it had changed is in git stash on the worker's computer, as "${label}".` }
+      : {}),
   };
 }
 
@@ -309,7 +311,7 @@ async function watchBranches(exec: Exec, cwd: string, branch: string, start: str
 const sentences = (...parts: (string | undefined)[]): string | undefined =>
   parts.filter(Boolean).join(" ") || undefined;
 
-/** A new branch in the checkout, which has to be clean and plain: see `isPlain`. */
+/** A new branch in the checkout, which has to be clean and plain: see `whyNotHere`. */
 export async function openHere(
   exec: Exec,
   cwd: string,
@@ -325,7 +327,7 @@ export async function openHere(
   const orig = head === "HEAD" ? start : head;
   const branch = await freeBranch(exec, cwd, base);
   // Before switching: in a clean checkout, what git doesn't have now is what it ignores.
-  const { theirs, trouble, leftOut } = await watch(exec, cwd, start, false);
+  const { theirs, trouble, mine, leftOut } = await watch(exec, cwd, start, false);
   const checkout = await git("checkout", "-b", branch, start);
   // A post-checkout hook that fails, like the one of Git LFS where that isn't installed,
   // makes git say it failed, when it has switched.
@@ -349,6 +351,16 @@ export async function openHere(
       return moved ? `The agent moved your branch ${orig}. Look at it before you push.` : undefined;
     }
     return `This checkout is still on ${at}, because git won't go back to ${orig}: ${tail(went.out)}`;
+  };
+  const ignored = async (): Promise<ReadonlySet<string>> => new Set([...theirs, ...(await mine())]);
+  /** What git shows here once the agent's changes are gone. */
+  const strays = async (): Promise<string | undefined> => {
+    const shown = await exposed(exec, cwd, await mine());
+    if (shown.length === 0) return undefined;
+    return (
+      `Files it made are still here: ${some(shown)}. The rule by which git ignores them is with ` +
+      `its other changes, so here they show up as new.`
+    );
   };
   const inTrouble = async (): Promise<string | undefined> => {
     const what = await trouble();
@@ -375,25 +387,26 @@ export async function openHere(
       const off = await keepOff();
       if (off) return off;
       await gather();
-      const { clean, where } = await putAside(exec, cwd, label, theirs);
+      const { clean, where } = await putAside(exec, cwd, label, await ignored());
       const made = await commits();
       if (!clean) {
         const on = await branchAt(exec, cwd);
         const still = `What it had changed is still in this checkout, on branch ${on}.`;
         return sentences(made, where, still);
       }
-      return sentences(made, where, await back());
+      return sentences(made, where, await back(), await strays());
     },
     async close() {
-      return (await keepOff()) ?? back();
+      return (await keepOff()) ?? sentences(await back(), await strays());
     },
     async abandon() {
       const off = await keepOff();
       if (off) return off;
       await gather();
       const made = await commits();
-      if (!(await isDirty(exec, cwd, theirs))) {
-        return sentences(made, (await back()) ?? `This checkout is back on ${orig}.`)!;
+      if (!(await isDirty(exec, cwd, await ignored()))) {
+        const went = (await back()) ?? `This checkout is back on ${orig}.`;
+        return sentences(made, went, await strays())!;
       }
       const shown = await exposed(exec, cwd, theirs);
       return sentences(
@@ -463,7 +476,7 @@ export async function openApart(
   };
   /** A copy that is kept should not fill the disk with what can be made again. */
   const dropCaches = async (): Promise<void> => {
-    for (const name of await ignoredIn(exec, path)) {
+    for (const name of await mine()) {
       if (!isCache(name)) continue;
       try {
         rmSync(join(path, name), { recursive: true, force: true });
@@ -483,7 +496,7 @@ export async function openApart(
       const { unknown, onlyHere } = await innerRepositories(exec, path, start, true);
       const files = (await leftOut()).filter(isWorthKeeping);
       const kept = [...new Set([...unknown, ...onlyHere, ...files])];
-      const isUnsaved = await isDirty(exec, path);
+      const isUnsaved = await isDirty(exec, path, await mine());
       if (kept.length > 0 || isUnsaved) {
         await dropCaches();
         // Or nobody could check out its branch, or delete it, as long as the copy is there.
@@ -510,7 +523,7 @@ export async function openApart(
   }
   await git("config", startNote(branch), start);
   const { commits, gather, elsewhere } = await watchBranches(exec, path, branch, start);
-  const { theirs, trouble, leftOut } = await watch(exec, path, start, true);
+  const { theirs, trouble, mine, leftOut } = await watch(exec, path, start, true);
   /** Why everything has to stay as it is, if so. What it committed is in the person's
    * repository, whatever became of the copy. */
   const keepOff = async (): Promise<string | undefined> => {
@@ -522,6 +535,14 @@ export async function openApart(
   };
   const inside = join(path, relative(root, cwd));
   const missing = existsSync(join(root, "node_modules")) && !existsSync(join(path, "node_modules"));
+  const notes = [
+    ...((await isDirty(exec, root))
+      ? ["worked from the last commit, without changes in the checkout that are not committed"]
+      : []),
+    ...(missing
+      ? ["worked in a separate copy without node_modules, so tests may not run there"]
+      : []),
+  ];
   return {
     cwd: existsSync(inside) ? inside : path, // a folder that was never committed isn't there
     branch,
@@ -531,9 +552,7 @@ export async function openApart(
     leftOut,
     elsewhere,
     isShared: () => false,
-    ...(missing
-      ? { note: "worked in a separate copy without node_modules, so tests may not run there" }
-      : {}),
+    ...(notes.length > 0 ? { note: notes.join(", and ") } : {}),
     async gather() {
       return (await keepOff()) ?? gather();
     },
@@ -541,7 +560,7 @@ export async function openApart(
       const off = await keepOff();
       if (off) return off;
       await gather();
-      const { clean, where } = await putAside(exec, path, label);
+      const { clean, where } = await putAside(exec, path, label, await mine());
       const made = await commits();
       if (!clean) return sentences(made, where, `What it had changed is in ${path}`);
       return sentences(made, where, await tidy());

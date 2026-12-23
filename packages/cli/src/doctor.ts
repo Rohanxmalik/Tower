@@ -90,7 +90,7 @@ export async function runChecks(
         },
   );
 
-  // git present + inside a repo + clean tree (the worker refuses dirty trees).
+  // git present + inside a repo + clean tree (the worker leaves a dirty one alone).
   const inTree = await deps.exec("git", ["rev-parse", "--is-inside-work-tree"]);
   if (inTree.code !== 0) {
     results.push({
@@ -106,7 +106,9 @@ export async function runChecks(
         ? {
             name: "worktree",
             level: "warn",
-            detail: "dirty — the worker refuses tasks until it's clean (commit or stash)",
+            detail:
+              "uncommitted changes — the worker leaves them alone, and works in a separate copy " +
+              "of the last commit",
           }
         : { name: "worktree", level: "ok", detail: "clean" },
     );

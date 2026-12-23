@@ -1,11 +1,11 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { checkoutRoot } from "./programs.js";
 
 /**
  * Stopping a worker. After a file called `.tower/STOP` it takes nothing new, and stops when
  * the task it is on is done. After Ctrl+C, SIGTERM or a closed terminal the agent it runs is
- * stopped as well,
- * and Tower is told, so the task goes back to the others at once. A second Ctrl+C doesn't
+ * stopped as well, and Tower is told, so the task goes back to the others at once. A second Ctrl+C doesn't
  * wait for any of that.
  */
 
@@ -38,7 +38,7 @@ export function createStop(cwd: string, say: (line: string) => void, deps: StopD
   const reraise = deps.reraise ?? ((signal: NodeJS.Signals) => process.kill(process.pid, signal));
   const enough = new AbortController();
   const now = new AbortController();
-  const file = join(cwd, ".tower", "STOP");
+  const files = [checkoutRoot(cwd), cwd].map((folder) => join(folder, ".tower", "STOP"));
   let by: NodeJS.Signals | undefined;
   let patience: NodeJS.Timeout | undefined;
 
@@ -61,7 +61,8 @@ export function createStop(cwd: string, say: (line: string) => void, deps: StopD
     now.abort();
   };
   const look = (): void => {
-    if (enough.signal.aborted || !existsSync(file)) return;
+    const file = files.find((one) => existsSync(one));
+    if (enough.signal.aborted || !file) return;
     say(`🛑 ${file} exists — worker stopping. Delete the file to run again.`);
     clearInterval(looking);
     enough.abort();

@@ -262,9 +262,9 @@ starts delegated tasks as they come in, confirms with you (or runs unattended wi
 security model → [docs/worker.md](./docs/worker.md).
 
 **A worker needs three things** (run `npx -y tower-mcp doctor` and it checks all of them):
-a **clean git working tree** — it won't run on uncommitted changes, so it never mixes your
-work into a task's commit (with an editor window open on the folder, it works in a separate
-copy instead); `claude` or `codex` **on PATH**; and authenticated `gh` if
+a **git repository with a commit** — it never runs on top of your uncommitted changes, so it
+never mixes your work into a task's commit (with changes there, or an editor window open on the
+folder, it works in a separate copy of the last commit); `claude` or `codex` **on PATH**; and authenticated `gh` if
 you want pull requests (without it, branches still push).
 
 Trust model, plainly: an inbound task is text your agent will act on, and in Auto or Bypass

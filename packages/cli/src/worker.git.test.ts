@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { join } from "node:path";
-import { rmSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { cmdWork, defaultExec, type Exec } from "./worker.js";
 import { buildService } from "./lib.js";
 import {
@@ -52,53 +52,46 @@ describe("cmdWork (worker daemon)", () => {
     expect(lines.join("\n")).toContain("✅");
   }, 20_000); // real git + a spawned runner; slow under a loaded parallel run
 
-  it("worker leaves a task open when the tree is dirty", async () => {
+  it("works in a copy while there are uncommitted changes here, and leaves those alone", async () => {
     initRepo(dir);
     const id = seedTask(dir, "alice", "bob", "do the thing");
     writeFileSync(join(dir, "stray.txt"), "uncommitted");
     const { out, lines } = collect();
     await cmdWork(dir, { ...baseOpts, ticks: 3 }, out);
     const task = taskById(dir, id);
-    expect(task?.status).toBe("open");
-    expect(task?.assigneeAgentId).toBeUndefined();
-    // said once, not on every poll
-    expect(lines.filter((l) => l.includes("dirty"))).toHaveLength(1);
-    expect(git(dir, ["branch", "--list", "tower/task-*"])).toBe("");
+    expect(task?.status).toBe("done");
+    expect(task?.result).toMatch(/from the last commit.*not committed/s); // the sender may wonder
+    expect(git(dir, ["ls-tree", "--name-only", task!.commitSha!]).split("\n")).toEqual(
+      expect.not.arrayContaining(["stray.txt"]),
+    );
+    expect(git(dir, ["status", "--porcelain"])).toBe("?? stray.txt");
+    expect(git(dir, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
+    expect(lines.join("\n")).toMatch(/separate copy/);
   });
 
-  it("says so again if the tree is cleaned and then dirtied", async () => {
-    initRepo(dir);
-    seedTask(dir, "alice", "bob", "first");
-    seedTask(dir, "alice", "bob", "second");
-    const stray = join(dir, "stray.txt");
-    let polls = 0;
-    const exec: Exec = (cmd, args, o) => {
-      if (cmd === "git" && args[0] === "status") {
-        polls += 1;
-        // poll 1 dirty, poll 2 clean (the first task runs), then dirty again
-        if (polls === 1 || polls > 3) writeFileSync(stray, "x");
-        else rmSync(stray, { force: true });
-      }
-      return defaultExec(cmd, args, o);
-    };
-    const { out, lines } = collect();
-    await cmdWork(dir, { ...baseOpts, cmdTemplate: "node noop.cjs", ticks: 4, exec }, out);
-    expect(lines.filter((l) => l.includes("dirty"))).toHaveLength(2);
-  });
-
-  it("does not run if the tree turns dirty between accepting and running", async () => {
+  it("also when they are made between accepting and running", async () => {
     initRepo(dir);
     const id = seedTask(dir, "alice", "bob", "do the thing");
     let polls = 0;
     const exec: Exec = (cmd, args, o) => {
-      if (cmd === "git" && args[0] === "status" && ++polls === 2) {
+      if (cmd === "git" && args[0] === "status" && ++polls === 1) {
         writeFileSync(join(dir, "stray.txt"), "x");
       }
       return defaultExec(cmd, args, o);
     };
     await cmdWork(dir, { ...baseOpts, exec }, collect().out);
-    expect(taskById(dir, id)?.status).toBe("failed");
-    expect(taskById(dir, id)?.result).toContain("dirty");
+    expect(taskById(dir, id)?.status).toBe("done");
+    expect(git(dir, ["status", "--porcelain"])).toBe("?? stray.txt");
+  });
+
+  it("leaves tasks open where there is no commit to start from, and says so once", async () => {
+    git(dir, ["init", "-q"]);
+    const id = seedTask(dir, "alice", "bob", "do the thing");
+    const { out, lines } = collect();
+    await cmdWork(dir, { ...baseOpts, ticks: 3 }, out);
+    expect(taskById(dir, id)?.status).toBe("open");
+    expect(taskById(dir, id)?.assigneeAgentId).toBeUndefined();
+    expect(lines.filter((l) => l.includes("no git repository with a commit"))).toHaveLength(1);
   });
 
   it("worker fails the task if the branch can't be created, and never commits to the current branch", async () => {
@@ -156,17 +149,16 @@ describe("cmdWork (worker daemon)", () => {
 });
 
 describe("cmdWork --approve remote", () => {
-  it("leaves an approved task open while the tree is dirty", async () => {
+  it("does an approved task in a copy while there are uncommitted changes here", async () => {
     initRepo(dir);
-    const id = seedTask(dir, "alice", "bob", "approved but the tree is dirty");
+    const id = seedTask(dir, "alice", "bob", "approved");
     const svc = buildService(dir);
     svc.requestApproval({ taskId: id, agentId: "bob" });
     svc.resolveApproval({ taskId: id, approved: true });
     svc.store.close();
     writeFileSync(join(dir, "stray.txt"), "uncommitted");
-    const { out, lines } = collect();
-    await cmdWork(dir, { ...baseOpts, remoteApprove: true, ticks: 3 }, out);
-    expect(taskById(dir, id)?.status).toBe("open");
-    expect(lines.filter((l) => l.includes("dirty"))).toHaveLength(1);
+    await cmdWork(dir, { ...baseOpts, remoteApprove: true, ticks: 3 }, collect().out);
+    expect(taskById(dir, id)?.status).toBe("done");
+    expect(git(dir, ["status", "--porcelain"])).toBe("?? stray.txt");
   });
 });

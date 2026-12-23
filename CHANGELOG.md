@@ -33,6 +33,8 @@ Still 20 tools. 0.12 clients and databases keep working.
   no pushes to the default branch, no force pushes, no merging of pull requests.
 - `tower work --permission-mode auto`, `--max-concurrent <n>`, and separate working copies in
   `.tower/worktrees/` when an editor window is open on the checkout.
+- **Uncommitted changes no longer stop the worker.** It used to leave every task open until the
+  checkout was clean. Now it does them in a separate copy of the last commit, and says so.
 - **Host it anywhere:** `TOWER_DATA_DIR`, `fly.toml`, and an image that takes over a disk
   mounted as root. [Free hosts and steps](docs/team.md#host-it-online).
 - `examples/awake/e2e.mjs`: all of this with real processes, run in CI on Linux and Windows and

@@ -63,14 +63,20 @@ const hasPart = (path: string, parts: ReadonlySet<string>): boolean =>
 /** Made again by whatever made them, so of no use to anybody. */
 const CACHES = new Set([
   ...["node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".turbo"],
-  ...[".next", ".venv", ".eslintcache", ".DS_Store", "Thumbs.db"],
+  ...[".next", ".nuxt", ".svelte-kit", ".vite", ".parcel-cache", ".cache", ".gradle"],
+  ...[".venv", ".tox", ".nox", ".eslintcache", ".DS_Store", "Thumbs.db"],
 ]);
 export const isCache = (path: string): boolean =>
   /\.(pyc|tsbuildinfo)$|(^|\/)\.husky\/_(\/|$)/.test(path) || hasPart(path, CACHES);
 
-/** Built from what is in the commit. Worth a word, but not worth keeping a copy for. */
-const BUILT = new Set(["dist", "build", "target", "coverage"]);
-export const isBuilt = (path: string): boolean => hasPart(path, BUILT);
+/** Built from what is in the commit, or what the tests say about it. Worth a word, but not worth
+ * keeping a copy for. */
+const BUILT = new Set([
+  ...["dist", "build", "target", "coverage", ".coverage", "htmlcov", ".nyc_output"],
+  ...["playwright-report", "test-results"],
+]);
+export const isBuilt = (path: string): boolean =>
+  /\.egg-info(\/|$)/.test(path) || hasPart(path, BUILT);
 
 /** Is it one of these, or inside one of these folders? */
 export function isWithin(path: string, list: ReadonlySet<string>): boolean {
@@ -144,22 +150,40 @@ async function links(exec: Exec, cwd: string): Promise<string[]> {
   });
 }
 
-/** May a task be done in this checkout itself? Not when there is something in it that wouldn't
- * survive that, or that couldn't be told from what the agent does. */
-export async function isPlain(exec: Exec, cwd: string): Promise<boolean> {
+/** Why a task can't be done in this checkout itself, if so: there is something in it that
+ * wouldn't survive that, or that couldn't be told from what the agent does. */
+export async function whyNotHere(exec: Exec, cwd: string): Promise<string | undefined> {
   const gitDir = await gitDirOf(exec, cwd);
-  if (!gitDir) return false;
+  if (!gitDir) return "git finds no repository";
   const notes = [...HALF_DONE.map(([note]) => note), ...ONE_COMMIT_TO_GO];
-  if (notes.some((note) => existsSync(join(gitDir, note)))) return false;
+  if (notes.some((note) => existsSync(join(gitDir, note)))) {
+    return "git is in the middle of a merge, a rebase or the like";
+  }
   // In small letters: files with `--assume-unchanged`. Edits in those are never shown, and
   // `git stash` throws them away.
   const tags = await exec("git", ["ls-files", "-v", ":/"], { cwd, quiet: true });
-  if (tags.code !== 0 || /^[a-z] /m.test(tags.out)) return false;
-  // Still on the branch of an earlier task, because something was wrong there. Leaving it could
-  // take away files that its agent put in git.
+  if (tags.code !== 0 || /^[a-z] /m.test(tags.out)) {
+    return "there are files that git was told to assume unchanged";
+  }
+  // Because something was wrong there. Leaving it could take away files that its agent put in
+  // git.
   const note = startNote(await branchAt(exec, cwd));
-  if ((await exec("git", ["config", "--get", note], { cwd })).code === 0) return false;
-  return (await links(exec, cwd)).length === 0;
+  if ((await exec("git", ["config", "--get", note], { cwd })).code === 0) {
+    return "it is still on the branch of an earlier task";
+  }
+  const linked = await links(exec, cwd);
+  return linked.length > 0 ? `${some(linked)} is a link to a folder elsewhere` : undefined;
+}
+
+/** When these files were last changed. Folders change whenever something in them does, and very
+ * many are nobody's settings. */
+function timesOf(top: string, names: ReadonlySet<string>): ReadonlyMap<string, number> {
+  if (names.size > 2_000) return new Map();
+  const found = [...names].flatMap((name): [string, number][] => {
+    const file = lstatSync(join(top, name), { throwIfNoEntry: false });
+    return file?.isFile() ? [[name, file.mtimeMs]] : [];
+  });
+  return new Map(found);
 }
 
 export interface Watch {
@@ -168,6 +192,9 @@ export interface Watch {
   theirs: ReadonlySet<string>;
   /** Why nothing here may be touched, if that is so. */
   trouble(): Promise<string | undefined>;
+  /** Files the agent made that git ignored when it was done. By a rule of its own, maybe, and
+   * then git shows them as soon as that is gone. */
+  mine(): Promise<ReadonlySet<string>>;
   /** Files that are not in the result, as git ignores them or did so before. */
   leftOut(): Promise<string[]>;
 }
@@ -181,6 +208,8 @@ export async function watch(
 ): Promise<Watch> {
   const gitDir = await gitDirOf(exec, cwd);
   const theirs = isCopy ? new Set<string>() : await ignoredIn(exec, cwd);
+  const top = await topOf(exec, cwd);
+  const times = timesOf(top, theirs);
 
   const look = async (): Promise<string | undefined> => {
     // Without a repository of its own, git goes looking for one further up. For a copy that is
@@ -215,18 +244,26 @@ export async function watch(
     );
   };
 
+  const findMine = async (): Promise<ReadonlySet<string>> =>
+    new Set([...(await ignoredIn(exec, cwd))].filter((path) => !isWithin(path, theirs)));
+
+  // Both once, right after the run: later on it is us who changed things.
   let looked: Promise<string | undefined> | undefined;
+  let found: Promise<ReadonlySet<string>> | undefined;
+  const mine = (): Promise<ReadonlySet<string>> => (found ??= findMine());
   return {
     theirs,
-    // Once, right after the run: later on it is us who changed things.
     trouble: () => (looked ??= look()),
+    mine,
     async leftOut() {
-      const ignored = [...(await ignoredIn(exec, cwd))].filter((path) => !isWithin(path, theirs));
-      const top = await topOf(exec, cwd);
       const shown = (await exposed(exec, cwd, theirs)).filter((path) =>
         existsSync(join(top, path)),
       );
-      return [...ignored, ...shown].filter((path) => !isCache(path) && !path.startsWith(".tower/"));
+      const now = timesOf(top, theirs);
+      const edited = [...now.keys()].filter((path) => now.get(path) !== times.get(path));
+      return [...new Set([...(await mine()), ...shown, ...edited])].filter(
+        (path) => !isCache(path) && !path.startsWith(".tower/"),
+      );
     },
   };
 }

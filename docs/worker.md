@@ -151,13 +151,13 @@ defaults below exist.
 The worker never commits to the branch you have checked out, and never touches work that
 isn't its own:
 
-1. **Where it works.** Normally in this checkout, which has to be clean. With uncommitted
-   changes in it, tasks stay open until it is clean again. If an editor window is open here,
-   if another worker is running here, or with `--max-concurrent` above 1, each task gets **a
-   separate copy** under `.tower/worktrees/` instead. So it does if the checkout isn't in its
-   plain state: in the middle of a merge or rebase, still on the branch of an earlier task, or
-   with files marked `--assume-unchanged`. (A copy has no `node_modules`, so a
-   task that needs them has to install them; the agent is told.)
+1. **Where it works.** Normally in this checkout. A task gets **a separate copy** of the last
+   commit, under `.tower/worktrees/`, if there are uncommitted changes here, an editor window is
+   open here, another worker is running here, or `--max-concurrent` is above 1. So it does if
+   the checkout isn't in its plain state: in the middle of a merge or rebase, still on the
+   branch of an earlier task, or with files marked `--assume-unchanged`. The worker says why.
+   (A copy has no `node_modules`, so a task that needs them has to install them; the agent and
+   the sender are told.)
 2. Creates a branch **`tower/task-<id8>`** (the first 8 chars of the task id) and runs
    the agent there.
 3. Commits the changes, **pushes** the branch, and tries `gh pr create` (best-effort:
@@ -191,9 +191,10 @@ not just successes.
   branch on this machine.
 
 **Files that git ignores are not handed over.** The agent is told so, and if it made some, the
-result names them. A separate copy that holds some is kept. Delete the folder when you no longer
+result names them. In this checkout they stay where they are. A separate copy that holds some is
+kept. Delete the folder when you no longer
 need it: the worker lists the ones that are left when it starts. What can be made again doesn't
-count: caches such as `node_modules`, and what is in `dist`, `build`, `target` or `coverage`.
+count: caches such as `node_modules`, what is in `dist`, `build` or `target`, and test reports.
 
 **Commits of yours that you haven't pushed** are part of what a task starts from, so they are
 pushed along with its branch.

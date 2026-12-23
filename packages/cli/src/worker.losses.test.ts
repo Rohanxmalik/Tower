@@ -212,13 +212,14 @@ describe("files that git ignores", LONG, () => {
   });
 
   it("and were built in a copy are named, but the copy goes", async () => {
-    ignore("dist/", "_/");
+    ignore("dist/", "_/", "*.egg-info/", ".coverage");
     busy();
     const build = (cwd: string) => {
-      for (const folder of ["dist", join(".husky", "_")]) {
+      for (const folder of ["dist", join(".husky", "_"), "app.egg-info"]) {
         mkdirSync(join(cwd, folder), { recursive: true });
         writeFileSync(join(cwd, folder, "index.js"), "x");
       }
+      writeFileSync(join(cwd, ".coverage"), "x");
     };
     work({ exec: agent(build) });
     await online();
@@ -262,6 +263,63 @@ describe("files that git ignores", LONG, () => {
     expect(worker.said()).toMatch(/unfinished changes are in this checkout/);
     expect(worker.said()).toMatch(/\.env.*don't add/s);
     expect(worker.said()).not.toContain("git add -A");
+  });
+
+  it.each([
+    ["in the end", "node script.cjs", "done"],
+    ["and failed", "node fail.cjs", "failed"],
+  ])("by a rule the agent added don't stop the next task: it made them %s", async (_, cmd, end) => {
+    const make = (cwd: string) => {
+      if (existsSync(join(cwd, "web"))) return;
+      mkdirSync(join(cwd, "web", ".next"), { recursive: true });
+      writeFileSync(join(cwd, "web", "index.ts"), "x");
+      writeFileSync(join(cwd, "web", ".gitignore"), ".next/\nnotes.txt\n");
+      writeFileSync(join(cwd, "web", ".next", "cache.js"), "x");
+      writeFileSync(join(cwd, "web", "notes.txt"), "precious");
+    };
+    const { said } = work({ exec: agent(make), cmdTemplate: cmd });
+    await online();
+    const id = task("make a web app");
+    await reaches(id, end);
+    await vi.waitFor(() => expect(said()).toMatch(/still here: web\/.*notes\.txt/), 5_000);
+    expect(headRef()).toBe("refs/heads/main");
+    expect(read(dir, "web", "notes.txt")).toBe("precious");
+    const where = end === "done" ? branchOf(id) : "stash@{0}";
+    expect(filesOn(where)).toContain("web/index.ts");
+    if (end === "failed") expect(said()).not.toContain("changed is still in this checkout");
+
+    const next = task("another");
+    await reaches(next, end);
+    expect(headRef()).toBe("refs/heads/main");
+    expect(read(dir, "web", "notes.txt")).toBe("precious");
+    if (end === "done") expect(filesOn(branchOf(next))).not.toContain("web/notes.txt");
+  });
+
+  it("by a rule of a failed agent's own don't keep a copy when they are caches", async () => {
+    busy();
+    const make = (cwd: string) => {
+      writeFileSync(join(cwd, ".gitignore"), ".tower/\nnode_modules/\n");
+      mkdirSync(join(cwd, "node_modules"));
+      writeFileSync(join(cwd, "node_modules", "big.js"), "x");
+    };
+    work({ exec: agent(make), cmdTemplate: "node fail.cjs" });
+    await online();
+    await reaches(task("set it up"), "failed");
+    await vi.waitFor(() => expect(copies()).toEqual([]), 5_000);
+    expect(filesOn("stash@{0}")).not.toContain("node_modules/big.js");
+  });
+
+  it("are mentioned when the agent changed one that was there", async () => {
+    ignore(".env", "other.txt");
+    put(".env", "A=1");
+    put("other.txt", "x");
+    const edit = (cwd: string) => writeFileSync(join(cwd, ".env"), "A=1\nB=2");
+    work({ exec: agent(edit), cmdTemplate: "node noop.cjs" });
+    await online();
+    const id = task("add B to the settings");
+    await reaches(id, "done");
+    expect(resultOf(id)).toMatch(/not handed over.*\.env/);
+    expect(resultOf(id)).not.toContain("other.txt");
   });
 
   it("a link to the person's modules in a copy that is kept leads to no loss", async () => {

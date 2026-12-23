@@ -113,7 +113,7 @@ describe("runChecks", () => {
     expect(byName(rs, "git")?.level).toBe("fail");
   });
 
-  it("warns on a dirty working tree (the worker refuses tasks on it)", async () => {
+  it("warns on a dirty working tree (the worker does tasks from the last commit)", async () => {
     const exec: CheckExec = (cmd, args) =>
       args.join(" ") === "status --porcelain"
         ? Promise.resolve({ code: 0, out: " M src/app.ts" })

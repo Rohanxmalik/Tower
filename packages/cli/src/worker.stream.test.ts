@@ -302,6 +302,15 @@ describe("stopping the worker", { timeout: 60_000 }, () => {
     expect(worker.said()).toContain("STOP exists");
   });
 
+  it("the file counts at the top of the checkout too when the worker is in a folder of it", async () => {
+    mkdirSync(join(dir, "app"));
+    mkdirSync(join(dir, ".tower"), { recursive: true });
+    writeFileSync(join(dir, ".tower", "STOP"), "");
+    const worker = work({}, join(dir, "app"));
+    await worker.done;
+    expect(worker.said()).toContain("STOP exists");
+  });
+
   it("Ctrl+C at the question is not an answer", async () => {
     const id = task("fix login");
     const worker = work({ auto: false, ask: async () => undefined });

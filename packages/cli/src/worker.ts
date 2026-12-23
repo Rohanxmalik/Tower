@@ -9,8 +9,8 @@ import { subscribe } from "./stream-client.js";
 import { homeDir } from "./user-config.js";
 import { checkServerVersion, taskApi, workerSelf, type TaskApi } from "./worker-api.js";
 import { defaultExec, needsPushRules, type Exec, type PermissionMode } from "./worker-exec.js";
-import { isDirty, leftCopies } from "./worker-place.js";
-import { DIRTY, runTask } from "./worker-run.js";
+import { leftCopies } from "./worker-place.js";
+import { runTask } from "./worker-run.js";
 import { createStop, type Stop, type StopDeps } from "./worker-stop.js";
 
 export { checkServerVersion } from "./worker-api.js";
@@ -44,8 +44,8 @@ export interface WorkerOptions extends StopDeps {
   permissionMode?: PermissionMode;
   /** runner "cmd": operator-authored shell command; receives the task prompt on STDIN. */
   cmdTemplate?: string;
-  /** How often to ask where nothing can ring: without the stream, or while the tree here is
-   * dirty. */
+  /** How often to ask where nothing can ring: without the stream, or while there is no
+   * repository here. */
   intervalMs?: number;
   /** Skip per-task confirmation. Required to run without a TTY. */
   auto?: boolean;
@@ -196,7 +196,7 @@ class Worker {
   private readonly max: number;
   private readonly intervalMs: number;
   private readonly root: string;
-  private saidDirty = false;
+  private saidEmpty = false;
   private problem: string | undefined;
 
   constructor(
@@ -301,23 +301,17 @@ class Worker {
     return this.max > 1 || isWindowOpen(this.root) || isOtherWorkerHere(this.root, this.sessionId);
   }
 
-  /** Can nothing be run here right now? */
-  private async blocked(task: DelegatedTask): Promise<boolean> {
-    return !this.apart() && (await this.blockedByDirtyTree(task));
-  }
-
   /** Returns how long until this one is worth another try, "leave" when no other task has a
    * chance here either, or "ran". */
   private async attempt(task: DelegatedTask): Promise<number | "leave" | "ran" | undefined> {
     const { ask, auto, remoteApprove } = this.opts;
+    if (await this.hasNoCommit(task)) return "leave";
     if (ask && !auto && !remoteApprove && !this.agreed.has(task.id)) {
-      if (await this.blocked(task)) return "leave"; // no use asking
       if (!(await this.confirmed(task, ask))) return undefined;
     }
-    // After the question: people think about it for as long as they like, and open a window
-    // or a file meanwhile.
-    if (await this.blocked(task)) return "leave";
     if (this.enough) return undefined;
+    // After the question: people think about it for as long as they like, and open a window
+    // meanwhile.
     const apart = this.apart();
 
     const again = this.unsure.has(task.id);
@@ -350,15 +344,17 @@ class Worker {
     }
   }
 
-  /** Asked before accepting: a task accepted into a dirty tree can only fail, while a task
-   * left open can still be run here later or by another worker. */
-  private async blockedByDirtyTree(task: DelegatedTask): Promise<boolean> {
-    const dirty = await isDirty(this.opts.exec ?? defaultExec, this.cwd);
-    if (dirty && !this.saidDirty) {
-      this.out(`⏸ ${DIRTY} — leaving task ${id8(task)} open (commit or stash first)`);
+  /** Asked before accepting: without a commit to start from a task can only fail, while one that
+   * is left open can still be done here later, or by another worker. */
+  private async hasNoCommit(task: DelegatedTask): Promise<boolean> {
+    const exec = this.opts.exec ?? defaultExec;
+    const head = await exec("git", ["rev-parse", "--verify", "--quiet", "HEAD"], { cwd: this.cwd });
+    const isEmpty = head.code !== 0;
+    if (isEmpty && !this.saidEmpty) {
+      this.out(`⏸ no git repository with a commit here — leaving task ${id8(task)} open`);
     }
-    this.saidDirty = dirty;
-    return dirty;
+    this.saidEmpty = isEmpty;
+    return isEmpty;
   }
 
   private async confirmed(

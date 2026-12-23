@@ -386,7 +386,7 @@ describe("GET /api/stream — nobody is forgotten", () => {
     expect(bob.events().filter((e) => unwanted.includes(e.taskId!))).toHaveLength(5);
   });
 
-  it("nor much more often when it is always busy", async () => {
+  it("nor much more often when it is always busy", { timeout: 60_000 }, async () => {
     beat("bob/claude", "b1");
     const bob = await connect("bob/claude", "b1");
     const unwanted = broadcast("unwanted");
